@@ -440,6 +440,7 @@ async function verify() {
       assert.equal(await read(early,'tagName'),undefined);
       assert.equal(await read(other,'tagName'),undefined);
       assert.equal(await read(all,'ariaPressed'),'true');
+      const allCount=await read(all);
       await click(action);await present(failed);
       const actionCount=await read(action);
       assert.equal(await read(late,'tagName'),undefined);
@@ -459,10 +460,11 @@ async function verify() {
       await click(other);await present('reply-board-other-final');
       assert.equal(await dom(()=>document.querySelector('.breadcrumb')?.title),secondProject);
       assert.equal(await dom(()=>document.querySelector('[data-testid="thread-board-other"]')?.getAttribute('aria-current')),'page');
-      await click('nav-board');await present(late);
-      assert.equal(await read(all,'ariaPressed'),'true');
-      await click(recent);await present(early);
-      await type(boardProject,project.toLowerCase());
+      await click('nav-board');await present(back);await present(other);
+      assert.equal(await read(boardProject,'value'),otherKey);
+      assert.deepEqual(await boardRows(),['board-other-run']);
+      const projectKey=project.toLowerCase();
+      await type(boardProject,projectKey);
       await wait('切到首个项目后移除另一项目交付',async()=>{
         const rows=await boardRows();return rows.includes('board-early') && !rows.includes('board-other-run');
       });
@@ -473,15 +475,21 @@ async function verify() {
         const transcript=document.querySelector('[data-testid="transcript"]').getBoundingClientRect();
         return Math.abs(result.top-transcript.top)<4;
       }));
-      await click('nav-board');await present(late);await present(failed);
+      await click('nav-board');await present(back);await present(early);
+      assert.equal(await read(boardProject,'value'),projectKey);
+      assert.ok(!(await boardRows()).includes('board-other-run'));
+      await click(back);await present(late);await present(failed);await present(recent);
       assert.equal(await read(all,'ariaPressed'),'true');
+      assert.equal(await read(all),allCount);
+      assert.equal(await read(action),actionCount);
+      assert.equal(await read(boardProject,'value'),'');
       assert.equal(await read(early,'tagName'),undefined);
     } finally {
       await dom(ref=>window.agentDeck.verificationCancel(ref),{...boardRef,id:running.id});
       assert.equal((await dom(()=>window.boardVerification)).state,'interrupted');
     }
   } finally {server.close();}
-  console.log('PASS 最近完成跨项目排序与筛选，晚轮正在验证时首轮仍可直达最终交付，回到原看板后待办入口与计数正常。');
+  console.log('PASS 最近完成跨项目排序与筛选，交付回看后保留视图和项目筛选，主动返回看板后待办入口与计数正常。');
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
   console.log('PASS 真实 Chromium 与项目测试在同一轮各自直达最新存档，保留原话和历史搜索。浏览器失败不会被后续项目测试覆盖，必跑测试保留独立状态。');
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');

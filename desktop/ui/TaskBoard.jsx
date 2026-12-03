@@ -8,12 +8,11 @@ const actionable=new Set(['attention','review','adopt']);
 const projectKey=path=>path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 const cleanError=error=>String(error?.message || error || '无法读取任务看板。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
 
-export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],onOpen,recent,onBack,visible=true}) {
+export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],onOpen,recent,recentProject,onRecentProjectChange,onBack,visible=true}) {
   const [rows,setRows]=useState(null);
   const [error,setError]=useState('');
   const [project,setProject]=useState('');
   const [status,setStatus]=useState('');
-  const [recentProject,setRecentProject]=useState('');
   const [completed,setCompleted]=useState(null);
   const request=useRef(null);
 
@@ -83,7 +82,7 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],on
       </div>
       <label className="task-board-project">项目<select data-testid="task-board-project" value={projectKey(selectedProject)} onChange={event=>{
         const path=projects.find(([key])=>key===event.target.value)?.[1] || '';
-        if(recent) setRecentProject(path);
+        if(recent) onRecentProjectChange(path);
         else setProject(path);
       }}><option value="">全部项目</option>{projects.map(([key,path])=><option key={key} value={key}>{path}</option>)}</select></label>
     </div>

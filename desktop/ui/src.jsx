@@ -190,6 +190,7 @@ function App() {
   const {workspace:snapshot,loaded}=historyView;
   const [page,setPage]=useState('chat');
   const [boardRecent,setBoardRecent]=useState(false);
+  const [boardRecentProject,setBoardRecentProject]=useState('');
   const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
   const [pageTarget,setPageTarget]=useState('');
   const [packTarget,setPackTarget]=useState('');
@@ -244,7 +245,6 @@ function App() {
   },[notice]);
   function navigate(dest) {
     setSearchFocus(null);
-    setBoardRecent(false);
     if(dest==='search')setSearchRequest(n=>n+1);
     setSettingsOpen(false);
     setPageTarget('');
@@ -700,7 +700,8 @@ function App() {
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
         :page==='board'?<TaskBoard api={api} revision={snapshot.revision} threads={snapshot.threads} onOpen={openBoardRow}
-          recent={boardRecent} onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
+          recent={boardRecent} recentProject={boardRecentProject} onRecentProjectChange={setBoardRecentProject}
+          onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
         :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
           onProjectTeam={api?.saveProjectTeam? team=>changeRole(()=>api.saveProjectTeam({project,team}),'项目团队已保存'):undefined}
           fetchVerification={api?.projectTeamVerification}
