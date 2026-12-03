@@ -9,6 +9,7 @@ const path = require('node:path');
 const {setTimeout:delay} = require('node:timers/promises');
 const {Store,defaults} = require('../core/store.cjs');
 const {Engine} = require('../core/engine.cjs');
+const {ProjectVerification} = require('../core/project-verification.cjs');
 const {validatePlan,mentions} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
@@ -64,6 +65,120 @@ test('a failed reviewer is independently retryable without repeating a successfu
   try { assert.equal(history.threads.get(ids.threadId).runs[0].steps.at(-1).output,'已完成验收'); }
   finally {history.close();}
   assert.equal(store.threads.size,1);
+});
+
+test('review retry receives the latest finished workbench verification of each kind on the original run',async t=>{
+  for(const scenario of ['browser passed before project test','browser failed after a pass','test interrupted','old and running only']) {
+    await t.test(scenario,async t=>{
+      const firstReview=Promise.withResolvers(),reviewCalls=[];
+      const priorOpinion='缺少真实窗口验收回执',delivery='已交付 result.txt';
+      const pass='浏览器验证 · 通过';
+      let writes=0,browserState='passed',testState='interrupted';
+      const {db,dir,engine}=await fixture(t,async({role,prompt,project,schema})=>{
+        if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'先实施，再核对',tasks:[
+          {key:'edit',role:'developer',goal:'交付文件',after:[]},
+          {key:'check',role:'reviewer',goal:'核对工作台验证证据',after:['edit']},
+        ]})};
+        if(role.id==='developer') {
+          writes++;
+          await fs.writeFile(path.join(project,'result.txt'),'实施结果');
+          return {text:delivery};
+        }
+        if(role.id==='reviewer') {
+          reviewCalls.push({access:role.access,prompt});
+          if(reviewCalls.length===1) await firstReview.promise;
+          const verified=prompt.includes(pass);
+          return {text:JSON.stringify(verified?{verdict:'pass',summary:'验收回执已核对',checks:[]}:
+            {verdict:'unverified',summary:priorOpinion,checks:['需要工作台验证状态']})};
+        }
+        return {text:'已汇总'};
+      });
+      const privateUrl='http://localhost:7137/private-preview',formValue='private-form-value';
+      const pageOutput='private-page-output',testLog='private-test-log';
+      const verification=new ProjectVerification({engine,dataDir:dir,commands:{
+        runTest:async()=>({state:testState,log:testLog,exitCode:testState==='passed'?0:null}),close(){},
+      },browser:{
+        async run(record,signal) {
+          if(browserState==='running') {
+            await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+            return {state:'interrupted'};
+          }
+          const states=browserState==='passed'?['passed','passed']:['passed','failed'];
+          return {state:browserState,url:privateUrl,title:pageOutput,error:pageOutput,
+            results:states.map((state,index)=>({state,selector:record.steps[index].selector,detail:pageOutput}))};
+        },close(){},
+      }});
+      try {
+        const ids=await engine.send({text:'请 @开发工程师 实施，再请 @审查员 核对。'});
+        const {run}=engine.resolve(ids);
+        const input={...ids,kind:'browser',url:privateUrl,steps:[
+          {action:'fill',selector:'#private-input',value:formValue},
+          {action:'assertText',selector:'#result',value:pageOutput},
+        ]};
+        const old=await verification.run(input);
+        await until(()=>Date.now()>old.finishedAt);
+        firstReview.resolve();
+        await until(()=>run.state==='failed' && !engine.active.has(run.id));
+        const review=run.steps.find(step=>step.kind==='review');
+        assert.equal(review.verdict,'unverified');
+        assert.ok(old.finishedAt<review.finishedAt);
+        await until(()=>Date.now()>review.finishedAt);
+
+        let latest,label,details,testAfterBrowser;
+        if(scenario.startsWith('browser')) {
+          latest=await verification.run(input);
+          label=pass;details='步骤通过 2/2';
+          if(scenario==='browser failed after a pass') {
+            browserState='failed';
+            latest=await verification.run(input);
+            label='浏览器验证 · 失败';details='步骤通过 1/2';
+          } else {
+            await until(()=>Date.now()>latest.finishedAt);
+            await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+            testState='passed';
+            testAfterBrowser=await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+            assert.ok(testAfterBrowser.finishedAt>latest.finishedAt);
+          }
+        } else if(scenario==='test interrupted') {
+          latest=await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+          label='项目测试 · 中断';
+        }
+        if(latest) {
+          assert.ok(latest.finishedAt>review.finishedAt);
+          const reopened=new Store(db);
+          try {assert.deepEqual(reopened.threads.get(ids.threadId).runs[0].verifications,run.verifications);}
+          finally {reopened.close();}
+        }
+        browserState='running';
+        const pending=verification.run(input);
+        assert.equal(run.verifications.at(-1).state,'running');
+        engine.retry({...ids,stepId:review.id,expectedAttempt:1});
+        const expectedVerdict=scenario==='browser passed before project test'?'pass':'unverified';
+        const expectedState=expectedVerdict==='pass'?'completed':'failed';
+        await until(()=>review.attempt===2 && run.state===expectedState && !engine.active.has(run.id));
+        assert.equal(review.verdict,expectedVerdict);
+        assert.equal(writes,1);
+        assert.equal(await fs.readFile(path.join(dir,'result.txt'),'utf8'),'实施结果');
+        assert.deepEqual(reviewCalls.map(call=>call.access),['read','read']);
+        const {prompt}=reviewCalls[1];
+        assert.ok(prompt.includes(priorOpinion));
+        assert.ok(prompt.includes('需要工作台验证状态'));
+        assert.ok(prompt.includes(delivery));
+        assert.ok(!prompt.includes('用户已把本步骤交给新的执行工具'));
+        assert.ok(!reviewCalls[0].prompt.includes('结束时间 '));
+        const expected=latest?[[label,'结束时间 '+new Date(latest.finishedAt).toISOString(),details].filter(Boolean).join(' · ')]:[];
+        if(testAfterBrowser) expected.push(`项目测试 · 通过 · 结束时间 ${new Date(testAfterBrowser.finishedAt).toISOString()} · 退出码 0`);
+        assert.deepEqual(prompt.split('\n').filter(line=>line.includes('结束时间 ')),expected);
+        assert.equal(prompt.includes(pass),expectedVerdict==='pass');
+        for(const secret of [privateUrl,formValue,pageOutput,testLog,'#private-input']) assert.ok(!prompt.includes(secret));
+        assert.equal(verification.cancel({...ids,id:run.verifications.at(-1).id}),true);
+        assert.equal((await pending).state,'interrupted');
+      } finally {
+        firstReview.resolve();
+        await verification.close();
+      }
+    });
+  }
 });
 
 test('a single explicit role obeys review-only instructions; cancellation stops the live adapter and survives in history',async t=>{
@@ -237,6 +352,8 @@ test('transferring a running step continues on the selected tool with its real p
     assert.equal(call.role.model,'new-model');
     assert.equal(call.role.access,'write');
     for(const excerpt of ['已有一半','partial.txt','原工具已经落盘','测试证据-2','只核对标题']) assert.ok(call.prompt.includes(excerpt),excerpt);
+    assert.ok(call.prompt.includes('用户已把本步骤交给新的执行工具'));
+    assert.ok(!call.prompt.includes('上次审查结束后，工作台记录'));
     return {text:'接力完成',sessionId:'new-session'};
   });
   const ids=await engine.send({text:'@开发工程师 完成工作并保存文件。'});

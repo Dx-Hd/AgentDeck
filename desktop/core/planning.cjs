@@ -98,22 +98,59 @@ function recentHistory(thread,run) {
   }).join('\n\n');
 }
 
+function reviewVerificationContext(run,previous) {
+  const reviewFinishedAt=previous?.finishedAt;
+  if(!Number.isFinite(reviewFinishedAt)) return '';
+  const states=new Map([['passed','通过'],['failed','失败'],['interrupted','中断']]);
+  const latestByKind=new Map();
+  for(const record of run.verifications || []) {
+    if(!['test','browser'].includes(record.kind) || !states.has(record.state) ||
+        !Number.isFinite(record.finishedAt) || record.finishedAt<=reviewFinishedAt ||
+        !Number.isFinite(new Date(record.finishedAt).getTime())) continue;
+    const latest=latestByKind.get(record.kind);
+    if(!latest || record.finishedAt>=latest.finishedAt) latestByKind.set(record.kind,record);
+  }
+  if(!latestByKind.size) return '';
+  const receipts=Array.from(latestByKind.values(),record=>{
+    const kind=record.kind==='browser'?'浏览器验证':'项目测试';
+    const details=[kind,states.get(record.state),'结束时间 '+new Date(record.finishedAt).toISOString()];
+    if(record.kind==='browser' && Array.isArray(record.results) && Array.isArray(record.steps)) {
+      details.push(`步骤通过 ${record.results.filter(row=>row?.state==='passed').length}/${record.steps.length}`);
+    }
+    if(record.kind==='test' && Number.isInteger(record.exitCode)) details.push('退出码 '+record.exitCode);
+    return details.join(' · ');
+  });
+  return '上次审查结束后，工作台记录的各类最近一次已结束验收。以下是当时的验证状态，供你核对并独立判定。\n'+receipts.join('\n');
+}
+
 function retryContext(step,run) {
   if(!step || !(step.attempt>1)) return '';
   const previous=step.attemptHistory?.at(-1);
+  const transferred=step.toolTransfers?.at(-1)?.attempt===step.attempt;
+  const reviewRetry=step.kind==='review' && !transferred;
   const parts=[];
   if(run?.recovery?.events.some(event=>event.stepId===step.id && event.attempt===step.attempt)) {
     const reason=run.recovery.scope==='project-review'?'本次由项目的备用模型接手续做审查。':'这是自动化的限次重试。';
     parts.push(reason+'上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
   }
-  if(previous) parts.push(`上次由 ${previous.provider}（${previous.model || 'CLI 默认'}）执行到中断处。`);
+  if(previous) {
+    const action=reviewRetry?'执行审查':'执行到中断处';
+    parts.push(`上次由 ${previous.provider}（${previous.model || 'CLI 默认'}）${action}。`);
+  }
   if(step.lastError) parts.push('上次未完成的原因：'+bounded(step.lastError,900));
   if(step.access==='write') parts.push('请先检查磁盘上已有的改动，从中断处继续，只补齐剩余工作。');
   if(step.files?.length) parts.push('本步骤已记录的文件：'+step.files.join('、'));
   const partial=previous?.output || previous?.rawOutput;
-  if(partial) parts.push('上次尝试的未完成回复，仅供核对进度：\n'+bounded(partial,2500));
+  if(partial) {
+    const label=reviewRetry?'上次审查回复，供复核时参考：':'上次尝试的未完成回复，仅供核对进度：';
+    parts.push(label+'\n'+bounded(partial,2500));
+  }
   if(previous?.diff && step.access==='write') parts.push('中断前记录的改动节选，请以当前文件为准：\n'+bounded(previous.diff,4000));
-  if(step.toolTransfers?.at(-1)?.attempt===step.attempt) {
+  if(reviewRetry) {
+    const evidence=reviewVerificationContext(run,previous);
+    if(evidence) parts.push(evidence);
+  }
+  if(transferred) {
     const check=run.verifications?.at(-1);
     parts.push('用户已把本步骤交给新的执行工具。根据原分工、以上进度和当前文件完成剩余部分。');
     if(check) parts.push('项目最近的验证结果\n'+[check.command,check.state,check.error,bounded(check.log,1800)].filter(Boolean).join('\n'));
