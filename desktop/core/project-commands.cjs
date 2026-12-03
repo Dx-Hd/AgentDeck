@@ -14,6 +14,9 @@ const nodeTest=/\.test\.(?:cjs|mjs|js)$/i;
 const maxLog=64*1024;
 const keyOf=value=>windows?value.toLowerCase():value;
 const view=({id,label,command})=>({id,label,command});
+// Only results returned by the project process can certify a saved test receipt.
+const testProcessResults=new WeakSet();
+const isTestProcessResult=result=>testProcessResults.has(result);
 
 function isProjectTestScriptId(id) {
   return id==='node:test' || (typeof id==='string' && id.length<=124 &&
@@ -219,7 +222,9 @@ class ProjectCommands {
       } else state.state=server?'stopped':'passed';
       delete state.pid;
       if(server) {delete state.url;this.publish(job);}
-      started();ended({...state});
+      const result={...state};
+      if(!server && !spawnError && Number.isInteger(code)) testProcessResults.add(result);
+      started();ended(result);
     });
     if(signal?.aborted) abort();
     return job;
@@ -268,4 +273,4 @@ class ProjectCommands {
   }
 }
 
-module.exports={ProjectCommands,isProjectTestScriptId};
+module.exports={ProjectCommands,isProjectTestScriptId,isTestProcessResult};

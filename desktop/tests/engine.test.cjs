@@ -11,6 +11,7 @@ const {Store,defaults} = require('../core/store.cjs');
 const {Engine} = require('../core/engine.cjs');
 const {ProjectVerification} = require('../core/project-verification.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
+const {ParallelJobs} = require('../core/parallel-jobs.cjs');
 const {validatePlan,mentions} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
@@ -111,7 +112,8 @@ test('automatic review tests use the run snapshot and continue only after a real
         if(scenario==='missing') throw new Error('所选测试不在当前项目的测试清单中。');
         if(scenario==='failed') return {state:'failed',exitCode:5,error:'退出码为 5'};
         if(scenario==='interrupted') return {state:'interrupted',exitCode:null,error:'脚本中断'};
-        return {state:'passed',exitCode:scenario==='no exit code'?null:0,log:'实际测试日志：交付文件完整'};
+        return {state:'passed',exitCode:scenario==='no exit code'?null:0,log:'实际测试日志：交付文件完整',
+          workbenchTest:true,savedReviewProof:{recoverable:true}};
       }}});
       engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
       const configure=autoReviewTest=>store.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest});
@@ -174,6 +176,8 @@ test('automatic review tests use the run snapshot and continue only after a real
       }
       const [record]=automated;
       assert.equal(automated.length,1);
+      assert.equal(record.workbenchTest,undefined);
+      assert.equal(record.savedReviewProof,undefined);
       assert.deepEqual(scriptCalls,[[dir,'npm:test:fixed']]);
       const resumed=['snapshot','still unverified','in-flight'].includes(scenario);
       assert.equal(record.reviewContinuation.state,resumed?'resumed':'skipped');
@@ -202,6 +206,157 @@ test('automatic review tests use the run snapshot and continue only after a real
         assert.equal(run.state,scenario==='still unverified'?'failed':'completed');
         assert.deepEqual([scriptCalls.length,writes],[1,1]);
       }
+    });
+  }
+});
+
+test('a persisted real test can be claimed once after reopening without another test or write',async t=>{
+  let writes=0,firstReviews=0;
+  const {dir,store,engine}=await fixture(t,async({role,schema,sessionId})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+      {key:'edit',role:'developer',goal:'写交付文件',after:[]},
+      {key:'review',role:'reviewer',goal:'核对测试',after:['edit']},
+    ]})};
+    if(role.access==='write') {
+      writes++;
+      await fs.appendFile(path.join(dir,'delivery.txt'),'写入\n');
+    }
+    if(schema?.properties.verdict) {
+      firstReviews++;
+      assert.equal(sessionId,undefined);
+      return {sessionId:'original-review',text:JSON.stringify({verdict:'unverified',summary:'原审查待验证',checks:[]})};
+    }
+    return {text:'已完成'};
+  });
+  await fs.writeFile(path.join(dir,'delivery.test.cjs'),`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    fs.appendFileSync('test-count.txt','test\\n');
+    require('node:test')('original saved test',()=>{
+      assert.equal(fs.readFileSync('delivery.txt','utf8'),'写入\\n');
+      assert.equal(fs.existsSync('fail-test'),false);
+    });
+  `);
+  store.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest:'node:test',requiredTest:'node:test'});
+  const commands=new ProjectCommands();
+  const verification=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:dir});
+  let persisted;
+  engine.autoReviewValidation=async(thread,...args)=>{
+    const record=await verification.runAutomaticReviewTest(thread,...args);
+    persisted=store.readArchivedThread(thread.id);
+    // Capture disk at the exact point between the test save and review dispatch.
+    engine.closing=true;
+    return record;
+  };
+  const ids=await engine.send({text:'请 @开发工程师 写交付文件，再请 @审查员 核对测试。'});
+  await until(()=>persisted && !engine.active.has(ids.runId));
+  const [originalReceipt]=persisted.runs[0].verifications;
+  assert.deepEqual([originalReceipt.state,originalReceipt.exitCode,originalReceipt.reviewContinuation.state],['passed',0,'pending']);
+  assert.equal(engine.resolve(ids).run.verifications[0].savedReviewProof.recoverable,true);
+  assert.deepEqual([firstReviews,writes],[1,1]);
+
+  for(const scenario of ['success','review fails','changed review','cancelled','older round','parallel','proposal',
+    'fixture receipt','receipt edited','interrupted test','later write','later actual failure',
+    'later parallel project failure','later parallel copy failure','parallel fixture failure','failed save']) {
+    await t.test(scenario,async t=>{
+      const db=path.join(dir,scenario+'.sqlite'),seed=new Store(db);
+      const thread=structuredClone(persisted),[run]=thread.runs,[receipt]=run.verifications;
+      const step=run.steps.find(item=>item.id===receipt.reviewContinuation.stepId),ref={...ids,id:receipt.id};
+      const before=await fs.readFile(path.join(dir,'test-count.txt'),'utf8');
+      if(scenario==='changed review') step.goal+='，验收条件已更新';
+      if(scenario==='cancelled') run.state='cancelled';
+      if(scenario==='older round') thread.runs.push({...structuredClone(run),id:'later-run',state:'completed'});
+      if(scenario==='parallel') run.parallel={state:'interrupted'};
+      if(scenario==='proposal') run.proposalId='proposal';
+      if(scenario==='fixture receipt') delete receipt.savedReviewProof;
+      if(scenario==='receipt edited') receipt.log+=' altered';
+      if(scenario==='interrupted test') receipt.state='running';
+      if(scenario==='later write') seed.save({...thread,id:'other',runs:[
+        {...run,id:'other-run',state:'completed',verifications:[],steps:[
+          {access:'write',state:'completed',startedAt:receipt.finishedAt+1,finishedAt:receipt.finishedAt+2},
+        ]},
+      ]});
+      seed.save(thread);seed.close();
+      const reopened=new Store(db),reviews=[];
+      const after=new Engine(reopened,{async runStep(call){
+        assert.equal(call.role.access,'read');
+        if(!call.schema?.properties.verdict) return {text:'完成汇总'};
+        reviews.push(call);
+        return {sessionId:call.sessionId,text:JSON.stringify({
+          verdict:scenario==='review fails'?'fail':'pass',summary:'已收到原回执',checks:[],
+        })};
+      }});
+      const recovered=new ProjectVerification({engine:after,commands,browser:{close(){}},dataDir:dir});
+      after.requiredValidation=after.autoReviewValidation=()=>assert.fail('unexpected test dispatch');
+      try {
+        recovered.recover();recovered.recover();
+        const current=after.resolve(ids).run;
+        const saved=current.verifications[0];
+        if(scenario==='later actual failure') {
+          await fs.writeFile(path.join(dir,'fail-test'),'');
+          try {
+            const failed=await recovered.run({...ids,kind:'test',scriptId:'node:test'});
+            assert.deepEqual([failed.state,failed.exitCode,failed.workbenchTest],['failed',1,true]);
+          } finally {await fs.unlink(path.join(dir,'fail-test'));}
+        }
+        if(['later parallel project failure','later parallel copy failure','parallel fixture failure'].includes(scenario)) {
+          const phase=scenario==='later parallel copy failure'?'combined':'project';
+          const reviewKey='saved-parallel-review',parallelRef={threadId:'parallel-check',runId:'parallel-run'};
+          const parallel={state:phase==='project'?'applied':'ready',checks:[],
+            review:{reviewKey,conflicts:[],files:['delivery.txt']},
+            ...(phase==='project'?{applied:{reviewKey,at:receipt.startedAt-1,files:['delivery.txt']}}:{})};
+          reopened.save({...thread,id:parallelRef.threadId,runs:[
+            {id:parallelRef.runId,state:'completed',steps:[],parallel},
+          ]});
+          const jobs=new ParallelJobs({engine:after,commands:scenario==='parallel fixture failure'?{
+            catalog:project=>commands.catalog(project),
+            async runTest(){return {state:'failed',exitCode:1,workbenchTest:true};},
+          }:commands,workspaces:{
+            async testCopy(){
+              const copy=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-saved-review-copy-'));
+              t.after(()=>fs.rm(copy,{recursive:true,force:true}));
+              for(const file of ['delivery.test.cjs','delivery.txt']) await fs.copyFile(path.join(dir,file),path.join(copy,file));
+              await fs.writeFile(path.join(copy,'fail-test'),'');
+              return {directory:copy,dispose:async()=>{}};
+            },
+          }});
+          await fs.writeFile(path.join(dir,'fail-test'),'');
+          try {
+            const failed=await jobs.verify({...parallelRef,reviewKey,scriptId:'node:test',phase});
+            assert.deepEqual([failed.phase,failed.state,failed.exitCode,failed.workbenchTest],
+              [phase,'failed',1,scenario==='parallel fixture failure'?undefined:true]);
+            assert.equal(reopened.readArchivedThread(parallelRef.threadId).runs[0].parallel.checks[0].id,failed.id);
+          } finally {await fs.unlink(path.join(dir,'fail-test'));await jobs.close();}
+        }
+        const valid=['success','review fails','later parallel copy failure','parallel fixture failure','failed save'].includes(scenario);
+        assert.deepEqual((await recovered.info(dir,ids)).reviewReceipts,valid?[ref.id]:[]);
+        if(scenario==='failed save') {
+          const save=reopened.save;
+          reopened.save=()=>{throw new Error('模拟保存失败');};
+          try {assert.throws(()=>recovered.continueReview(ref),/模拟保存失败/);}
+          finally {reopened.save=save;}
+          assert.deepEqual([current.state,current.steps.find(item=>item.id===step.id).attempt,
+            saved.state,saved.reviewContinuation.state],['failed',1,'passed','skipped']);
+        } else if(valid) {
+          const claimed=recovered.continueReview(ref);
+          assert.equal(claimed.id,originalReceipt.id);
+          assert.throws(()=>recovered.continueReview(ref),/已接回/);
+          assert.equal(reopened.readArchivedThread(ids.threadId).runs[0].verifications[0].reviewContinuation.state,'resumed');
+          await until(()=>!['running','queued'].includes(current.state) && !after.active.has(ids.runId));
+          const review=current.steps.find(item=>item.id===step.id);
+          assert.deepEqual([reviews.length,reviews[0].sessionId,reviews[0].role.provider],[1,'original-review',step.provider]);
+          assert.ok(reviews[0].prompt.includes('触发继续原审查的验证回执\n自动补测 · 通过 · node:test · 结束时间 '+new Date(saved.finishedAt).toISOString()+' · 退出码 0'));
+          assert.deepEqual([current.verifications.length,review.attempt,review.attemptHistory[0].verdict,current.state],
+            [1,2,'unverified',scenario==='review fails'?'failed':'completed']);
+        } else {
+          assert.throws(()=>recovered.continueReview(ref),
+            scenario==='later parallel project failure'?/同一测试脚本已有更新的失败结果/:undefined);
+          assert.equal(saved.reviewContinuation.state,'skipped');
+        }
+        assert.equal(reviews.length,valid && scenario!=='failed save'?1:0);
+        assert.equal(await fs.readFile(path.join(dir,'delivery.txt'),'utf8'),'写入\n');
+        assert.equal(await fs.readFile(path.join(dir,'test-count.txt'),'utf8'),before+
+          (['later actual failure','later parallel project failure'].includes(scenario)?'test\n':''));
+      } finally {await after.stop();reopened.close();}
     });
   }
 });

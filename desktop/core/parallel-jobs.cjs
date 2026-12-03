@@ -9,6 +9,7 @@ const {copyInstalledDependencies}=require('./verification-dependencies.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {providerFailure}=require('./provider-errors.cjs');
 const {normalizeBranchAcceptance,captureBranchBaseline,checkBranchDelivery,verifyBranchFile}=require('./branch-delivery.cjs');
+const {isTestProcessResult}=require('./project-commands.cjs');
 
 const message=error=>String(error?.message || error).slice(0,2400);
 const finalStates=new Set(['applying','applied','discarded']);
@@ -258,6 +259,7 @@ class ParallelJobs {
         if(phase==='combined') result.dependencies=await copyInstalledDependencies(thread.project,root,signal);
         const tested=await this.commands.runTest(root,scriptId,{signal});
         Object.assign(result,{state:tested.state,command:tested.command,exitCode:tested.exitCode,log:tested.log,error:tested.error || ''});
+        if(isTestProcessResult(tested)) result.workbenchTest=true;
         if(tested.state==='passed') await verifyFiles();
       } else {
         if(tests.length) throw new Error('项目有可运行的测试，请选择一个脚本。');

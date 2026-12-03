@@ -6,6 +6,7 @@ const path=require('node:path');
 const {checkedBrowser}=require('./local-browser.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {isRequiredTestId,projectTeamKey}=require('./project-team.cjs');
+const {isTestProcessResult}=require('./project-commands.cjs');
 
 function reviewContinuationError(run,step,expectedAttempt) {
   if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
@@ -16,6 +17,46 @@ function reviewContinuationError(run,step,expectedAttempt) {
   if(run.steps.some(item=>item.access==='write' && item.state!=='completed' && item.state!=='skipped'))
     return '同轮还有未完成的写入步骤，请先处理。';
   return '';
+}
+
+function reviewProofKey(thread,run,step,record) {
+  return createHash('sha256').update(JSON.stringify([
+    thread.id,projectTeamKey(thread.project),run.id,step,record.id,record.scriptId,
+  ])).digest('hex');
+}
+
+function passedTestKey(key,record) {
+  return createHash('sha256').update(JSON.stringify([
+    key,record.startedAt,record.finishedAt,record.command,record.exitCode,record.log,
+  ])).digest('hex');
+}
+
+function latestProjectWrite(thread) {
+  let at=0;
+  for(const run of thread.runs) {
+    at=Math.max(at,run.parallel?.applied?.at || 0,run.parallel?.applied?.undo?.at || 0);
+    if(run.parallel || run.proposalId) continue;
+    for(const step of run.steps.filter(item=>item.access==='write')) {
+      for(const attempt of [step,...(step.attemptHistory || [])]) {
+        at=Math.max(at,attempt.startedAt || 0,attempt.finishedAt || 0);
+      }
+    }
+  }
+  for(const edit of thread.visualEdits || []) at=Math.max(at,edit.acceptedAt || 0,edit.undo?.at || 0);
+  return at;
+}
+
+function newerTestFailure(run,record) {
+  const failed=result=>result?.workbenchTest && result.scriptId===record.scriptId && result.state==='failed' &&
+    Number.isInteger(result.exitCode) && result.exitCode!==0 &&
+    Number.isFinite(result.finishedAt) && result.finishedAt>=record.finishedAt;
+  return run.verifications?.some(result=>result?.kind==='test' && failed(result)) ||
+    run.parallel?.checks?.some(result=>result?.phase==='project' && result.type==='test' && failed(result));
+}
+
+function skipReviewOnClose(record,error) {
+  Object.assign(record.reviewContinuation,{state:'skipped',error});
+  if(record.savedReviewProof && record.state==='passed') record.savedReviewProof.recoverable=true;
 }
 
 function resumedReviewVerification(run,step,resumedAttempt) {
@@ -103,7 +144,7 @@ class ProjectVerification {
             changed=true;
           }
           if(record?.reviewContinuation?.state==='pending') {
-            Object.assign(record.reviewContinuation,{state:'skipped',error:'工作台关闭前未接回原审查。'});
+            skipReviewOnClose(record,'工作台关闭前未接回原审查。');
             if(record.automaticReview && run.state==='interrupted') {
               const original=run.steps.find(step=>step.id===record.reviewContinuation.stepId);
               if(original?.state==='failed' && original.verdict==='unverified') {
@@ -122,11 +163,55 @@ class ProjectVerification {
     }
   }
   async info(project,reference) {
-    const records=reference?.runId?this.engine.resolve(reference).run.verifications || []:[];
     let available={tests:[],servers:[]},error='';
     if(project) try {available=await this.commands.catalog(project);} catch(e){error=e.message;}
+    const target=reference?.runId?this.engine.resolve(reference):null;
+    const records=target?.run.verifications || [];
+    const reviewReceipts=records.flatMap(record=>{
+      if(!record?.savedReviewProof?.recoverable || record.reviewContinuation?.state!=='skipped') return [];
+      try {this.savedReviewTarget(target,record);return [record.id];}
+      catch {return [];}
+    });
     const defaultTest=project?this.engine.store.projectTeam?.(project)?.requiredTest:'';
-    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},records,error};
+    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},records,reviewReceipts,error};
+  }
+  savedReviewTarget({thread,run},record) {
+    const {reviewContinuation:receipt,savedReviewProof:proof}=record || {};
+    if(receipt?.state==='resumed' || proof?.claimedAt) throw new Error('这次验证已接回原审查。');
+    if(!proof?.recoverable || receipt?.state!=='skipped' || record.kind!=='test' ||
+        !record.workbenchTest || record.state!=='passed' || record.exitCode!==0 || !isRequiredTestId(record.scriptId))
+      throw new Error('这条记录没有可接回的真实通过回执。');
+    if(this.closing || this.engine.busyProjects.has(thread.project.toLowerCase()) ||
+        this.projectJobs(projectTeamKey(thread.project)).length) throw new Error('项目正在执行，请稍后继续审查。');
+    if(run.workflow || !['failed','interrupted'].includes(run.state)) throw new Error('原轮次已取消或不符合继续条件。');
+    const ids={threadId:thread.id,runId:run.id,stepId:receipt.stepId,expectedAttempt:receipt.expectedAttempt};
+    const target=this.engine.retryTarget(ids),snapshot=this.engine.reviewContinuation(ids,target);
+    const {step}=target;
+    if(!Number.isSafeInteger(receipt.expectedAttempt) || receipt.expectedAttempt<1 ||
+        !Number.isFinite(step.finishedAt) || !Number.isFinite(record.startedAt) || !Number.isFinite(record.finishedAt) ||
+        record.startedAt<step.finishedAt || record.finishedAt<=step.finishedAt || record.finishedAt<record.startedAt ||
+        proof.key!==passedTestKey(reviewProofKey(thread,run,step,record),record) ||
+        run.steps.some(item=>item.state==='queued' && !['summary','review'].includes(item.kind)) ||
+        run.verifications.some(item=>item?.reviewContinuation?.state==='resumed' &&
+          item.reviewContinuation.stepId===step.id && item.reviewContinuation.expectedAttempt===receipt.expectedAttempt))
+      throw new Error('原审查已发生变化，或这次验证已接回。');
+    const project=projectTeamKey(thread.project);
+    for(const other of this.engine.store.threads.values()) {
+      if(projectTeamKey(other.project)!==project) continue;
+      if(latestProjectWrite(other)>record.startedAt || other.runs.some(item=>item!==run &&
+          item.state==='queued' && !item.parallel && !item.proposalId && item.steps.some(step=>step.access==='write')))
+        throw new Error('项目已有后续写入或排队的写入步骤。');
+      if(other.runs.some(item=>newerTestFailure(item,record)))
+        throw new Error('同一测试脚本已有更新的失败结果。');
+    }
+    return {ids,snapshot};
+  }
+  continueReview(reference) {
+    const target=this.engine.resolve(reference);
+    const record=target.run.verifications?.find(item=>item?.id===reference.id);
+    const {ids,snapshot}=this.savedReviewTarget(target,record);
+    this.engine.retry(ids,{record,snapshot,saved:true});
+    return record;
   }
   run(input) {
     const {thread,run}=this.engine.resolve(input);
@@ -148,6 +233,10 @@ class ProjectVerification {
     try {snapshot=this.engine.reviewContinuation(ids);}
     catch(error) {blocked=error.message;}
     return this.begin(thread,run,{kind,...spec,reviewContinuation},undefined,(record,signal)=>{
+      if(!signal.aborted && (this.closing || this.engine.closing) && record.savedReviewProof) {
+        skipReviewOnClose(record,'工作台关闭前未接回原审查。');
+        return;
+      }
       if(signal.aborted || record.state!=='passed' || blocked) {
         Object.assign(reviewContinuation,{state:'skipped',error:signal.aborted?'本次验证已停止。':
           record.state!=='passed'?'本次验证未通过。':blocked});
@@ -219,6 +308,10 @@ class ProjectVerification {
     if(this.closing) throw new Error('工作台正在关闭。');
     if(!inFlight && [...this.active.values()].some(job=>job.runId===run.id)) throw new Error('这轮任务正在验证。');
     const record={id:randomUUID(),state:'running',startedAt:Date.now(),...spec};
+    const step=spec.reviewContinuation && run.steps.find(item=>item.id===spec.reviewContinuation.stepId);
+    const binding=spec.kind==='test' && step?.access==='read' && step.verdict==='unverified' &&
+      spec.reviewContinuation.expectedAttempt===(step.attempt || 1) && Number.isFinite(step.finishedAt)
+      ? {run,step,key:reviewProofKey(thread,run,step,record)}:null;
     if(!run.verifications) run.verifications=[];
     run.verifications.push(record);
     const controller=new AbortController();
@@ -228,15 +321,15 @@ class ProjectVerification {
       this.active.delete(record.id);run.verifications.pop();throw error;
     }
     const effective=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
-    active.job=this.complete(thread,record,effective,onComplete,inFlight).finally(()=>this.active.delete(record.id));
+    active.job=this.complete(thread,record,effective,onComplete,inFlight,binding).finally(()=>this.active.delete(record.id));
     return active.job;
   }
-  async complete(thread,record,signal,onComplete,inFlight) {
+  async complete(thread,record,signal,onComplete,inFlight,binding) {
     try {
       if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
       signal.throwIfAborted();
       const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal}):await this.browser.run(record,signal);
-      const {image,url,...outcome}=result;
+      const {image,url,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,...outcome}=result;
       if(url) record.finalUrl=url;
       if(image?.length) {
         try {
@@ -247,9 +340,17 @@ class ProjectVerification {
         } catch(e) {record.evidenceError='截图未能保存。'+e.message;}
       }
       Object.assign(record,outcome);
+      if(record.kind==='test' && isTestProcessResult(result)) record.workbenchTest=true;
     } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',
       error:signal.aborted && record.automaticReview?'自动补测已停止。':String(e.message || e).slice(0,1600)});}
     record.finishedAt=record.finishedAt || Date.now();
+    if(!signal.aborted && binding && record.workbenchTest && record.state==='passed' && record.exitCode===0 &&
+        record.startedAt>=binding.step.finishedAt && record.finishedAt>binding.step.finishedAt &&
+        binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
+      record.savedReviewProof={key:passedTestKey(binding.key,record)};
+      // Automatic verification already saves before the engine tries the handoff.
+      if(!record.automaticReview) this.engine.save(thread);
+    }
     onComplete?.(record,signal);
     this.engine.save(thread);
     return record;
@@ -277,4 +378,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose};

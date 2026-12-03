@@ -247,6 +247,7 @@ function registerHandlers() {
       return verification.browser.preview(ref.url);
     },
     verifyProject:(ref:RunRef & Record<string,unknown>)=>verification.run(ref),
+    verificationContinueReview:(ref:RunRef & {id:string})=>verification.continueReview(ref),
     recheckRequiredTest:(ref:RunRef & {id?:string})=>verification.recheckRequired(ref),
     verificationCancel:(ref:RunRef & {id:string})=>verification.cancel(ref),
     verificationImage:(ref:RunRef & {id:string})=>verification.image(ref),

@@ -38,7 +38,7 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'saveDeliveryRecord','openAutomationDeliveryRecord','retryAutomationDeliveryRecord',
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
   'automationOverview','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits',
-  'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage',
+  'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage','verificationContinueReview',
   'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
   'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',
   'previewPlugin','installPlugin','togglePlugin','removePlugin','resolvePluginCommand','exportPluginExample',

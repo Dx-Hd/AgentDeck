@@ -71,7 +71,7 @@ function EvidenceImage({record,threadId,runId,api}) {
   </div>;
 }
 
-function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,threadId,runId,api,now,hit}) {
+function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continueError,canRun,cancelling,threadId,runId,api,now,hit}) {
   const running=record.state==='running';
   const elapsed=verificationDuration((record.finishedAt ?? (running?now:NaN))-record.startedAt);
   const browser=record.kind==='browser';
@@ -90,10 +90,13 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,
       {Number.isInteger(record.exitCode) && <span>退出码 {record.exitCode}</span>}
       {record.reviewContinuation && <span data-testid={'verification-review-status-'+record.id}>
         {continuationNames[record.reviewContinuation.state]}</span>}
+      {onContinue && <button type="button" className="project-text-action" disabled={!canRun}
+        data-testid={'verification-continue-saved-'+record.id} onClick={onContinue}>用这次结果继续审查</button>}
       {running?(!record.legacy && <button type="button" className="project-text-action" disabled={cancelling} data-testid={'verification-cancel-'+record.id} onClick={()=>onStop(record.id)}>{cancelling?'正在停止…':'停止验证'}</button>):
         repeatable && <button type="button" className="project-text-action" disabled={!canRun} data-testid={'verification-rerun-'+record.id}
           title={record.required?'复测本轮必跑脚本并更新任务结果':'使用这条记录的原脚本或浏览器步骤再次验证'} onClick={()=>onRepeat(record)}><Icon name="retry" size={12}/>{record.required?'复测必跑测试':'重新运行'}</button>}
     </div>
+    {continueError && <p className="inline-error" role="alert">{continueError}</p>}
     {expanded && <div className="verify-record-body">
       {record.command && <code>{key==='command'?origin:record.command}</code>}{record.url && <code>{key==='url'?origin:record.url}</code>}{record.finalUrl && (record.finalUrl!==record.url || key==='finalUrl') && <p>结束地址 <code>{key==='finalUrl'?origin:record.finalUrl}</code></p>}
       {record.error && <p className="inline-error">{key==='error'?origin:record.error}</p>}
@@ -157,14 +160,16 @@ function BrowserSteps({fields,onChange}) {
 function VerificationWorkspace({project,threadId,run,request,reviewContinuation,visible,api,draft,onDraft}) {
   const runId=run?.id || '',snapshot=run?.verifications || noRecords;
   const [token,setToken]=useState(0),[serverAction,setServerAction]=useState(''),[pending,setPending]=useState(false),[cancelling,setCancelling]=useState('');
-  const [notice,setNotice]=useState(''),[completed,setCompleted]=useState([]),[expanded,setExpanded]=useState(null);
+  const [notice,setNotice]=useState(''),[completed,setCompleted]=useState([]),[expanded,setExpanded]=useState(null),[continuing,setContinuing]=useState(false);
+  const [continueError,setContinueError]=useState(null);
   const [selectedRequest,setSelectedRequest]=useState(null);
   const hit=useHistoryHit('verification',runId);
   const [now,setNow]=useState(Date.now);
   const mounted=useRef(false),sendLock=useRef(false),controlLock=useRef(false),history=useRef(null);
   useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
   useEffect(()=>{if(!visible)setSelectedRequest(null);},[visible]);
-  const revision=snapshot.map((record,index)=>record && receiptId(record,index)+':'+record.state).join('|');
+  const revision=JSON.stringify([run?.state,snapshot.map((record,index)=>record &&
+    [receiptId(record,index),record.state,record.reviewContinuation?.state])]);
   const state=useInfo({api,visible,threadId,runId,project,revision,working:Boolean(pending || serverAction || cancelling),token});
   const info=state?.info,server=info?.server;
   const records=useMemo(()=>{
@@ -181,7 +186,7 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
     return ()=>cancelAnimationFrame(frame);
   },[request,visible,focused,hasFocused]);
   const last=records.at(-1),running=records.find(record=>record.state==='running' && !record.legacy);
-  const canRun=Boolean(project && threadId && runId && !running && !pending);
+  const canRun=Boolean(project && threadId && runId && !running && !pending && !continuing);
   const canRecheck=Boolean(canRun && api.recheckRequiredTest && run.requiredTest && !['running','queued'].includes(run.state) &&
     run.steps?.length && run.steps.every(step=>step.state==='completed'));
   const serverLive=['starting','running','stopping'].includes(server?.state);
@@ -224,6 +229,15 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
     try {await api.verificationCancel({threadId,runId,id});}
     catch(problem){if(mounted.current)setNotice(human(problem));}
     finally {if(mounted.current){setCancelling('');refresh();}}
+  }
+  async function continueReview(record) {
+    if(!canRun || sendLock.current) return;
+    sendLock.current=true;setContinuing(true);setExpanded(record.id);setContinueError(null);
+    try {
+      const result=await api.verificationContinueReview({threadId,runId,id:record.id});
+      if(mounted.current) setCompleted(old=>mergeVerifications(old,[result]));
+    } catch(problem){if(mounted.current)setContinueError({id:record.id,message:human(problem)});}
+    finally {sendLock.current=false;if(mounted.current){setContinuing(false);refresh();}}
   }
   function repeat(record) {
     if(record.required) return submit(record.legacy?{}:{id:record.id},true);
@@ -272,8 +286,10 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
     <section className="verify-history" ref={history} tabIndex={-1} aria-label="本轮验证记录" data-testid="verification-history"><h3>本轮验证记录 <span>{records.length}</span></h3>
       {!last?<p className="verify-note">执行后，这里会保留结果和日志。</p>:records.slice().reverse().map(record=>{
         const open=(expanded ?? last.id)===record.id;
-        return <RecordCard key={record.id} record={record} expanded={open} hit={hit?.recordId===record.id?hit:null} onExpand={()=>setExpanded(open?'':record.id)} onRepeat={repeat} onStop={stop}
-          canRun={record.required?canRecheck:canRun} cancelling={cancelling===record.id} threadId={threadId} runId={runId} api={api} now={now}/>;
+        const onContinue=api.verificationContinueReview && info?.reviewReceipts?.includes(record.id) &&
+          record.reviewContinuation?.state!=='resumed'?()=>continueReview(record):undefined;
+        return <RecordCard key={record.id} record={record} expanded={open} hit={hit?.recordId===record.id?hit:null} onExpand={()=>setExpanded(open?'':record.id)} onRepeat={repeat} onStop={stop} onContinue={onContinue}
+          continueError={continueError?.id===record.id?continueError.message:''} canRun={record.required?canRecheck:canRun} cancelling={cancelling===record.id} threadId={threadId} runId={runId} api={api} now={now}/>;
       })}
     </section>
   </>;

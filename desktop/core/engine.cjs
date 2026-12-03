@@ -24,7 +24,7 @@ const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./wor
 const recovery=require('./run-recovery.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
-const {settleRequiredTest,reviewContinuationError,automaticReviewStep}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,automaticReviewStep,skipReviewOnClose}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
 const {codexQuotaSkipReason}=require('./codex-provider.cjs');
@@ -915,9 +915,9 @@ class Engine {
     return JSON.stringify([run.state,run.finishedAt,run.steps.map(item=>
       [item.id,item.state,item.attempt,item.startedAt,item.finishedAt,item.verdict])]);
   }
-  checkReviewContinuation(ids,target,{record,snapshot}) {
+  checkReviewContinuation(ids,target,{record,snapshot,saved}) {
     const {run,step}=target,receipt=record.reviewContinuation;
-    if(!run.verifications?.includes(record) || record.state!=='passed' || receipt?.state!=='pending' ||
+    if(!run.verifications?.includes(record) || record.state!=='passed' || receipt?.state!==(saved?'skipped':'pending') ||
         (record.automaticReview && record.exitCode!==0) ||
         receipt.stepId!==step.id || receipt.expectedAttempt!==ids.expectedAttempt ||
         this.reviewContinuation(ids,target)!==snapshot) throw new Error('本轮或原审查已发生变化。');
@@ -936,6 +936,9 @@ class Engine {
       if(edit.runId!==run.id || edit.state!=='failed' || this.commits.has(edit.id)) throw new Error('这条试改已处理，无法重复执行。');
       Object.assign(edit,{state:'running',error:'',updatedAt:now()});
     }
+    const saved=continuation?.saved && continuation.record;
+    const previous=saved && {step:structuredClone(step),state:run.state,error:run.error,finishedAt:run.finishedAt,
+      receipt:{...saved.reviewContinuation}};
     for(const s of run.steps) {
       if(s===step || (!continuation && !run.parallel && ['cancelled','interrupted'].includes(s.state))) {
         requeueStep(s,s===step?replacement:null);
@@ -945,7 +948,23 @@ class Engine {
     if(ids.previewNote!==undefined) step.previewNote=ids.previewNote.trim();
     if(run.parallel) Object.assign(run.parallel,{state:'preparing',error:''});
     if(continuation) this.attachReviewVerification(step,continuation.record);
-    run.state='queued';run.error='';run.finishedAt=undefined;this.save(thread);this.enqueue(thread,run);
+    if(saved) {
+      saved.savedReviewProof.claimedAt=now();
+      delete saved.reviewContinuation.error;
+    }
+    run.state='queued';run.error='';run.finishedAt=undefined;
+    try {this.save(thread);}
+    catch(error) {
+      if(previous) {
+        for(const key of Object.keys(step)) delete step[key];
+        Object.assign(step,previous.step);
+        Object.assign(run,{state:previous.state,error:previous.error,finishedAt:previous.finishedAt});
+        saved.reviewContinuation=previous.receipt;
+        delete saved.savedReviewProof.claimedAt;
+      }
+      throw error;
+    }
+    this.enqueue(thread,run);
   }
   transferRunStep(ids) {
     const {thread,run}=this.resolve(ids);
@@ -1023,12 +1042,15 @@ class Engine {
       requeueStep(step,null);
       this.attachReviewVerification(step,record);
     } catch(error) {
-      Object.assign(record.reviewContinuation,{state:'skipped',error:errorText(error)});
+      if(this.closing && !signal.aborted) skipReviewOnClose(record,errorText(error));
+      else Object.assign(record.reviewContinuation,{state:'skipped',error:errorText(error)});
     }
     this.save(thread);
     return record.reviewContinuation.state==='resumed';
   }
   async execute(thread,run,signal) {
+    const savedReviewReceipt=run.verifications?.find(record=>record?.savedReviewProof?.claimedAt &&
+      run.steps.some(step=>step.state==='queued' && step.reviewVerificationId===record.id));
     if(run.awaitingQuotaRecheck) {
       const reason=await codexQuotaSkipReason(this.readAutomationQuota,signal,run.source.codexReservePercent);
       const cancelled=signal.aborted || this.closing;
@@ -1067,8 +1089,8 @@ class Engine {
         if(s.access==='write' || seen.has(s.roleId)) return false;
         seen.add(s.roleId);return true;
       }).slice(0,3);
-      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project)));
-      if(run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind))) {
+      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt)));
+      if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind)))) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
@@ -1082,7 +1104,7 @@ class Engine {
         }
       }
       if(run.steps.some(s=>s.state==='failed')) {
-        const original=this.autoReviewValidation && automaticReviewStep(run);
+        const original=!savedReviewReceipt && this.autoReviewValidation && automaticReviewStep(run);
         if(!original || signal.aborted || this.closing || !await this.automaticallyVerifyReview(thread,run,original,signal)) break;
       }
     }
@@ -1091,7 +1113,10 @@ class Engine {
       run.state='cancelled';run.error='已停止派活。已完成的交付已保存。';
     } else if(run.steps.every(s=>s.state==='completed')) {
       if(criteria) await this.recordDelivery(thread,run,{settle:!run.requiredTest});
-      if(run.requiredTest) {
+      if(run.requiredTest && savedReviewReceipt) {
+        if(savedReviewReceipt.scriptId===run.requiredTest) savedReviewReceipt.required=true;
+        settleRequiredTest(run);
+      } else if(run.requiredTest) {
         if(!this.requiredValidation) throw new Error('项目必跑测试服务尚未就绪。');
         await this.requiredValidation(thread,run,project,signal);
         if(signal.aborted) {run.state='cancelled';run.error='已停止项目必跑测试。';}
@@ -1143,7 +1168,7 @@ class Engine {
       run.steps.push(createStep(step.role,'summary','汇总各职位实际完成的工作、产物和验证结果',Array.from(items.values(),s=>s.id),true));
     }
   }
-  applyReview(run,step,text) {
+  applyReview(run,step,text,allowRepair=true) {
     const review=P.jsonReply(text);
     if(!['pass','fail','unverified'].includes(review?.verdict) || typeof review.summary!=='string' || !review.summary.trim() || !Array.isArray(review.checks) || review.checks.some(check=>typeof check!=='string')) throw new Error('审查员没有提供可核对的验收结果。');
     step.verdict=review.verdict;
@@ -1152,7 +1177,7 @@ class Engine {
     const upstream=P.upstream(run,step);
     const owner=step.parentStepId && run.steps.find(s=>s.id===step.parentStepId);
     const writer=owner ? (owner.access==='write'?owner:null) : upstream.filter(s=>s.access==='write').at(-1);
-    if(review.verdict==='fail' && !run.workflow && !run.reviewOnly && writer && !step.repairOfStepId && !step.repairStepId && (owner || !run.repairIssued)) {
+    if(allowRepair && review.verdict==='fail' && !run.workflow && !run.reviewOnly && writer && !step.repairOfStepId && !step.repairStepId && (owner || !run.repairIssued)) {
       if(!owner) run.repairIssued=true;
       step.detail='发现问题，已交回'+writer.roleName;
       const fix=createStep(writer.role,'work','修正审查员已指出的问题，然后重新验证。',[step.id]);
@@ -1167,7 +1192,7 @@ class Engine {
     }
     throw new Error((review.verdict==='fail'?'验收未通过。':'验收仍待验证。')+review.summary);
   }
-  async runOne(thread,run,step,runSignal,project) {
+  async runOne(thread,run,step,runSignal,project,allowRepair=true) {
     const mayHandoff=Boolean(run.handoffVersion && !step.deliveryRemediation && ['work','continue'].includes(step.kind));
     const peers=mayHandoff?H.peers(run,step):undefined;
     const schema=step.kind==='plan'?P.planSchema:step.kind==='review'?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined;
@@ -1265,7 +1290,7 @@ class Engine {
       step.output=P.bounded(response.text,160000);step.detail='已收到工具的完成回执';
       if(step.kind==='plan' || step.kind==='review') step.rawOutput=step.parentStepId?response.text:step.output;
       if(step.kind==='plan') this.addPlan(run,step,response.text);
-      if(step.kind==='review') this.applyReview(run,step,response.text);
+      if(step.kind==='review') this.applyReview(run,step,response.text,allowRepair);
       if(mayHandoff) {
         const receipt=H.readReceipt(response.text,step);
         if(receipt.action!=='complete') H.add(run,step,receipt,createStep);
