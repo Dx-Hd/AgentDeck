@@ -125,6 +125,34 @@ try {
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
 let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='',retriedReview;
+const reviewDispatches=new Map(),writerDispatches=new Map();
+const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
+const createProviders=providers.createProviders;
+providers.createProviders=(...args)=>{
+  const adapters=createProviders(...args),runStep=adapters.runStep;
+  return {...adapters,async runStep(call) {
+    const marker=call.prompt.match(/窗口接回审查-(成功|改轮)/)?.[0];
+    if(!marker) return runStep(call);
+    if(call.schema?.properties?.tasks) return {text:JSON.stringify({reply:'实施后核对',tasks:[
+      {key:'edit',role:'developer',goal:'写文件',after:[]},
+      {key:'check',role:'reviewer',goal:'核对窗口证据',after:['edit']},
+    ]})};
+    if(call.role.id==='developer' && call.role.access==='write') {
+      writerDispatches.set(marker,(writerDispatches.get(marker) || 0)+1);
+      fs.appendFileSync(path.join(call.project,marker+'.txt'),'实际写入\n');
+    }
+    if(call.schema?.properties?.verdict) {
+      const calls=reviewDispatches.get(marker) || [];
+      calls.push({prompt:call.prompt,sessionId:call.sessionId,role:call.role});
+      reviewDispatches.set(marker,calls);
+      const passed=call.prompt.includes('浏览器验证 · 通过');
+      return {sessionId:marker,text:JSON.stringify({
+        verdict:passed?'pass':'unverified',summary:passed?'已独立核对窗口回执':'缺少窗口回执',checks:[],
+      })};
+    }
+    return {text:'本职位已完成'};
+  }};
+};
 const handle=ipcMain.handle.bind(ipcMain);
 ipcMain.handle=(channel,original)=>{
   if(channel==='deck:threadDetail' || channel==='deck:selectedDetail')return handle(channel,async(...args)=>{
@@ -279,10 +307,15 @@ async function verify() {
   if(!await read('panel-tab-verification','tagName'))await click('toggle-inspector');
   await present('panel-tab-verification');await click('panel-tab-verification');
   await present('verification-url');
-  const server=createServer((request,response)=>{
-    if(request.url==='/board-verification')return; // Keep this real Chromium check in flight until cancelled.
+  function stockPage(response) {
     response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});
     response.end('<!doctype html><meta charset="utf-8"><p id="stock">库存 3 件</p>');
+  }
+  let pendingStock;
+  const server=createServer((request,response)=>{
+    if(request.url==='/board-verification')return; // Keep this real Chromium check in flight until cancelled.
+    if(['/continue-cancel','/continue-new-round'].includes(request.url)) {pendingStock=response;return;}
+    stockPage(response);
   });
   server.listen(0,'127.0.0.1');
   try {
@@ -488,9 +521,98 @@ async function verify() {
       await dom(ref=>window.agentDeck.verificationCancel(ref),{...boardRef,id:running.id});
       assert.equal((await dom(()=>window.boardVerification)).state,'interrupted');
     }
+    const choice='verification-continue-review',runBrowserButton='verification-browser-run';
+    const runDetail=async ref=>(await dom(threadId=>window.agentDeck.threadDetail({threadId}),ref.threadId))
+      .thread.runs.find(run=>run.id===ref.runId);
+    const send=input=>dom(input=>window.agentDeck.send(input),input);
+    async function openReview(marker) {
+      const refs=await send({text:marker+'。请 @开发工程师 写文件，再请 @审查员 核对。'});
+      const run=await wait('原审查待验证',async()=>{
+        const current=await runDetail(refs);
+        return current?.state==='failed' && current;
+      });
+      const review=run.steps.find(step=>step.kind==='review');
+      assert.equal(review.verdict,'unverified');
+      await present('thread-'+refs.threadId);
+      await click('thread-'+refs.threadId);
+      const link='open-verification-'+refs.runId;
+      await present(link);
+      await click(link);
+      await present(choice);
+      assert.equal(await read(choice,'checked'),false);
+      return {...refs,review};
+    }
+    async function submitBrowser(route,selector,optIn=true) {
+      await type('verification-url',base+route);
+      await type('verification-step-selector-0',selector);
+      await type('verification-step-value-0','库存 3 件');
+      await wait('窗口可提交本次验证',async()=>(await read(runBrowserButton,'disabled'))===false);
+      if(optIn) await click(choice);
+      await click(runBrowserButton);
+    }
+    async function verificationReceipt(ref,count,state) {
+      return wait('窗口验证结束 '+state,async()=>{
+        const items=(await runDetail(ref))?.verifications || [];
+        return items.length===count && items.at(-1)?.state===state && items.at(-1);
+      });
+    }
+    async function assertReviewStatus(record,status) {
+      const id='verification-review-status-'+record.id;
+      await wait(status,async()=>(await read(id))===status);
+    }
+    const passMarker='窗口接回审查-成功',passRef=await openReview(passMarker);
+    await submitBrowser('/continue-default','#stock',false);
+    assert.equal((await verificationReceipt(passRef,1,'passed')).reviewContinuation,undefined);
+    assert.equal(reviewDispatches.get(passMarker).length,1);
+    await submitBrowser('/continue-failed','[');
+    const failedReceipt=await verificationReceipt(passRef,2,'failed');
+    await assertReviewStatus(failedReceipt,'未接回原审查');
+    assert.equal(await read(choice,'checked'),false);
+    assert.equal(reviewDispatches.get(passMarker).length,1);
+    await submitBrowser('/continue-cancel','#stock');
+    await wait('真实浏览器已访问待取消地址',()=>pendingStock?.req.url==='/continue-cancel');
+    await present('verification-active-stop');
+    await click('verification-active-stop');
+    const cancelledReceipt=await verificationReceipt(passRef,3,'interrupted');
+    await assertReviewStatus(cancelledReceipt,'未接回原审查');
+    assert.equal(await read(choice,'checked'),false);
+    assert.equal(reviewDispatches.get(passMarker).length,1);
+    await submitBrowser('/continue-passed','#stock');
+    const passedReceipt=await verificationReceipt(passRef,4,'passed');
+    await assertReviewStatus(passedReceipt,'已接回原审查');
+    const completed=await wait('原审查复审完成',async()=>{
+      const run=await runDetail(passRef);
+      return run.state==='completed' && run;
+    });
+    const original=completed.steps.find(step=>step.id===passRef.review.id);
+    assert.equal(original.attempt,2);
+    assert.equal(original.verdict,'pass');
+    assert.equal(original.attemptHistory[0].verdict,'unverified');
+    assert.deepEqual(passedReceipt.reviewContinuation,{state:'resumed',stepId:original.id,expectedAttempt:1});
+    const calls=reviewDispatches.get(passMarker);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].sessionId,passMarker);
+    assert.deepEqual(calls[1].role,calls[0].role);
+    assert.match(calls[1].prompt,/浏览器验证 · 通过/);
+    assert.equal(writerDispatches.get(passMarker),1);
+    assert.equal(fs.readFileSync(path.join(project,passMarker+'.txt'),'utf8'),'实际写入\n');
+
+    const nextMarker='窗口接回审查-改轮',nextRef=await openReview(nextMarker);
+    await submitBrowser('/continue-new-round','#stock');
+    await wait('真实浏览器已访问待释放地址',()=>pendingStock?.req.url==='/continue-new-round');
+    const next=await send({threadId:nextRef.threadId,text:'请 @开发工程师 只读说明窗口改轮。'});
+    assert.notEqual(next.runId,nextRef.runId);
+    stockPage(pendingStock);
+    const staleReceipt=await verificationReceipt(nextRef,1,'passed');
+    await assertReviewStatus(staleReceipt,'未接回原审查');
+    assert.match(staleReceipt.reviewContinuation.error,/新对话/);
+    assert.equal((await runDetail(nextRef)).steps.find(step=>step.id===nextRef.review.id).attempt,1);
+    assert.equal(reviewDispatches.get(nextMarker).length,1);
+    assert.equal(writerDispatches.get(nextMarker),1);
   } finally {server.close();}
   console.log('PASS 最近完成跨项目排序与筛选，交付回看后保留视图和项目筛选，主动返回看板后待办入口与计数正常。');
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
+  console.log('PASS 真实 Chromium 补测通过仅接回一次原审查，写入只执行一次。默认验证、失败、取消、在途改轮均未额外派发。');
   console.log('PASS 真实 Chromium 与项目测试在同一轮各自直达最新存档，保留原话和历史搜索。浏览器失败不会被后续项目测试覆盖，必跑测试保留独立状态。');
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');

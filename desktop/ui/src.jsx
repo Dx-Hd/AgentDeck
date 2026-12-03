@@ -544,7 +544,7 @@ function App() {
     setInspected(previous=>({run,step,file,location,panel:'diff',diffRevision:(previous.diffRevision || 0)+1}));
     setRailOpen(true);
   }
-  function showVerification(run,recordId) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId});setRailOpen(true);}
+  function showVerification(run,recordId,reviewContinuation) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId,reviewContinuation});setRailOpen(true);}
   function showGitDelivery(run) {setVisualFocus(null);setInspected({run,step:null,panel:'git'});setRailOpen(true);}
   function showParallel(run,step=null,recordId) {setVisualFocus(null);setInspected({run,step,panel:'parallel',recordId});setRailOpen(true);}
   function openGitEvidence(run,record) {

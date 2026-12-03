@@ -31,11 +31,13 @@ function requeueStep(step, replacement) {
       attempt, state:step.state, provider:step.provider, model:step.model, effort:step.effort,
       requested:requestedProfile(step), startedAt:step.startedAt, finishedAt:step.finishedAt,
       error:step.error || step.detail || '', files:[...(step.files || [])],
+      ...(step.verdict?{verdict:step.verdict}:{}),
       ...(step.failure?{failure:{...step.failure}}:{}),...(step.sessionId?{sessionId:step.sessionId}:{}),
       output:(step.output || '').slice(0, 4000), ...(step.rawOutput?{rawOutput:step.rawOutput.slice(0,4000)}:{}), diff:(step.diff || '').slice(0, 6000),
     });
   }
   step.attempt = attempted ? attempt + 1 : attempt;
+  delete step.reviewVerificationId;
   if (replacement) {
     // This is the step's run-time snapshot. A new delegation can resume the
     // same assignment with it. Other scheduled steps keep their own snapshot.

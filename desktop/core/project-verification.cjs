@@ -51,9 +51,14 @@ class ProjectVerification {
       let changed=false;
       for(const run of thread.runs) {
         for(const record of run.verifications || []) {
-          if(record?.state!=='running') continue;
-          Object.assign(record,{state:'interrupted',finishedAt:Date.now(),error:'上次验证在取得结果前中断。'});
-          changed=true;
+          if(record?.state==='running') {
+            Object.assign(record,{state:'interrupted',finishedAt:Date.now(),error:'上次验证在取得结果前中断。'});
+            changed=true;
+          }
+          if(record?.reviewContinuation?.state==='pending') {
+            Object.assign(record.reviewContinuation,{state:'skipped',error:'工作台关闭前未接回原审查。'});
+            changed=true;
+          }
         }
         if(run.state==='completed' && run.steps.length && run.steps.every(step=>step.state==='completed') && requiredTestError(run)) {
           settleRequiredTest(run);
@@ -77,7 +82,26 @@ class ProjectVerification {
     if(kind==='browser') spec=checkedBrowser(input);
     else if(kind==='test' && isRequiredTestId(input.scriptId)) spec={scriptId:input.scriptId};
     else throw new Error('请选择项目已有的测试或浏览器操作。');
-    return this.begin(thread,run,{kind,...spec});
+    const selected=input.reviewContinuation;
+    if(selected===undefined) return this.begin(thread,run,{kind,...spec});
+    const {stepId,expectedAttempt}=selected || {};
+    if(typeof stepId!=='string' || !stepId || !Number.isSafeInteger(expectedAttempt) || expectedAttempt<1)
+      throw new Error('请选择明确的原审查步骤和尝试次数。');
+    const ids={threadId:thread.id,runId:run.id,stepId,expectedAttempt};
+    const reviewContinuation={stepId,expectedAttempt,state:'pending'};
+    let snapshot,blocked;
+    try {snapshot=this.engine.reviewContinuation(ids);}
+    catch(error) {blocked=error.message;}
+    return this.begin(thread,run,{kind,...spec,reviewContinuation},undefined,(record,signal)=>{
+      if(signal.aborted || record.state!=='passed' || blocked) {
+        Object.assign(reviewContinuation,{state:'skipped',error:signal.aborted?'本次验证已停止。':
+          record.state!=='passed'?'本次验证未通过。':blocked});
+        return;
+      }
+      // Keep the verification receipt even if the original review is no longer eligible.
+      try {this.engine.retry(ids,{record,snapshot});}
+      catch(error) {Object.assign(reviewContinuation,{state:'skipped',error:error.message});}
+    });
   }
   async validateRequiredTest(project,scriptId) {
     if(scriptId==null || scriptId==='') return;
@@ -141,7 +165,7 @@ class ProjectVerification {
       Object.assign(record,outcome);
     } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',error:String(e.message || e).slice(0,1600)});}
     record.finishedAt=record.finishedAt || Date.now();
-    onComplete?.(record);
+    onComplete?.(record,signal);
     this.engine.save(thread);
     return record;
   }

@@ -11,6 +11,7 @@
 .verify-heading > span { min-width: 0; gap: 4px; color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
 .verify-tools { flex-wrap: wrap; margin: 6px 0 1px; }
 .verification-pane .project-text-action { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.verify-review-choice { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 12px; }
 .verify-section, .verify-history { display: grid; gap: 8px; margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--border); }
 .verify-section h3, .verify-history h3 { gap: 5px; font-size: 13px; font-weight: 600; }
 .verify-history h3 > span { color: var(--text-muted); font-size: 11px; }

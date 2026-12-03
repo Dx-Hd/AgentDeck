@@ -99,17 +99,19 @@ function recentHistory(thread,run) {
   }).join('\n\n');
 }
 
-function reviewVerificationContext(run,previous) {
+function reviewVerificationContext(run,previous,verificationId) {
   const reviewFinishedAt=previous?.finishedAt;
-  if(!Number.isFinite(reviewFinishedAt)) return '';
   const states=new Map([['passed','通过'],['failed','失败'],['interrupted','中断']]);
   const latestByKind=new Map();
   for(const record of run.verifications || []) {
     if(!['test','browser'].includes(record?.kind) || !states.has(record.state) ||
-        !Number.isFinite(record.finishedAt) || record.finishedAt<=reviewFinishedAt ||
+        !Number.isFinite(record.finishedAt) ||
         !Number.isFinite(new Date(record.finishedAt).getTime())) continue;
+    const selected=record.id===verificationId && Boolean(verificationId);
+    if(!selected && (!Number.isFinite(reviewFinishedAt) || record.finishedAt<=reviewFinishedAt)) continue;
     const latest=latestByKind.get(record.kind);
-    if(!latest || record.finishedAt>=latest.finishedAt) latestByKind.set(record.kind,record);
+    if(!selected && verificationId && latest?.id===verificationId) continue;
+    if(selected || !latest || record.finishedAt>=latest.finishedAt) latestByKind.set(record.kind,record);
   }
   if(!latestByKind.size) return '';
   const receipts=Array.from(latestByKind.values(),record=>{
@@ -150,7 +152,7 @@ function retryContext(step,run) {
   }
   if(previous?.diff && step.access==='write') parts.push('中断前记录的改动节选，请以当前文件为准：\n'+bounded(previous.diff,4000));
   if(reviewRetry) {
-    const evidence=reviewVerificationContext(run,previous);
+    const evidence=reviewVerificationContext(run,previous,step.reviewVerificationId);
     if(evidence) parts.push(evidence);
   }
   if(transferred) {

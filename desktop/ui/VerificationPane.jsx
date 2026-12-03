@@ -6,6 +6,7 @@ import './verification.css';
 
 const actionNames={fill:'填写',click:'点击',assertText:'断言文字'};
 const statusNames={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
+const continuationNames={pending:'验证通过后继续审查',resumed:'已接回原审查',skipped:'未接回原审查'};
 const serverNames={running:'运行中',starting:'启动中',stopping:'停止中',stopped:'已停止',failed:'启动失败',idle:'未启动'};
 const noRecords=[];
 const human=error=>String(error?.message || error || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
@@ -87,6 +88,8 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,
     <div className="verify-record-meta"><time title={new Date(record.startedAt).toLocaleString('zh-CN',{hour12:false})}>{timeText(record.startedAt)}</time>
       {elapsed && <span data-testid={'verification-duration-'+record.id}>{elapsed}</span>}
       {Number.isInteger(record.exitCode) && <span>退出码 {record.exitCode}</span>}
+      {record.reviewContinuation && <span data-testid={'verification-review-status-'+record.id}>
+        {continuationNames[record.reviewContinuation.state]}</span>}
       {running?(!record.legacy && <button type="button" className="project-text-action" disabled={cancelling} data-testid={'verification-cancel-'+record.id} onClick={()=>onStop(record.id)}>{cancelling?'正在停止…':'停止验证'}</button>):
         repeatable && <button type="button" className="project-text-action" disabled={!canRun} data-testid={'verification-rerun-'+record.id}
           title={record.required?'复测本轮必跑脚本并更新任务结果':'使用这条记录的原脚本或浏览器步骤再次验证'} onClick={()=>onRepeat(record)}><Icon name="retry" size={12}/>{record.required?'复测必跑测试':'重新运行'}</button>}
@@ -94,6 +97,7 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,
     {expanded && <div className="verify-record-body">
       {record.command && <code>{key==='command'?origin:record.command}</code>}{record.url && <code>{key==='url'?origin:record.url}</code>}{record.finalUrl && (record.finalUrl!==record.url || key==='finalUrl') && <p>结束地址 <code>{key==='finalUrl'?origin:record.finalUrl}</code></p>}
       {record.error && <p className="inline-error">{key==='error'?origin:record.error}</p>}
+      {record.reviewContinuation?.error && <p className="verify-note">{record.reviewContinuation.error}</p>}
       {rows.length>0 && <ol className="verify-result-list">{rows.map(({step,result},index)=>{
         const duration=verificationDuration(result?.durationMs ?? result?.elapsedMs ?? (result?.finishedAt-result?.startedAt));
         const state=result?.state || (running?'waiting':'skipped');
@@ -150,14 +154,16 @@ function BrowserSteps({fields,onChange}) {
   </li>)}</ol><button type="button" className="project-text-action" data-testid="verification-add-step" disabled={fields.length>=24} onClick={add}><Icon name="plus" size={13}/>添加步骤</button></div>;
 }
 
-function VerificationWorkspace({project,threadId,run,request,visible,api,draft,onDraft}) {
+function VerificationWorkspace({project,threadId,run,request,reviewContinuation,visible,api,draft,onDraft}) {
   const runId=run?.id || '',snapshot=run?.verifications || noRecords;
   const [token,setToken]=useState(0),[serverAction,setServerAction]=useState(''),[pending,setPending]=useState(false),[cancelling,setCancelling]=useState('');
   const [notice,setNotice]=useState(''),[completed,setCompleted]=useState([]),[expanded,setExpanded]=useState(null);
+  const [selectedRequest,setSelectedRequest]=useState(null);
   const hit=useHistoryHit('verification',runId);
   const [now,setNow]=useState(Date.now);
   const mounted=useRef(false),sendLock=useRef(false),controlLock=useRef(false),history=useRef(null);
   useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+  useEffect(()=>{if(!visible)setSelectedRequest(null);},[visible]);
   const revision=snapshot.map((record,index)=>record && receiptId(record,index)+':'+record.state).join('|');
   const state=useInfo({api,visible,threadId,runId,project,revision,working:Boolean(pending || serverAction || cancelling),token});
   const info=state?.info,server=info?.server;
@@ -197,12 +203,18 @@ function VerificationWorkspace({project,threadId,run,request,visible,api,draft,o
     catch(problem){if(mounted.current)setNotice(human(problem));}
     finally {controlLock.current=false;if(mounted.current){setServerAction('');refresh();}}
   }
-  async function submit(input,required=false) {
+  async function submit(input,required=false,allowContinuation=false) {
     if(!(required?canRecheck:canRun) || sendLock.current) return;
+    const continuation=allowContinuation && visible && selectedRequest===request && reviewContinuation;
+    setSelectedRequest(null);
     sendLock.current=true;setPending(true);setNotice('');setExpanded(null);
     try {
-      const result=await (required?api.recheckRequiredTest:api.verifyProject)({threadId,runId,...input});
-      if(mounted.current && result?.id)setCompleted(old=>mergeVerifications(old,[result]));
+      const result=await (required?api.recheckRequiredTest:api.verifyProject)({threadId,runId,...input,
+        ...(continuation?{reviewContinuation:continuation}:{})});
+      if(mounted.current && result?.id) {
+        setCompleted(old=>mergeVerifications(old,[result]));
+        if(continuation) setExpanded(result.id);
+      }
     } catch(problem){if(mounted.current)setNotice(human(problem));}
     finally {sendLock.current=false;if(mounted.current){setPending(false);refresh();}}
   }
@@ -240,16 +252,21 @@ function VerificationWorkspace({project,threadId,run,request,visible,api,draft,o
       {server?.url && localVerificationUrl(server.url)!==url && <button type="button" className="project-text-action" data-testid="verification-use-server-url" onClick={()=>update('url',server.url)}>使用脚本启动的地址</button>}
     </section>
     {!runId && <p className="verify-note" data-testid="verification-needs-run">运行一轮任务后，可把测试与浏览器验证记录保存到该轮。</p>}
+    {reviewContinuation && <label className="verify-review-choice">
+      <input type="checkbox" data-testid="verification-continue-review" disabled={!canRun}
+        checked={selectedRequest===request} onChange={event=>setSelectedRequest(event.target.checked?request:null)}/>
+      通过后继续审查
+    </label>}
     <section className="verify-section"><h3><Icon name="terminal" size={15}/>项目测试</h3>
       <div className="verify-script-row"><ScriptChoice scripts={info?.tests || []} selected={test?.id} onChange={value=>update('testScript',value)} id="verification-test-script" label="测试脚本"/>
-        <button type="button" className="project-action" data-testid="verification-test-run" disabled={!canRun || !test} onClick={()=>submit({kind:'test',scriptId:test.id})}>运行测试</button></div>
+        <button type="button" className="project-action" data-testid="verification-test-run" disabled={!canRun || !test} onClick={()=>submit({kind:'test',scriptId:test.id},false,true)}>运行测试</button></div>
       {test && <code className="verify-command">{test.command}</code>}
       {canRecheck && !records.some(record=>record.required) && <button type="button" className="project-text-action" data-testid="verification-required-start"
         onClick={()=>submit({},true)}><Icon name="retry" size={12}/>运行本轮必跑测试</button>}
     </section>
     <section className="verify-section"><h3><Icon name="verify" size={15}/>浏览器验证</h3>
       <BrowserSteps fields={draft.steps} onChange={value=>update('steps',value)}/>
-      <div className="verify-browser-submit"><button type="button" className="primary" data-testid="verification-browser-run" disabled={!canRun || !plan || !url} onClick={()=>submit({kind:'browser',url,steps:plan})}>验证网页</button>
+      <div className="verify-browser-submit"><button type="button" className="primary" data-testid="verification-browser-run" disabled={!canRun || !plan || !url} onClick={()=>submit({kind:'browser',url,steps:plan},false,true)}>验证网页</button>
         {runId && !url && <small>先填写上方的本机服务地址。</small>}</div>
     </section>
     <section className="verify-history" ref={history} tabIndex={-1} aria-label="本轮验证记录" data-testid="verification-history"><h3>本轮验证记录 <span>{records.length}</span></h3>
@@ -266,6 +283,9 @@ export default function VerificationPane({project,thread,runId,request,visible,a
   const runs=thread?.runs || [];
   const [choice,setChoice]=useState(runId || ''),[drafts,setDrafts]=useState({});
   const run=runs.find(item=>item.id===choice) || runs.at(-1);
+  const target=request?.run===run?.id && run===runs.at(-1) && !run?.parallel && !run?.proposalId && request?.reviewContinuation;
+  const reviewContinuation=target && run.steps.some(step=>step.id===target.stepId && step.state==='failed' &&
+    step.verdict==='unverified' && (step.attempt || 1)===target.expectedAttempt)?target:undefined;
   useEffect(()=>{if(runId)setChoice(runId);},[runId,request]);
   const key=run?.id || 'new';
   const emptyDraft=useMemo(()=>({url:null,serverScript:'',testScript:'',steps:[newStep()]}),[key]);
@@ -274,7 +294,7 @@ export default function VerificationPane({project,thread,runId,request,visible,a
       <div className="verify-heading"><h2>项目验证</h2><span title={project}><Icon name="folder" size={12}/>{projectName(project)}</span></div>
       {run && <label className="project-select">记录到任务轮次<select data-testid="verification-run" value={run.id} onChange={event=>setChoice(event.target.value)}>
         {runs.map((item,i)=><option value={item.id} key={item.id}>{i+1} · {item.prompt || '任务'}</option>)}</select></label>}
-      <VerificationWorkspace key={key} project={project} threadId={thread?.id || ''} run={run} request={request} visible={visible} api={api} draft={drafts[key] || emptyDraft}
+      <VerificationWorkspace key={key} project={project} threadId={thread?.id || ''} run={run} request={request} reviewContinuation={reviewContinuation} visible={visible} api={api} draft={drafts[key] || emptyDraft}
         onDraft={draft=>setDrafts(old=>({...old,[key]:draft}))}/>
     </>}
   </div>;

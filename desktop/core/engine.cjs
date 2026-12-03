@@ -794,7 +794,7 @@ class Engine {
     this.commits.set(id,operation);
     return operation;
   }
-  retry(ids) {
+  retryTarget(ids) {
     const {thread,run}=this.resolve(ids);
     if(run.parallel && this.parallel?.jobs?.has(run.id)) throw new Error('这组并行改动正在复核或采纳，请等待当前操作完成后重试。');
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后重试。');
@@ -805,6 +805,28 @@ class Engine {
     if(!step || !['failed','cancelled','interrupted'].includes(step.state)) throw new Error('请选择失败或中断的步骤。');
     if(thread.runs.at(-1)!==run) throw new Error('这轮之后已有新对话，请在最新一轮说明要补做的工作。');
     if(ids.expectedAttempt!==undefined && ids.expectedAttempt!==(step.attempt || 1)) throw new Error('该步骤已有新的执行记录，请查看最新结果后重试。');
+    return {thread,run,step};
+  }
+  reviewContinuation(ids, target=this.retryTarget(ids)) {
+    const {run,step}=target;
+    if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
+        step.access!=='read' || step.state!=='failed' || step.verdict!=='unverified' ||
+        ids.expectedAttempt!==(step.attempt || 1)) throw new Error('原审查已不符合继续条件。');
+    if(run.steps.some(item=>item!==step && item.kind==='review' && item.state==='running'))
+      throw new Error('同轮已有其他审查正在执行。');
+    if(run.steps.some(item=>item.access==='write' && item.state!=='completed' && item.state!=='skipped'))
+      throw new Error('同轮还有未完成的写入步骤，请先处理。');
+    return JSON.stringify([run.state,run.finishedAt,run.steps.map(item=>
+      [item.id,item.state,item.attempt,item.startedAt,item.finishedAt,item.verdict])]);
+  }
+  retry(ids, continuation) {
+    const target=this.retryTarget(ids),{thread,run,step}=target;
+    if(continuation) {
+      const {record,snapshot}=continuation,receipt=record.reviewContinuation;
+      if(!run.verifications?.includes(record) || record.state!=='passed' || receipt?.state!=='pending' ||
+          receipt.stepId!==step.id || receipt.expectedAttempt!==ids.expectedAttempt ||
+          this.reviewContinuation(ids,target)!==snapshot) throw new Error('本轮或原审查已发生变化。');
+    }
     const replacement=retryChoice(step,ids.modelOverride,id=>this.store.hasProvider(id));
     if(ids.previewNote!==undefined && (!run.proposalId || step.kind!=='review' || typeof ids.previewNote!=='string' || ids.previewNote.length>1500)) throw new Error('试用说明仅用于该选区的审查，最多 1500 字。');
     if(run.proposalId) {
@@ -813,13 +835,17 @@ class Engine {
       Object.assign(edit,{state:'running',error:'',updatedAt:now()});
     }
     for(const s of run.steps) {
-      if(s===step || (!run.parallel && ['cancelled','interrupted'].includes(s.state))) {
+      if(s===step || (!continuation && !run.parallel && ['cancelled','interrupted'].includes(s.state))) {
         requeueStep(s,s===step?replacement:null);
         if(run.recovery?.used) s.manualContinuationPending=true;
       }
     }
     if(ids.previewNote!==undefined) step.previewNote=ids.previewNote.trim();
     if(run.parallel) Object.assign(run.parallel,{state:'preparing',error:''});
+    if(continuation) {
+      step.reviewVerificationId=continuation.record.id;
+      continuation.record.reviewContinuation.state='resumed';
+    }
     run.state='queued';run.error='';run.finishedAt=undefined;this.save(thread);this.enqueue(thread,run);
   }
   transferRunStep(ids) {

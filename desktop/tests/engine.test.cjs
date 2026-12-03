@@ -10,6 +10,7 @@ const {setTimeout:delay} = require('node:timers/promises');
 const {Store,defaults} = require('../core/store.cjs');
 const {Engine} = require('../core/engine.cjs');
 const {ProjectVerification} = require('../core/project-verification.cjs');
+const {ProjectCommands} = require('../core/project-commands.cjs');
 const {validatePlan,mentions} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
@@ -191,6 +192,107 @@ test('review retry receives the latest finished workbench verification of each k
         firstReview.resolve();
         await verification.close();
       }
+    });
+  }
+});
+
+test('opted-in verification resumes only the original pending review, once per passed receipt',async t=>{
+  for(const scenario of ['passed','browser passed','still unverified','default','failed','cancelled','new round','manual retry','other review',
+    'other review finished','interrupted writer','stale attempt','other verdict','parallel','visual']) {
+    await t.test(scenario,async t=>{
+      let writes=0;
+      const calls=[];
+      const {engine,dir,db}=await fixture(t,async({role,project,prompt,schema,sessionId})=>{
+        if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'实施再审查',tasks:[
+          {key:'edit',role:'developer',goal:'交付文件',after:[]},
+          {key:'check',role:'reviewer',goal:'核对结果',after:['edit']},
+        ]})};
+        if(role.id==='developer') {
+          writes++;
+          await fs.writeFile(path.join(project,'result.txt'),'original write');
+        }
+        if(role.id==='reviewer') {
+          calls.push({prompt,role,sessionId});
+          return {sessionId:'original-review-session',text:JSON.stringify({
+            verdict:calls.length===1 || scenario==='still unverified'?'unverified':'pass',
+            summary:calls.length===1?'缺少回执':'已核对验证记录',checks:[],
+          })};
+        }
+        return {text:'已交付'};
+      });
+      const ids=await engine.send({text:'请 @开发工程师 编写交付，再请 @审查员 核对。'});
+      const {thread,run}=engine.resolve(ids);
+      await until(()=>run.state==='failed' && !engine.active.has(run.id));
+      const review=run.steps.find(step=>step.kind==='review');
+      const originalWriter=run.steps.find(step=>step.access==='write');
+      const commands=new ProjectCommands();
+      const finish=Promise.withResolvers();
+      const verification=new ProjectVerification({engine,commands,dataDir:dir,browser:{
+        async run(_record,signal) {
+          if(scenario==='cancelled') {
+            await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+            return {state:'interrupted'};
+          }
+          return finish.promise;
+        },close(){finish.resolve({state:'interrupted'});},
+      }});
+      t.after(()=>verification.close());
+      const target={stepId:review.id,expectedAttempt:scenario==='stale attempt'?2:1};
+      if(scenario==='other verdict') review.verdict='fail';
+      if(scenario==='parallel') run.parallel={state:'failed'};
+      if(scenario==='visual') run.proposalId='draft';
+      const choice=scenario==='default'?{}:{reviewContinuation:target};
+      let record;
+      if(['passed','still unverified','default','failed'].includes(scenario)) {
+        const expected=scenario==='failed'?'different':'original write';
+        await fs.writeFile(path.join(dir,'result.test.cjs'),`
+          require('node:test')('checks actual output',()=>{
+            require('node:assert/strict').equal(require('node:fs').readFileSync('result.txt','utf8'),${JSON.stringify(expected)});
+          });
+        `);
+        record=await verification.run({...ids,...choice,kind:'test',scriptId:'node:test'});
+        assert.equal(record.exitCode,scenario==='failed'?1:0,record.log);
+        assert.match(record.log,/checks actual output/);
+      } else {
+        const pending=verification.run({...ids,...choice,kind:'browser',url:'http://localhost:3000',
+          steps:[{action:'assertText',selector:'#out',value:'check'}]});
+        if(scenario==='cancelled') assert.equal(verification.cancel({...ids,id:run.verifications.at(-1).id}),true);
+        else {
+          if(scenario==='new round') await engine.send({...ids,text:'新一轮说明'});
+          if(scenario==='manual retry') {
+            engine.retry({...ids,stepId:review.id,expectedAttempt:1});
+            await until(()=>run.state==='completed' && !engine.active.has(run.id));
+          }
+          if(scenario.startsWith('other review')) run.steps.push({...review,id:'other-review',
+            state:scenario==='other review'?'running':'completed'});
+          if(scenario==='interrupted writer') originalWriter.state='interrupted';
+          finish.resolve({state:'passed',results:[{state:'passed'}]});
+        }
+        record=await pending;
+      }
+      assert.equal(record.state,scenario==='failed'?'failed':scenario==='cancelled'?'interrupted':'passed');
+      const resumed=['passed','browser passed','still unverified'].includes(scenario);
+      assert.equal(record.reviewContinuation?.state,resumed?'resumed':scenario==='default'?undefined:'skipped');
+      if(resumed) {
+        const accepted=scenario!=='still unverified';
+        await until(()=>review.attempt===2 && run.state===(accepted?'completed':'failed') && !engine.active.has(run.id));
+        assert.equal(review.verdict,accepted?'pass':'unverified');
+        if(!accepted) {
+          const current={...ids,...target,expectedAttempt:2};
+          assert.throws(()=>engine.retry(current,{record,snapshot:engine.reviewContinuation(current)}),/发生变化/);
+        }
+        assert.equal(review.attempt,2);
+        assert.equal(review.attemptHistory[0].verdict,'unverified');
+        assert.match(calls[1].prompt,/缺少回执/);
+        assert.match(calls[1].prompt,scenario==='browser passed'?/浏览器验证 · 通过/:/项目测试 · 通过 · node:test/);
+        assert.equal(calls[1].sessionId,'original-review-session');
+        assert.deepEqual(calls[1].role,calls[0].role);
+        const reopened=new Store(db);
+        try {assert.deepEqual(reopened.threads.get(thread.id).runs[0].verifications,run.verifications);}
+        finally {reopened.close();}
+      }
+      if(scenario!=='new round') assert.equal(writes,1);
+      assert.equal(calls.length,resumed || scenario==='manual retry'?2:1);
     });
   }
 });

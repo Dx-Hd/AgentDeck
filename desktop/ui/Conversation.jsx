@@ -288,8 +288,10 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
       const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
-      const verificationLink=(record,recordId,label='项目验证',suffix='')=><button type="button" className="workflow-capture" key={suffix}
-        data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
+      const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId
+        ?{stepId:verificationReview.id,expectedAttempt:verificationReview.attempt || 1}:undefined;
+      const verificationLink=(record,recordId,label='项目验证',suffix='',continuation)=><button type="button" className="workflow-capture" key={suffix}
+        data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId,continuation)}><Icon name="verify" size={13}/>
         {label}{verificationStatus[record?.state] || ''}</button>;
       const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
       const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
@@ -307,8 +309,8 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {step===verificationReview && (reviewVerification?
-              verificationLink(reviewVerification,archiveId(reviewVerification),reviewVerification.kind==='browser'?'浏览器验证':'项目测试'):
-              verificationLink(null,undefined,'补做项目验证'))}
+              verificationLink(reviewVerification,archiveId(reviewVerification),reviewVerification.kind==='browser'?'浏览器验证':'项目测试','',reviewContinuation):
+              verificationLink(null,undefined,'补做项目验证','',reviewContinuation))}
             {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending}/>}
           </div>
         </article>;
