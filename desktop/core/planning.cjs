@@ -3,6 +3,7 @@
 const bounded = (value,limit) => String(value ?? '').slice(0,limit);
 const H = require('./handoff.cjs');
 const {promptContext}=require('./visual-edits.cjs');
+const {isProjectTestScriptId}=require('./project-commands.cjs');
 
 function mentions(text,roles) {
   const result=[];
@@ -112,8 +113,10 @@ function reviewVerificationContext(run,previous) {
   }
   if(!latestByKind.size) return '';
   const receipts=Array.from(latestByKind.values(),record=>{
-    const kind=record.kind==='browser'?'浏览器验证':'项目测试';
-    const details=[kind,states.get(record.state),'结束时间 '+new Date(record.finishedAt).toISOString()];
+    const kind=record.kind==='browser'?'浏览器验证':record.required===true?'必跑测试':'项目测试';
+    const details=[kind,states.get(record.state)];
+    if(record.kind==='test' && isProjectTestScriptId(record.scriptId)) details.push(record.scriptId);
+    details.push('结束时间 '+new Date(record.finishedAt).toISOString());
     if(record.kind==='browser' && Array.isArray(record.results) && Array.isArray(record.steps)) {
       details.push(`步骤通过 ${record.results.filter(row=>row?.state==='passed').length}/${record.steps.length}`);
     }

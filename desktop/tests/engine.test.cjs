@@ -68,7 +68,8 @@ test('a failed reviewer is independently retryable without repeating a successfu
 });
 
 test('review retry receives the latest finished workbench verification of each kind on the original run',async t=>{
-  for(const scenario of ['browser passed before project test','browser failed after a pass','test interrupted','old and running only']) {
+  for(const scenario of ['browser passed before project test','browser failed after a pass','required test interrupted',
+    'legacy test receipt','invalid script ID','old and running only']) {
     await t.test(scenario,async t=>{
       const firstReview=Promise.withResolvers(),reviewCalls=[];
       const priorOpinion='缺少真实窗口验收回执',delivery='已交付 result.txt';
@@ -94,9 +95,10 @@ test('review retry receives the latest finished workbench verification of each k
         return {text:'已汇总'};
       });
       const privateUrl='http://localhost:7137/private-preview',formValue='private-form-value';
-      const pageOutput='private-page-output',testLog='private-test-log';
+      const pageOutput='private-page-output',testLog='private-test-log',testCommand='private-test-command';
+      const invalidScriptId='npm:test:private-script --private-argument';
       const verification=new ProjectVerification({engine,dataDir:dir,commands:{
-        runTest:async()=>({state:testState,log:testLog,exitCode:testState==='passed'?0:null}),close(){},
+        runTest:async()=>({state:testState,command:testCommand,log:testLog,exitCode:testState==='passed'?0:null}),close(){},
       },browser:{
         async run(record,signal) {
           if(browserState==='running') {
@@ -116,7 +118,8 @@ test('review retry receives the latest finished workbench verification of each k
           {action:'assertText',selector:'#result',value:pageOutput},
         ]};
         const old=await verification.run(input);
-        await until(()=>Date.now()>old.finishedAt);
+        const oldTest=await verification.run({...ids,kind:'test',scriptId:'npm:test:old'});
+        await until(()=>Date.now()>oldTest.finishedAt);
         firstReview.resolve();
         await until(()=>run.state==='failed' && !engine.active.has(run.id));
         const review=run.steps.find(step=>step.kind==='review');
@@ -134,13 +137,23 @@ test('review retry receives the latest finished workbench verification of each k
             label='浏览器验证 · 失败';details='步骤通过 1/2';
           } else {
             await until(()=>Date.now()>latest.finishedAt);
-            await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+            const superseded=await verification.run({...ids,kind:'test',scriptId:'npm:test:unit'});
+            await until(()=>Date.now()>superseded.finishedAt);
             testState='passed';
-            testAfterBrowser=await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+            testAfterBrowser=await verification.run({...ids,kind:'test',scriptId:'npm:test:windows-ui'});
+            assert.equal(testAfterBrowser.scriptId,'npm:test:windows-ui');
             assert.ok(testAfterBrowser.finishedAt>latest.finishedAt);
           }
-        } else if(scenario==='test interrupted') {
-          latest=await verification.run({...ids,kind:'test',scriptId:'npm:test'});
+        } else if(scenario==='required test interrupted') {
+          run.requiredTest='node:test';
+          latest=await verification.runRequired(engine.resolve(ids).thread,run,dir);
+          label='必跑测试 · 中断 · node:test';
+        } else if(scenario==='legacy test receipt' || scenario==='invalid script ID') {
+          latest=await verification.run({...ids,kind:'test',scriptId:invalidScriptId});
+          if(scenario==='legacy test receipt') {
+            delete latest.scriptId;
+            engine.save(engine.resolve(ids).thread);
+          }
           label='项目测试 · 中断';
         }
         if(latest) {
@@ -167,10 +180,11 @@ test('review retry receives the latest finished workbench verification of each k
         assert.ok(!prompt.includes('用户已把本步骤交给新的执行工具'));
         assert.ok(!reviewCalls[0].prompt.includes('结束时间 '));
         const expected=latest?[[label,'结束时间 '+new Date(latest.finishedAt).toISOString(),details].filter(Boolean).join(' · ')]:[];
-        if(testAfterBrowser) expected.push(`项目测试 · 通过 · 结束时间 ${new Date(testAfterBrowser.finishedAt).toISOString()} · 退出码 0`);
+        if(testAfterBrowser) expected.push(`项目测试 · 通过 · npm:test:windows-ui · 结束时间 ${new Date(testAfterBrowser.finishedAt).toISOString()} · 退出码 0`);
         assert.deepEqual(prompt.split('\n').filter(line=>line.includes('结束时间 ')),expected);
         assert.equal(prompt.includes(pass),expectedVerdict==='pass');
-        for(const secret of [privateUrl,formValue,pageOutput,testLog,'#private-input']) assert.ok(!prompt.includes(secret));
+        for(const secret of [privateUrl,formValue,pageOutput,testLog,testCommand,'#private-input',
+          'npm:test:old','npm:test:unit','private-script']) assert.ok(!prompt.includes(secret));
         assert.equal(verification.cancel({...ids,id:run.verifications.at(-1).id}),true);
         assert.equal((await pending).state,'interrupted');
       } finally {

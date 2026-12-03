@@ -15,6 +15,11 @@ const maxLog=64*1024;
 const keyOf=value=>windows?value.toLowerCase():value;
 const view=({id,label,command})=>({id,label,command});
 
+function isProjectTestScriptId(id) {
+  return id==='node:test' || (typeof id==='string' && id.length<=124 &&
+    id.startsWith('npm:') && testName.test(id.slice(4)) && !/\s/u.test(id));
+}
+
 async function scriptList(root) {
   const manifest=path.join(root,'package.json');
   let stat;
@@ -263,4 +268,4 @@ class ProjectCommands {
   }
 }
 
-module.exports={ProjectCommands};
+module.exports={ProjectCommands,isProjectTestScriptId};
