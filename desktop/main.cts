@@ -199,7 +199,7 @@ function registerHandlers() {
   const handlers={
     snapshot:()=>snapshot(),
     workspaceState:()=>feed.state(),
-    taskBoard:()=>getTaskBoard(store.threads.values()),
+    taskBoard:options=>getTaskBoard(store.threads.values(),options),
     projectTeamVerification:async(project:string)=>verification.info(await directory(project)),
     saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string}|null})=>{
       const project=await directory(ref.project);

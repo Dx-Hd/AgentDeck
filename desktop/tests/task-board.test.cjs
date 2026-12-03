@@ -114,3 +114,79 @@ test('a required test opens its validation record while running or after it fail
   assert.equal(getTaskBoard(records)[0].status,'review');
   assert.equal(getTaskBoard(records)[0].recordId,'gate1');
 });
+
+test('recent completions are limited after project filtering and use run finish time across threads',()=>{
+  const archive=thread('archive',[
+    run('early','completed',{finishedAt:140,prompt:'首轮实际交付',steps:[{get output(){throw new Error('do not read transcript');}}]}),
+    run('later','running',{startedAt:400}),
+  ]);
+  archive.updatedAt=5000;
+  const main=thread('main',Array.from({length:42},(_,index)=>run('main-'+index,'completed',{
+    createdAt:100+index,finishedAt:300+index,
+  })));
+  const other=thread('other',[run('newest','completed',{createdAt:90,finishedAt:600})]);
+  const records=[archive,main,other];
+  const all=getTaskBoard(records,{view:'completed'});
+  assert.equal(all.length,40);
+  assert.deepEqual(all.slice(0,2).map(row=>row.runId),['newest','main-41']);
+  assert.equal(all.at(-1).runId,'main-3');
+  assert.deepEqual(getTaskBoard(records,{view:'completed',project:'c:\\PROJECTS\\archive\\'}),[{
+    id:'archive/early',threadId:'archive',runId:'early',kind:'run',status:'completed',project:archive.project,title:'首轮实际交付',updatedAt:140,
+  }]);
+  assert.equal(getTaskBoard(records,{view:'completed',project:main.project}).at(-1).runId,'main-2');
+  assert.deepEqual(getTaskBoard(records,{view:'completed',project:'missing'}),[]);
+  assert.deepEqual(getTaskBoard(records).map(row=>row.runId),['later']);
+});
+
+test('completed history requires settled adoption and verification, even for older runs',()=>{
+  const testResult=(state,finishedAt)=>({kind:'test',scriptId:'lint',state,finishedAt});
+  const merge=(id,state,checks=[])=>run(id,'completed',{finishedAt:180,parallel:{state,checks,
+    applied:state==='applied'?{at:190,reviewKey:'current'}:undefined,
+    review:{reviewKey:'current',files:['a']}}});
+  const projectResult=(state,finishedAt,reviewKey='current')=>({phase:'project',reviewKey,state,finishedAt});
+  const visual=(id)=>run(id,'completed',{finishedAt:170,proposalId:id});
+  const records=[thread('site',[
+    run('ok','completed',{finishedAt:150}),
+    run('step-time','completed',{steps:[{state:'completed',finishedAt:130}]}),
+    run('unknown-time'),run('failed','failed',{finishedAt:190}),run('cancelled','cancelled',{finishedAt:190}),
+    run('required','completed',{finishedAt:200,requiredTest:'lint',verifications:[testResult('passed',201)]}),
+    run('test-running','completed',{finishedAt:199,verifications:[testResult('running')]}),
+    run('test-failed','completed',{finishedAt:201,verifications:[testResult('failed',205),{...testResult('passed',208),scriptId:'unit'}]}),
+    run('test-retried','completed',{finishedAt:160,verifications:[testResult('failed',162),testResult('passed',168)]}),
+    run('delivery-failed','completed',{finishedAt:190,deliveryChecks:[{state:'failed',checkedAt:196}]}),
+    run('delivery-rechecked','completed',{finishedAt:145,deliveryChecks:[{state:'failed',checkedAt:180},{state:'passed',checkedAt:205}]}),
+    merge('adoption-pending','ready'),merge('adoption-discarded','discarded'),merge('verify-missing','applied'),
+    merge('verify-failed','applied',[projectResult('failed',196),projectResult('passed',200,'outdated')]),
+    merge('merge-done','applied',[projectResult('passed',210)]),
+    visual('draft-pending'),visual('draft-discarded'),visual('draft-done'),run('later','queued'),
+  ],[edit('draft-pending','draft-pending'),edit('draft-discarded','draft-discarded',{state:'discarded'}),
+    edit('draft-done','draft-done',{state:'accepted',acceptedAt:200,updatedAt:500})])];
+  assert.deepEqual(getTaskBoard(records,{view:'completed'}).map(row=>[row.runId,row.updatedAt]),[
+    ['merge-done',210],['delivery-rechecked',205],['draft-done',200],['test-retried',168],['ok',150],['step-time',130],
+  ]);
+});
+
+test('a matching non-required retest restores a run to the latest 40 at the time it resolves the failure',()=>{
+  const lint={kind:'test',scriptId:'npm:lint'};
+  const browser={kind:'browser',url:'http://localhost/',steps:[{action:'assertText',selector:'#status',value:'ready'}]};
+  const checked=run('rechecked','completed',{finishedAt:100,verifications:[
+    {...lint,state:'failed',finishedAt:110},
+    {...browser,state:'interrupted',finishedAt:120},
+    {...lint,state:'passed',finishedAt:270},
+    {...browser,steps:[{...browser.steps[0],value:'working'}],state:'passed',finishedAt:280},
+  ]});
+  const other=thread('other',Array.from({length:40},(_,index)=>run('ordinary-'+index,'completed',{finishedAt:200+index})));
+  other.runs.at(-1).verifications=[{...lint,state:'passed',finishedAt:400}];
+  const records=[thread('rechecked',[checked]),other];
+  const recent=()=>getTaskBoard(records,{view:'completed'});
+  assert.equal(recent().length,40);
+  assert.equal(byRun(recent(),'rechecked'),undefined);
+  assert.equal(byRun(getTaskBoard(records),'rechecked').status,'review');
+
+  checked.verifications.push({...browser,state:'passed',finishedAt:300},{...browser,state:'passed',finishedAt:350});
+  const rows=recent();
+  assert.equal(rows.length,40);
+  assert.deepEqual(rows.slice(0,2).map(row=>[row.runId,row.updatedAt]),[['rechecked',300],['ordinary-39',239]]);
+  assert.equal(rows.at(-1).runId,'ordinary-1');
+  assert.deepEqual(getTaskBoard(records),[]);
+});

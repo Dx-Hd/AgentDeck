@@ -281,6 +281,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         return !latest || record.finishedAt>=latest.finishedAt?record:latest;
       },null);
       const replies=steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id);
+      const finalReply=!result && run.state==='completed' && replies.findLast(step=>step.state==='completed' && step.output?.trim());
       const process=collaboration?replies.filter(step=>step!==result && !issues?.includes(step) && !running?.includes(step)):[];
       const runError=(runHit?.field==='error' || run.error && !failedDelivery &&
         run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
@@ -292,7 +293,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {label}{verificationStatus[record?.state] || ''}</button>;
       const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
       const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
-      const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
+      const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
           <Avatar role={step} small/>
           <div className="response-content">
             <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button></div>
@@ -328,7 +329,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         </div>
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
         {(!collaboration || running) && <div className="responses">{(running || replies).map(reply)}</div>}
-        {result && <div className="run-priority" data-run-priority="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
+        {result && <div className="run-priority" data-run-priority="" data-final-delivery="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
             <h3>最终交付</h3>
             {finalChecks.map(archivedVerification)}

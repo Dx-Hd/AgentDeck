@@ -11,8 +11,9 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-search-ui-[a-f
   path.basename(profile)!=='profile' || [root,profile].some(dir=>fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) ||
   fs.existsSync(path.join(profile,'workspace.sqlite')) || fs.existsSync(path.join(root,'project'))) {console.error('需要未使用的隔离临时目录。');app.exit(1);return;}
 const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..')),project=path.join(root,'project');
+const secondProject=path.join(root,'other-project');
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
-fs.mkdirSync(profile,{recursive:true});fs.mkdirSync(project);
+fs.mkdirSync(profile,{recursive:true});fs.mkdirSync(project);fs.mkdirSync(secondProject);
 const testMarker='stock fixture passes on disk';
 fs.writeFileSync(path.join(project,'stock.txt'),'stock = 3\n');
 fs.writeFileSync(path.join(project,'stock.test.cjs'),`
@@ -34,6 +35,20 @@ const run={id:runId,createdAt:now-5000,finishedAt:now-50,state:'completed',promp
 try {
   store.save({id:threadId,title:'来源会话',project,createdAt:now,updatedAt:now,runs:[run]});
   const member=(id,roleName,output,properties={})=>({id,roleName,output,provider:'codex',state:'completed',...properties});
+  store.save({id:'board-history',title:'看板多轮对话',project,createdAt:now-900,updatedAt:now,runs:[
+    {id:'board-early',prompt:'首轮已完成',state:'completed',createdAt:now-900,finishedAt:now-600,steps:[
+      member('board-work','开发工程师','阶段性结果'),
+      member('board-final','项目经理','首轮最终交付原文\n'+'首轮长交付正文\n'.repeat(100),{kind:'summary'}),
+    ]},
+    {id:'board-late',prompt:'晚轮项目验证',state:'interrupted',createdAt:now-500,finishedAt:now-400,steps:[
+      member('board-late-step','开发工程师','晚轮内容',{state:'interrupted'}),
+    ]},
+  ]});
+  store.save({id:'board-other',title:'另一项目对话',project:secondProject,createdAt:now-900,updatedAt:now-200,runs:[
+    {id:'board-other-run',prompt:'另一项目交付',state:'completed',createdAt:now-900,finishedAt:now-300,steps:[
+      member('board-other-final','开发工程师','另一项目最终交付原文'),
+    ]},
+  ]});
   function saveRun(id,steps,properties={},visualEdits=[]) {
     store.save({id,title:id,project,createdAt:now-2,updatedAt:now-2,visualEdits,
       runs:[{id,steps,prompt:id,createdAt:now-2,state:'completed',...properties}]});
@@ -264,7 +279,8 @@ async function verify() {
   if(!await read('panel-tab-verification','tagName'))await click('toggle-inspector');
   await present('panel-tab-verification');await click('panel-tab-verification');
   await present('verification-url');
-  const server=createServer((_request,response)=>{
+  const server=createServer((request,response)=>{
+    if(request.url==='/board-verification')return; // Keep this real Chromium check in flight until cancelled.
     response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});
     response.end('<!doctype html><meta charset="utf-8"><p id="stock">库存 3 件</p>');
   });
@@ -404,7 +420,68 @@ async function verify() {
     await click('retry-failed-review');
     await wait('原审查重试送达 IPC',()=>retriedReview);
     assert.deepEqual(retriedReview,{threadId:failedRun,runId:failedRun,stepId:'failed-review',expectedAttempt:1,previewNote:undefined});
+
+    const boardRef={threadId:'board-history',runId:'board-late'};
+    const boardRows=()=>dom(()=>Array.from(document.querySelectorAll('[data-testid="task-board-group-completed"] [data-run-id]'),row=>row.dataset.runId));
+    const boardProject='task-board-project',recent='task-board-completed',back='task-board-back';
+    const early='task-board-row-board-early',late='task-board-row-board-late',other='task-board-row-board-other-run';
+    const action='task-board-status-action',all='task-board-status-all',failed='task-board-row-team-failed';
+    await dom((ref,url)=>{
+      window.boardVerification=window.agentDeck.verifyProject({...ref,kind:'browser',url,
+        steps:[{action:'assertText',selector:'#stock',value:'库存 3 件'}]}).catch(error=>({state:'error',error:error.message}));
+    },boardRef,base+'/board-verification');
+    const running=await wait('晚轮真实浏览器验证已开始',async()=>{
+      const info=await dom(ref=>window.agentDeck.verificationInfo(ref),boardRef);
+      return info.records.find(record=>record.state==='running');
+    });
+    try {
+      await click('nav-board');await present(late);
+      assert.equal(await dom(id=>document.querySelector('[data-testid="'+id+'"]').dataset.state,late),'running');
+      assert.equal(await read(early,'tagName'),undefined);
+      assert.equal(await read(other,'tagName'),undefined);
+      assert.equal(await read(all,'ariaPressed'),'true');
+      await click(action);await present(failed);
+      const actionCount=await read(action);
+      assert.equal(await read(late,'tagName'),undefined);
+      await click(recent);await present(early);await present(other);
+      const runs=await boardRows();
+      assert.ok(runs.indexOf('board-other-run')<runs.indexOf('board-early'));
+      for(const id of ['board-late','team-failed','team-cancelled','team-visual','team-legacy-test']) assert.ok(!runs.includes(id));
+      const otherKey=secondProject.toLowerCase();
+      await type(boardProject,otherKey);
+      await wait('只返回另一项目的已完成轮次',async()=>JSON.stringify(await boardRows())===JSON.stringify(['board-other-run']));
+      await click(back);await present(failed);
+      assert.equal(await read(action,'ariaPressed'),'true');
+      assert.equal(await read(action),actionCount);
+      assert.equal(await read(boardProject,'value'),'');
+      await click(recent);await present(other);
+      assert.equal(await read(boardProject,'value'),otherKey);
+      await click(other);await present('reply-board-other-final');
+      assert.equal(await dom(()=>document.querySelector('.breadcrumb')?.title),secondProject);
+      assert.equal(await dom(()=>document.querySelector('[data-testid="thread-board-other"]')?.getAttribute('aria-current')),'page');
+      await click('nav-board');await present(late);
+      assert.equal(await read(all,'ariaPressed'),'true');
+      await click(recent);await present(early);
+      await type(boardProject,project.toLowerCase());
+      await wait('切到首个项目后移除另一项目交付',async()=>{
+        const rows=await boardRows();return rows.includes('board-early') && !rows.includes('board-other-run');
+      });
+      await click(early);await present('final-result-board-early');await present('run-board-late');
+      assert.match(await read('final-result-board-early'),/首轮最终交付原文/);
+      await wait('长交付标题滚到首轮视口顶部',()=>dom(()=>{
+        const result=document.querySelector('[data-testid="final-result-board-early"]').getBoundingClientRect();
+        const transcript=document.querySelector('[data-testid="transcript"]').getBoundingClientRect();
+        return Math.abs(result.top-transcript.top)<4;
+      }));
+      await click('nav-board');await present(late);await present(failed);
+      assert.equal(await read(all,'ariaPressed'),'true');
+      assert.equal(await read(early,'tagName'),undefined);
+    } finally {
+      await dom(ref=>window.agentDeck.verificationCancel(ref),{...boardRef,id:running.id});
+      assert.equal((await dom(()=>window.boardVerification)).state,'interrupted');
+    }
   } finally {server.close();}
+  console.log('PASS 最近完成跨项目排序与筛选，晚轮正在验证时首轮仍可直达最终交付，回到原看板后待办入口与计数正常。');
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
   console.log('PASS 真实 Chromium 与项目测试在同一轮各自直达最新存档，保留原话和历史搜索。浏览器失败不会被后续项目测试覆盖，必跑测试保留独立状态。');
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');

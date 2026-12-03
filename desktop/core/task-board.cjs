@@ -1,5 +1,11 @@
 'use strict';
 
+const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {requiredTestError}=require('./project-verification.cjs');
+
+const recentLimit=40;
+const projectKey=path=>path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+
 function latestReview(parallel) {
   if(parallel.state==='applied' && parallel.applied && !parallel.applied.undo) {
     const projectCheck=parallel.checks?.findLast(item=>item.phase==='project' && item.reviewKey===parallel.applied.reviewKey);
@@ -20,17 +26,36 @@ function latestReview(parallel) {
   return {kind:'parallel',status:'review',detail:check?.state==='failed'?'合并验证未通过':'需要验证合并结果',recordId:check?.id,at:check?.finishedAt};
 }
 
+function verificationKey(item) {
+  return item.kind==='browser'?JSON.stringify([item.kind,item.url,item.steps]):JSON.stringify([item.kind,item.scriptId,Boolean(item.required)]);
+}
+
+const verificationFailed=item=>item.state==='failed' || item.state==='interrupted';
+
 function unresolvedVerification(history=[]) {
   const checked=new Set();
   for(let index=history.length-1;index>=0;index--) {
     const item=history[index];
     if(!item) continue;
-    const key=item.kind==='browser'?JSON.stringify([item.kind,item.url,item.steps]):JSON.stringify([item.kind,item.scriptId,Boolean(item.required)]);
+    const key=verificationKey(item);
     if(checked.has(key)) continue;
     checked.add(key);
-    if(item.state==='failed' || item.state==='interrupted') return item;
+    if(verificationFailed(item)) return item;
   }
   return null;
+}
+
+function verificationResolvedAt(history=[]) {
+  const failed=new Set();
+  let resolvedAt=0;
+  for(const item of history) {
+    if(!item || item.required) continue;
+    if(verificationFailed(item)) failed.add(verificationKey(item));
+    else if(item.state==='passed' && failed.size && failed.delete(verificationKey(item)) && Number.isFinite(item.finishedAt)) {
+      resolvedAt=Math.max(resolvedAt,item.finishedAt);
+    }
+  }
+  return resolvedAt;
 }
 
 function runEntry(run,edit,isLatest) {
@@ -99,23 +124,50 @@ function titleText(value) {
   return typeof value==='string'?value.slice(0,220).replace(/\s+/g,' ').trim().slice(0,150):'';
 }
 
-function getTaskBoard(threads) {
+function completionTime(run,edit) {
+  // Historical runs must pass the same checks even when the active board
+  // hides their old attention items.
+  if(run.state!=='completed' || runEntry(run,edit,true) || requiredTestError(run)) return 0;
+  const receipt=run.deliveryChecks?.at(-1);
+  if(run.deliveryCheckPending || acceptanceFor(run) && receipt?.state!=='passed') return 0;
+  if(run.proposalId && !['accepted','unchanged'].includes(edit?.state)) return 0;
+
+  const parallel=run.parallel;
+  const applied=parallel?.applied;
+  const projectCheck=applied?.reviewKey && parallel.checks?.findLast(item=>item.phase==='project' && item.reviewKey===applied.reviewKey);
+  if(parallel && parallel.state!=='unchanged' && (parallel.state!=='applied' || projectCheck?.state!=='passed')) return 0;
+
+  const finished=Number.isFinite(run.finishedAt) && run.finishedAt>0?run.finishedAt:
+    (run.steps || []).reduce((at,step)=>Math.max(at,Number.isFinite(step.finishedAt)?step.finishedAt:0),0);
+  return Math.max(finished,receipt?.checkedAt || 0,edit?.acceptedAt || 0,applied?.at || 0,projectCheck?.finishedAt || 0,
+    verificationResolvedAt(run.verifications),
+    run.requiredTest && run.verifications?.findLast(item=>item?.kind==='test' && item.required && item.scriptId===run.requiredTest)?.finishedAt || 0);
+}
+
+function getTaskBoard(threads,options) {
+  const recent=options?.view==='completed';
+  const project=recent && typeof options.project==='string'?projectKey(options.project):'';
   const rows=[];
   for(const thread of threads) {
     if(!thread?.id || !thread.runs?.length) continue;
+    if(project && projectKey(thread.project || '')!==project) continue;
     const edits=new Map((thread.visualEdits || []).map(edit=>[edit.runId,edit]));
     const latest=thread.runs.at(-1);
     for(const run of thread.runs) {
       if(!run?.id) continue;
-      const edit=run.proposalId && edits.get(run.id);
-      const {at,kind,status,stepId,panel,detail,recordId}=runEntry(run,edit?.id===run.proposalId?edit:null,run===latest) || {};
+      const candidate=run.proposalId && edits.get(run.id);
+      const edit=candidate?.id===run.proposalId?candidate:null;
+      const completedAt=recent?completionTime(run,edit):0;
+      const entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed'}):runEntry(run,edit,run===latest);
+      const {at,kind,status,stepId,panel,detail,recordId}=entry || {};
       if(!status) continue;
       rows.push({id:`${thread.id}/${run.id}`,threadId:thread.id,runId:run.id,kind,status,project:thread.project || '',
         title:titleText(run.prompt) || titleText(thread.title) || '任务对话',updatedAt:at || run.finishedAt || run.createdAt || thread.updatedAt || 0,
         ...(kind==='visual'?{proposalId:edit.id}:{}),...(stepId?{stepId}:{}),...(panel?{panel}:{}),...(detail?{detail}:{}),...(recordId?{recordId}:{})});
     }
   }
-  return rows.sort((a,b)=>b.updatedAt-a.updatedAt || a.id.localeCompare(b.id));
+  rows.sort((a,b)=>b.updatedAt-a.updatedAt || a.id.localeCompare(b.id));
+  return recent?rows.slice(0,recentLimit):rows;
 }
 
 module.exports={getTaskBoard};

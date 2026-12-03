@@ -189,6 +189,7 @@ function App() {
   const historyView=useSyncExternalStore(history.subscribe,history.read);
   const {workspace:snapshot,loaded}=historyView;
   const [page,setPage]=useState('chat');
+  const [boardRecent,setBoardRecent]=useState(false);
   const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
   const [pageTarget,setPageTarget]=useState('');
   const [packTarget,setPackTarget]=useState('');
@@ -243,6 +244,7 @@ function App() {
   },[notice]);
   function navigate(dest) {
     setSearchFocus(null);
+    setBoardRecent(false);
     if(dest==='search')setSearchRequest(n=>n+1);
     setSettingsOpen(false);
     setPageTarget('');
@@ -405,6 +407,12 @@ function App() {
     setRailOpen(Boolean(panel));
   }
   function openBoardRow(row) {
+    if(row.status==='completed') {
+      selectThread(row.threadId);
+      jumpToRun.current={threadId:row.threadId,runId:row.runId,final:true};
+      setRailOpen(false);
+      return;
+    }
     openExecution(row.threadId,row.runId);
     if(row.kind==='parallel') showParallel(row.runId,row.stepId,row.recordId);
     else if(row.kind==='visual' && row.proposalId) {
@@ -420,10 +428,19 @@ function App() {
   useEffect(()=>{
     const target=jumpToRun.current;
     if(!target || thread?.id!==target.threadId || page!=='chat' || settingsOpen)return;
-    jumpToRun.current=null;
-    if(!thread.runs.some(item=>item.id===target.runId)) {putNotice('找不到这轮任务，记录可能已被删除。');return;}
+    if(!thread.runs.some(item=>item.id===target.runId)) {
+      jumpToRun.current=null;
+      putNotice('找不到这轮任务，记录可能已被删除。');
+      return;
+    }
     const frame=requestAnimationFrame(()=>{
+      if(jumpToRun.current!==target)return;
+      jumpToRun.current=null;
       const entry=document.querySelector('[data-testid="run-'+CSS.escape(target.runId)+'"]');
+      if(target.final) {
+        (entry?.querySelector('[data-final-delivery]') || entry)?.scrollIntoView({block:'start'});
+        return;
+      }
       (target.delivery && entry?.querySelector('[data-testid="delivery-receipt"]') || entry)?.scrollIntoView({block:'nearest'});
     });
     return ()=>cancelAnimationFrame(frame);
@@ -637,7 +654,8 @@ function App() {
     return result.ok && (result.value || true);
   }
   const onChat=page==='chat';
-  const title=settingsOpen?'设置':onChat?(thread?.title || summary?.title || (selected?'任务对话':'新任务')):nav.find(item=>item[0]===page)?.[2];
+  const title=settingsOpen?'设置':onChat?(thread?.title || summary?.title || (selected?'任务对话':'新任务')):
+    page==='board' && boardRecent?'最近完成':nav.find(item=>item[0]===page)?.[2];
   const emptyChat=!thread?.runs?.length;
   const showPanel=onChat && railOpen && !waitingForHistory;
   const validHit=useMemo(()=>hasHistoryOrigin(searchFocus,thread),[searchFocus,thread]);
@@ -655,6 +673,8 @@ function App() {
         {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
         <div className="top-title">{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></div>
         {onChat && !settingsOpen && <button type="button" className={'inspector-btn'+(railOpen?' is-on':'')} aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)}><Icon name="sidebar" size={16}/><span>项目面板</span></button>}
+        {page==='board' && !boardRecent && !settingsOpen && <button type="button" className="inspector-btn" aria-label="最近完成" data-testid="task-board-completed"
+          onClick={()=>setBoardRecent(true)}><Icon name="clock" size={16}/><span>最近完成</span></button>}
       </header>
       {notice && <div className={'notice '+notice.kind} role={notice.kind==='error'?'alert':'status'}><span>{notice.message}</span><button type="button" className="icon-btn" title="关闭提示" aria-label="关闭提示" onClick={()=>setNotice(null)}><Icon name="close" size={14}/></button></div>}
       {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><Appearance appearance={snapshot.appearance || api?.initialAppearance} onChange={changeAppearance}/></div>}
@@ -679,7 +699,8 @@ function App() {
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
-        :page==='board'?<TaskBoard api={api} revision={snapshot.revision} onOpen={openBoardRow}/>
+        :page==='board'?<TaskBoard api={api} revision={snapshot.revision} threads={snapshot.threads} onOpen={openBoardRow}
+          recent={boardRecent} onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
         :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
           onProjectTeam={api?.saveProjectTeam? team=>changeRole(()=>api.saveProjectTeam({project,team}),'项目团队已保存'):undefined}
           fetchVerification={api?.projectTeamVerification}
