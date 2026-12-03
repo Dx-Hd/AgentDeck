@@ -82,7 +82,7 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,
   const origin=hit?<Origin hit={hit} record={record} anchor="verification"/>:null;
   return <article className="verify-record" data-testid={'verification-record-'+record.id}>
     <div className="verify-record-head"><button type="button" className="verify-disclosure" data-testid={'verification-details-'+record.id} onClick={onExpand} aria-expanded={expanded}>
-      <Icon name={expanded?'down':'chevron'} size={12}/><strong>{browser?'浏览器验证':record.required?'项目必跑测试':'项目测试'}</strong></button>
+      <Icon name={expanded?'down':'chevron'} size={12}/><strong>{browser?'浏览器验证':record.automaticReview?'自动补测':record.required?'项目必跑测试':'项目测试'}</strong></button>
       <span className={'verify-state '+record.state} data-testid={'verification-status-'+record.id}>{statusNames[record.state] || record.state}</span>
     </div>
     <div className="verify-record-meta"><time title={new Date(record.startedAt).toLocaleString('zh-CN',{hour12:false})}>{timeText(record.startedAt)}</time>
@@ -237,7 +237,7 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
     {(notice || state?.error) && <p className="inline-error" role="alert">{notice || state.error}</p>}
     {info?.error && <p className="inline-error" role="alert" data-testid="verification-catalog-error">{info.error}</p>}
     {(running || pending) && <div className="verify-progress" role="status" data-testid="verification-progress"><Icon name="clock" size={13}/>
-      <span>{running?(running.kind==='test'?(running.required?'必跑测试执行中':'项目测试执行中'):'浏览器验证执行中'):'正在提交验证…'}</span>
+      <span>{running?(running.kind==='test'?(running.automaticReview?'自动补测进行中':running.required?'必跑测试执行中':'项目测试执行中'):'浏览器验证执行中'):'正在提交验证…'}</span>
       {running && <button type="button" className="project-text-action" disabled={Boolean(cancelling)} data-testid="verification-active-stop" onClick={()=>stop(running.id)}>停止</button>}</div>}
     <section className="verify-section"><h3><Icon name="screen" size={15}/>开发服务</h3>
       <div className="verify-script-row"><ScriptChoice scripts={info?.servers || []} selected={draft.serverScript} onChange={value=>update('serverScript',value)} id="verification-server-script" label="项目启动脚本"/>

@@ -170,7 +170,7 @@ const createProviders=providers.createProviders;
 providers.createProviders=(...args)=>{
   const adapters=createProviders(...args),runStep=adapters.runStep;
   return {...adapters,async runStep(call) {
-    const marker=call.prompt.match(/窗口接回审查-(成功|改轮)/)?.[0];
+    const marker=call.prompt.match(/窗口接回审查-(成功|改轮|自动)/)?.[0];
     if(!marker) return runStep(call);
     if(call.schema?.properties?.tasks) return {text:JSON.stringify({reply:'实施后核对',tasks:[
       {key:'edit',role:'developer',goal:'写文件',after:[]},
@@ -184,7 +184,8 @@ providers.createProviders=(...args)=>{
       const calls=reviewDispatches.get(marker) || [];
       calls.push({prompt:call.prompt,sessionId:call.sessionId,role:call.role});
       reviewDispatches.set(marker,calls);
-      const passed=call.prompt.includes('浏览器验证 · 通过');
+      const passed=marker.endsWith('自动')?call.prompt.includes('自动补测 · 通过 · node:test') && call.prompt.includes(testMarker):
+        call.prompt.includes('浏览器验证 · 通过');
       return {sessionId:marker,text:JSON.stringify({
         verdict:passed?'pass':'unverified',summary:passed?'已独立核对窗口回执':'缺少窗口回执',checks:[],
       })};
@@ -695,6 +696,66 @@ async function verify() {
       assert.equal(await read('verification-run','value'),nextRef.runId);
       assert.equal(await read(choice,'tagName'),undefined);
     } finally {staleBoard=undefined;}
+
+    const autoSetting='project-team-auto-review-test',requiredSetting='project-team-required-test';
+    async function openTeam() {
+      await click('edit-project-team');
+      await wait('项目测试清单可选',async()=>(await read(autoSetting,'disabled'))===false);
+    }
+    async function saveTeam() {
+      await click('project-team-save');
+      await wait('已保存并关闭项目团队',async()=>!await read('project-team-editor','tagName'));
+    }
+    await click('nav-roles');
+    await present('edit-project-team');
+    await openTeam();
+    assert.equal(await read(autoSetting,'value'),'');
+    await assert.rejects(dom(project=>window.agentDeck.saveProjectTeam({
+      project,team:{roleIds:['manager','developer','reviewer'],autoReviewTest:'npm:test:unknown'},
+    }),project),/不在项目测试清单/);
+    await type(requiredSetting,'node:test');
+    await type(autoSetting,'node:test');
+    await saveTeam();
+    await openTeam();
+    assert.equal(await read(requiredSetting,'value'),'node:test');
+    assert.equal(await read(autoSetting,'value'),'node:test');
+    await type(requiredSetting,'');
+    await saveTeam();
+    await click('new-thread');
+    await present('prompt');
+    const autoMarker='窗口接回审查-自动';
+    await type('prompt',autoMarker+'。请 @开发工程师 写文件，再请 @审查员 核对。');
+    await wait('任务可发送',async()=>(await read('send','disabled'))===false);
+    await click('send');
+    const autoRef=await wait('自动补测轮次完成并显示最终交付',()=>dom(()=>{
+      const result=document.querySelector('[data-testid^="final-result-"]');
+      const thread=document.querySelector('[data-testid^="thread-"][aria-current="page"]');
+      if(result && thread) return {runId:result.dataset.testid.slice('final-result-'.length),threadId:thread.dataset.testid.slice('thread-'.length)};
+    }));
+    const autoRun=await runDetail(autoRef);
+    assert.equal(autoRun.state,'completed');
+    const [autoReceipt]=autoRun.verifications;
+    assert.deepEqual([autoRun.verifications.length,autoReceipt.automaticReview,autoReceipt.exitCode,autoReceipt.reviewContinuation.state],[1,true,0,'resumed']);
+    const autoReview=autoRun.steps.find(step=>step.kind==='review');
+    assert.deepEqual([autoReview.attempt,autoReview.verdict,autoReview.attemptHistory[0].verdict],[2,'pass','unverified']);
+    assert.equal(writerDispatches.get(autoMarker),1);
+    assert.equal(reviewDispatches.get(autoMarker).length,2);
+    const autoLink='open-verification-'+autoRef.runId+'-test';
+    assert.equal(await read(autoLink),'自动补测通过');
+    await click(autoLink);
+    await present('verification-record-'+autoReceipt.id);
+    await wait('打开实际运行日志',async()=>String(await read('verification-log-'+autoReceipt.id)).includes(testMarker));
+    await click('nav-roles');
+    await openTeam();
+    assert.equal(await read(requiredSetting,'value'),'');
+    assert.equal(await read(autoSetting,'value'),'node:test');
+    await type(autoSetting,'');
+    await saveTeam();
+    await openTeam();
+    assert.equal(await read(autoSetting,'value'),'');
+    assert.equal(await read(requiredSetting,'value'),'');
+    await saveTeam();
+    console.log('PASS 项目团队默认关闭，拒绝清单外脚本，独立保存与清除；真实 Electron 派活、实际脚本退出码 0、原审查复审和自动补测回执。');
   } finally {server.close();}
   if(await read('toggle-inspector','ariaPressed')==='true')await click('toggle-inspector');
   await switchTo(gitThread,gitOriginal);

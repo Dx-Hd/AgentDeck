@@ -24,7 +24,7 @@ const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./wor
 const recovery=require('./run-recovery.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
-const {settleRequiredTest,reviewContinuationError}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,automaticReviewStep}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
 
@@ -340,8 +340,11 @@ class Engine {
     const rework=source?.kind==='diff-review',ciRepair=source?.kind==='ci-repair';
     const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:ciRepair?false:P.reviewOnly(rework?source.note:text),noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
       createdAt:now(),state:'queued',error:'',steps:[]};
-    const requiredTest=!edit && !parallel && this.store.projectTeam(thread.project)?.requiredTest;
-    if(requiredTest) run.requiredTest=requiredTest;
+    const team=!edit && !parallel && this.store.projectTeam(thread.project);
+    if(team?.requiredTest) run.requiredTest=team.requiredTest;
+    if(team?.autoReviewTest && !workflow && !run.reviewOnly && (!source || source.kind==='followup')) {
+      run.autoReviewTest=team.autoReviewTest;
+    }
     const spec=normalizeAcceptance(criteria);
     if(spec) {run.acceptance=spec;run.deliveryCheckPending=true;}
     if(source) run.source=Object.hasOwn(source,'acceptance')?{...source,acceptance:spec}:source;
@@ -874,14 +877,20 @@ class Engine {
     return JSON.stringify([run.state,run.finishedAt,run.steps.map(item=>
       [item.id,item.state,item.attempt,item.startedAt,item.finishedAt,item.verdict])]);
   }
+  checkReviewContinuation(ids,target,{record,snapshot}) {
+    const {run,step}=target,receipt=record.reviewContinuation;
+    if(!run.verifications?.includes(record) || record.state!=='passed' || receipt?.state!=='pending' ||
+        (record.automaticReview && record.exitCode!==0) ||
+        receipt.stepId!==step.id || receipt.expectedAttempt!==ids.expectedAttempt ||
+        this.reviewContinuation(ids,target)!==snapshot) throw new Error('本轮或原审查已发生变化。');
+  }
+  attachReviewVerification(step,record) {
+    step.reviewVerificationId=record.id;
+    record.reviewContinuation.state='resumed';
+  }
   retry(ids, continuation) {
     const target=this.retryTarget(ids),{thread,run,step}=target;
-    if(continuation) {
-      const {record,snapshot}=continuation,receipt=record.reviewContinuation;
-      if(!run.verifications?.includes(record) || record.state!=='passed' || receipt?.state!=='pending' ||
-          receipt.stepId!==step.id || receipt.expectedAttempt!==ids.expectedAttempt ||
-          this.reviewContinuation(ids,target)!==snapshot) throw new Error('本轮或原审查已发生变化。');
-    }
+    if(continuation) this.checkReviewContinuation(ids,target,continuation);
     const replacement=retryChoice(step,ids.modelOverride,id=>this.store.hasProvider(id));
     if(ids.previewNote!==undefined && (!run.proposalId || step.kind!=='review' || typeof ids.previewNote!=='string' || ids.previewNote.length>1500)) throw new Error('试用说明仅用于该选区的审查，最多 1500 字。');
     if(run.proposalId) {
@@ -897,10 +906,7 @@ class Engine {
     }
     if(ids.previewNote!==undefined) step.previewNote=ids.previewNote.trim();
     if(run.parallel) Object.assign(run.parallel,{state:'preparing',error:''});
-    if(continuation) {
-      step.reviewVerificationId=continuation.record.id;
-      continuation.record.reviewContinuation.state='resumed';
-    }
+    if(continuation) this.attachReviewVerification(step,continuation.record);
     run.state='queued';run.error='';run.finishedAt=undefined;this.save(thread);this.enqueue(thread,run);
   }
   transferRunStep(ids) {
@@ -968,6 +974,22 @@ class Engine {
   }
   readContext(ids) {return this.updateSessionContext(ids,'read');}
   compactContext(ids) {return this.updateSessionContext(ids,'compact');}
+  async automaticallyVerifyReview(thread,run,step,signal) {
+    const ids={stepId:step.id,expectedAttempt:step.attempt || 1},target={run,step};
+    const snapshot=this.reviewContinuation(ids,target);
+    const record=await this.autoReviewValidation(thread,run,step,signal);
+    if(record?.reviewContinuation.state!=='pending') return false;
+    try {
+      if(signal.aborted || this.closing) throw new Error('自动补测结束后，工作台已停止继续审查。');
+      this.checkReviewContinuation(ids,target,{record,snapshot});
+      requeueStep(step,null);
+      this.attachReviewVerification(step,record);
+    } catch(error) {
+      Object.assign(record.reviewContinuation,{state:'skipped',error:errorText(error)});
+    }
+    this.save(thread);
+    return record.reviewContinuation.state==='resumed';
+  }
   async execute(thread,run,signal) {
     run.state='running';this.save(thread);
     let project=thread.project;
@@ -1010,7 +1032,10 @@ class Engine {
           }
         }
       }
-      if(run.steps.some(s=>s.state==='failed')) break;
+      if(run.steps.some(s=>s.state==='failed')) {
+        const original=this.autoReviewValidation && automaticReviewStep(run);
+        if(!original || signal.aborted || this.closing || !await this.automaticallyVerifyReview(thread,run,original,signal)) break;
+      }
     }
     if(signal.aborted) {
       for(const s of run.steps) if(live(s.state)) {s.state='cancelled';s.detail='已停止';recovery.finishEvent(run,s);}

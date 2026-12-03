@@ -238,8 +238,9 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
       const reviewVerification=Number.isFinite(verificationReview?.finishedAt) && run.verifications?.reduce((latest,record)=>{
-        if(!record || !['test','browser'].includes(record.kind) || !['passed','failed'].includes(record.state) ||
-          !Number.isFinite(record.finishedAt) || record.finishedAt<=verificationReview.finishedAt) return latest;
+        if(!record || !['test','browser'].includes(record.kind) || !Number.isFinite(record.finishedAt)) return latest;
+        const sameAutoReview=record.automaticReview && record.reviewContinuation?.stepId===verificationReview.id;
+        if(!sameAutoReview && (!['passed','failed'].includes(record.state) || record.finishedAt<=verificationReview.finishedAt)) return latest;
         return !latest || record.finishedAt>=latest.finishedAt?record:latest;
       },null);
       const replies=steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id);
@@ -282,7 +283,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {step===verificationReview && (reviewVerification?
-              verificationLink(reviewVerification,archiveId(reviewVerification),reviewVerification.kind==='browser'?'浏览器验证':'项目测试','',reviewContinuation):
+              verificationLink(reviewVerification,archiveId(reviewVerification),verificationKind(reviewVerification),'',reviewContinuation):
               verificationLink(null,undefined,'补做项目验证','',reviewContinuation))}
             {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending}/>}
           </div>
@@ -330,7 +331,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {!gitInHeading && gitEntry}
           {verification && !verificationReview && !attentionChecks && !finalChecks.length &&
-            verificationLink(verification,verification.id?undefined:archiveId(verification))}
+            verificationLink(verification,verification.id?undefined:archiveId(verification),verification.automaticReview?'自动补测':'项目验证')}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}

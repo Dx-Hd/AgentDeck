@@ -203,9 +203,10 @@ function registerHandlers() {
     workspaceState:()=>feed.state(),
     taskBoard:options=>getTaskBoard(store.threads.values(),options),
     projectTeamVerification:async(project:string)=>verification.info(await directory(project)),
-    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string}|null})=>{
+    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string}|null})=>{
       const project=await directory(ref.project);
       await verification.validateRequiredTest(project,ref.team?.requiredTest);
+      await verification.validateRequiredTest(project,ref.team?.autoReviewTest,'自动补测脚本');
       return engine.saveProjectTeam(project,ref.team);
     },
     adoptionUndoPreview:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>})=>engine.adoptionUndoPreview(ref),
@@ -433,6 +434,7 @@ async function open() {
   engine.gitDelivery=new GitDelivery();
   verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:new LocalBrowser(BrowserWindow),dataDir});
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
+  engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
   parallel=new ParallelJobs({engine,workspaces:new ParallelWorkspaces(dataDir),commands:verification.commands});
   verification.recover();
   plugins=new Plugins({store,builtinDir:path.join(__dirname,'extensions'),onChange:broadcast});

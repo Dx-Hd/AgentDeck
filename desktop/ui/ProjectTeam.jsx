@@ -11,6 +11,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   const [selected,setSelected]=useState(()=>team?.roleIds || roles.filter(role=>role.enabled!==false).map(role=>role.id));
   const [profiles,setProfiles]=useState(()=>team?.profiles || {});
   const [requiredTest,setRequiredTest]=useState(()=>team?.requiredTest || '');
+  const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
@@ -39,7 +40,6 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   },[project,fetchVerification,catalogRevision]);
 
   const tests=verification?.tests || [];
-  const script=tests.find(item=>item.id===requiredTest);
 
   function changeProfile(id,profile) {
     setProfiles(current=>{
@@ -62,7 +62,8 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
       }
       const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
-      const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),...(reviewFallback?{reviewFallback}:{})};
+      const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
+        ...(autoReviewTest?{autoReviewTest}:{}),...(reviewFallback?{reviewFallback}:{})};
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
@@ -70,7 +71,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={busy} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.reviewFallback?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={busy} onClick={onClose}>取消</button>
     <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
@@ -121,14 +122,22 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
       <p>只读审查始终没有正文，且工具已结束或本机确认等待答复超时时，备用模型在原步骤接手，每轮最多一次。</p>
     </section>
     {fetchVerification && <section className="team-test">
-      <label className="field">结项前必跑测试
-        <select value={requiredTest} disabled={busy || !verification} data-testid="project-team-required-test" onChange={event=>setRequiredTest(event.target.value)}>
-          <option value="">按需运行</option>
-          {requiredTest && !script && <option value={requiredTest} disabled>{requiredTest}{verification && ' · 清单中未找到'}</option>}
-          {tests.map(test=><option value={test.id} key={test.id}>{test.label}</option>)}
-        </select>
-      </label>
-      {script && <code>{script.command}</code>}
+      {[
+        {id:'required-test',label:'结项前必跑测试',empty:'按需运行',value:requiredTest,setValue:setRequiredTest},
+        {id:'auto-review-test',label:'审查待验证时自动测试',empty:'关闭',value:autoReviewTest,setValue:setAutoReviewTest},
+      ].map(({id,label,empty,value,setValue})=>{
+        const script=tests.find(item=>item.id===value);
+        return <React.Fragment key={id}>
+          <label className="field">{label}
+            <select value={value} disabled={busy || !verification} data-testid={'project-team-'+id} onChange={event=>setValue(event.target.value)}>
+              <option value="">{empty}</option>
+              {value && !script && <option value={value} disabled>{value}{verification && ' · 清单中未找到'}</option>}
+              {tests.map(test=><option value={test.id} key={test.id}>{test.label}</option>)}
+            </select>
+          </label>
+          {script && <code>{script.command}</code>}
+        </React.Fragment>;
+      })}
       {!verification && <p role="status">正在读取项目测试清单…</p>}
       {verification?.error && <p className="inline-error" role="alert">{verification.error}</p>}
       {verification && !verification.error && !tests.length && <p>这个项目的测试清单为空。</p>}

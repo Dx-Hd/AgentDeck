@@ -6,7 +6,7 @@ const isActive=state=>state==='queued' || state==='running';
 const canRetry=state=>['failed','interrupted','cancelled'].includes(state);
 const verificationStatus={passed:'通过',failed:'失败',running:'中',interrupted:'已中断'};
 const verificationKind=record=>record.kind==='browser'?'浏览器验证':
-  record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
+  record.automaticReview?'自动补测':record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
 const verificationFailed=record=>['failed','interrupted'].includes(record?.state);
 const titleText=value=>typeof value==='string'?value.slice(0,220).replace(/\s+/g,' ').trim().slice(0,150):'';
 const taskTitle=(thread,run)=>titleText(run.prompt) || titleText(thread.title) || '任务对话';

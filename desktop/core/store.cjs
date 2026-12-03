@@ -243,7 +243,8 @@ class Store {
       catch { /* A removed provider or changed role returns to the current global profile. */ }
     }
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
-      ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{})};
+      ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{}),
+      ...(isRequiredTestId(saved.autoReviewTest)?{autoReviewTest:saved.autoReviewTest}:{})};
     if (saved.reviewFallback) {
       try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
       catch { /* A removed provider or one without read access cannot serve as a fallback. */ }
@@ -279,7 +280,7 @@ class Store {
       this.set(projectTeamsKey,records);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','reviewFallback'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','reviewFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -292,10 +293,11 @@ class Store {
       if (!role) throw new Error('项目模型设置包含不存在的职位。');
       return [id,this.checkedTeamProfile(role,choice)];
     }));
-    const requiredTest=input.requiredTest ?? '';
+    const requiredTest=input.requiredTest ?? '',autoReviewTest=input.autoReviewTest ?? '';
     if(requiredTest!=='' && !isRequiredTestId(requiredTest)) throw new Error('请选择本项目清单中的必跑测试。');
+    if(autoReviewTest!=='' && !isRequiredTestId(autoReviewTest)) throw new Error('请选择本项目清单中的自动补测脚本。');
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles,
-      ...(requiredTest?{requiredTest}:{})};
+      ...(requiredTest?{requiredTest}:{}),...(autoReviewTest?{autoReviewTest}:{})};
     if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
     this.set(projectTeamsKey,{...records,[key]:team});
     return structuredClone(team);

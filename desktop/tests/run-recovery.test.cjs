@@ -383,6 +383,54 @@ for(const delegated of [false,true]) {
   });
 }
 
+test('empty primary review falls back, then the same backup reviews the real automatic test without another write',async t=>{
+  const calls=[];
+  let writes=0;
+  const f=await fixture(t,async({role,prompt,project,schema,sessionId})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+      {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+      {key:'check',role:'reviewer',goal:'核对实际测试',after:['edit']},
+    ]})};
+    if(role.id==='developer') {
+      writes++;
+      await fs.appendFile(path.join(project,'result.txt'),'ready\n');
+    }
+    if(schema?.properties.verdict) {
+      calls.push({role,prompt,sessionId});
+      if(calls.length===1) return {text:''};
+      const passed=prompt.includes('自动补测 · 通过 · node:test') && prompt.includes('退出码 0');
+      return {sessionId:'backup-session',text:JSON.stringify({verdict:passed?'pass':'unverified',
+        summary:passed?'核对通过':'待验证',checks:['已实际阅读交付文件']})};
+    }
+    return {text:'已完成本步骤'};
+  });
+  const commands=new ProjectCommands();
+  const verification=new ProjectVerification({engine:f.engine,commands,browser:{close(){}},dataDir:f.root});
+  t.after(()=>verification.close());
+  f.engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
+  await fs.writeFile(path.join(f.first,'result.test.cjs'),`
+    require('node:test')('backup proof from disk',()=>{
+      require('node:assert/strict').equal(require('node:fs').readFileSync('result.txt','utf8'),'ready\\n');
+    });
+  `);
+  await configureReviewFallback(f);
+  f.store.saveProjectTeam(f.first,{...f.store.projectTeam(f.first),autoReviewTest:'node:test'});
+  const ids=await f.engine.send({text:'请 @开发工程师 实施，再请 @审查员 核对。'});
+  const run=await settle(f.engine,ids);
+  const review=run.steps.find(step=>step.kind==='review');
+  assert.equal(run.state,'completed',run.error);
+  assert.deepEqual(calls.map(call=>[call.role.provider,call.role.access,call.sessionId]),[
+    ['codex','read',undefined],['antigravity','read',undefined],['antigravity','read','backup-session'],
+  ]);
+  assert.deepEqual([review.attempt,review.verdict,writes],[3,'pass',1]);
+  assert.deepEqual(review.attemptHistory.map(item=>[item.attempt,item.verdict]),[[1,undefined],[2,'unverified']]);
+  const [receipt]=run.verifications;
+  assert.deepEqual([run.verifications.length,receipt.automaticReview,receipt.state,receipt.exitCode],[1,true,'passed',0]);
+  assert.deepEqual(receipt.reviewContinuation,{stepId:review.id,expectedAttempt:2,state:'resumed'});
+  assert.match(receipt.log,/backup proof from disk/);
+  assert.match(calls[2].prompt,/已实际阅读交付文件/);
+});
+
 test('fallback after a resumed review receives the real test trigger and later results',async t=>{
   for(const scenario of ['passed','later failure','later interruption','later pass after failure','wrong receipt','reply deadline']) {
     await t.test(scenario,async t=>{

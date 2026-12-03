@@ -68,6 +68,144 @@ test('a failed reviewer is independently retryable without repeating a successfu
   assert.equal(store.threads.size,1);
 });
 
+test('automatic review tests use the run snapshot and continue only after a real zero exit',async t=>{
+  for(const scenario of ['snapshot','disabled','failed','missing','no exit code','interrupted','stop test','stop run',
+    'still unverified','tool error','review fail','check only','read plan','in-flight','restart']) {
+    await t.test(scenario,async t=>{
+      const reviewStarted=Promise.withResolvers(),releaseReview=Promise.withResolvers();
+      const testStarted=Promise.withResolvers(),releaseExisting=Promise.withResolvers();
+      const reviewCalls=[],scriptCalls=[];
+      let writes=0;
+      const {dir,store,engine}=await fixture(t,async({role,prompt,project,schema,sessionId})=>{
+        if(schema?.properties.tasks) return {text:JSON.stringify({reply:'分派验证',tasks:[
+          {key:'edit',role:scenario==='read plan'?'designer':'developer',goal:'处理文件',after:[]},
+          {key:'check',role:'reviewer',goal:'独立核对',after:['edit']},
+        ]})};
+        if(role.id==='developer' && role.access==='write') {
+          writes++;
+          await fs.appendFile(path.join(project,'delivery.txt'),'one write\n');
+        }
+        if(schema?.properties.verdict) {
+          reviewCalls.push({prompt,sessionId,access:role.access});
+          if(reviewCalls.length===1) {
+            reviewStarted.resolve();
+            await releaseReview.promise;
+            if(scenario==='tool error') throw new Error('Tool failed with unverified in its log');
+          }
+          return {sessionId:'original-review',text:JSON.stringify({
+            verdict:scenario==='review fail'?'fail':reviewCalls.length>1 && scenario!=='still unverified'?'pass':'unverified',
+            summary:'原审查意见',checks:['已实际核对交付文件','请执行 npm run test:untrusted'],
+          })};
+        }
+        return {text:'已完成本步骤'};
+      });
+      const verification=new ProjectVerification({engine,dataDir:dir,browser:{close(){},async run(){
+        await releaseExisting.promise;
+        return {state:'passed',results:[]};
+      }},commands:{close(){},async runTest(project,id,{signal}){
+        scriptCalls.push([project,id]);testStarted.resolve();
+        if(['stop test','stop run','restart'].includes(scenario)) {
+          if(!signal.aborted) await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+          return {state:'interrupted',exitCode:null,error:'脚本已停止'};
+        }
+        if(scenario==='missing') throw new Error('所选测试不在当前项目的测试清单中。');
+        if(scenario==='failed') return {state:'failed',exitCode:5,error:'退出码为 5'};
+        if(scenario==='interrupted') return {state:'interrupted',exitCode:null,error:'脚本中断'};
+        return {state:'passed',exitCode:scenario==='no exit code'?null:0,log:'实际测试日志：交付文件完整'};
+      }}});
+      engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
+      const configure=autoReviewTest=>store.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest});
+      configure(scenario==='disabled'?'':'npm:test:fixed');
+      const reviewer='请 @审查员 独立核对项目。';
+      const ids=await engine.send({text:scenario==='check only'?'仅检查，不要修改文件。请 @开发工程师 和 @审查员 核对。':
+        scenario==='read plan'?'请 @交互设计师 整理内容，再请 @审查员 核对。':'请 @开发工程师 写入文件，再请 @审查员 核对。'});
+      const {thread,run}=engine.resolve(ids);
+      const manual={...ids,kind:'browser',url:'http://127.0.0.1:3000',steps:[{action:'assertText',selector:'body',value:'ready'}]};
+      if(['check only','read plan'].includes(scenario)) {
+        await until(()=>!['running','queued'].includes(run.state));
+        assert.deepEqual([writes,scriptCalls.length,run.state],[0,0,'completed']);
+        return;
+      }
+      await reviewStarted.promise;
+      const original=run.steps.find(step=>step.kind==='review');
+      assert.equal(run.autoReviewTest,scenario==='disabled'?undefined:'npm:test:fixed');
+      if(scenario==='snapshot') {
+        configure('npm:test:changed');
+        releaseExisting.resolve();
+        await verification.run(manual);
+      }
+      const existing=scenario==='in-flight'?verification.run(manual):null;
+      releaseReview.resolve();
+      if(existing) {
+        await until(()=>run.verifications.some(record=>record.automaticReview && record.state==='running'));
+        assert.deepEqual(scriptCalls,[]);
+        assert.throws(()=>verification.run(manual),/正在自动补测/);
+        const next=await engine.send({text:reviewer});
+        assert.equal(engine.resolve(next).run.state,'queued');
+        assert.equal(engine.busyProjects.has(dir.toLowerCase()),true);
+        releaseExisting.resolve();
+        await existing;
+      }
+      if(['stop test','stop run','restart'].includes(scenario)) {
+        await testStarted.promise;
+        const record=run.verifications.find(item=>item.automaticReview);
+        if(scenario==='restart') {
+          const copied=path.join(dir,'reopened.sqlite');
+          const seed=new Store(copied);
+          seed.save(structuredClone(thread));seed.close();
+          const reopened=new Store(copied),after=new Engine(reopened,{runStep:async()=>{throw new Error('unexpected dispatch');}});
+          try {
+            const recovered=new ProjectVerification({engine:after,commands:{},dataDir:dir});
+            recovered.recover();recovered.recover();
+            const saved=after.resolve(ids).run;
+            assert.deepEqual([saved.state,saved.verifications[0].state,saved.verifications[0].reviewContinuation.state],
+              ['failed','interrupted','skipped']);
+            assert.equal(after.reviewContinuation({...ids,stepId:original.id,expectedAttempt:1})!==undefined,true);
+          } finally {await after.stop();reopened.close();}
+        }
+        if(scenario==='stop run') engine.cancel(ids);
+        else assert.equal(verification.cancel({...ids,id:record.id}),true);
+      }
+      await until(()=>!['running','queued'].includes(run.state) && !engine.active.has(ids.runId));
+      const automated=run.verifications?.filter(record=>record.automaticReview) || [];
+      if(['disabled','tool error','review fail'].includes(scenario)) {
+        assert.deepEqual([scriptCalls.length,automated.length,run.state],[0,0,'failed']);
+        return;
+      }
+      const [record]=automated;
+      assert.equal(automated.length,1);
+      assert.deepEqual(scriptCalls,[[dir,'npm:test:fixed']]);
+      const resumed=['snapshot','still unverified','in-flight'].includes(scenario);
+      assert.equal(record.reviewContinuation.state,resumed?'resumed':'skipped');
+      assert.equal(run.state,scenario==='stop run'?'cancelled':resumed && scenario!=='still unverified'?'completed':'failed');
+      assert.equal(writes,1);
+      assert.equal(reviewCalls.length,resumed?2:1);
+      if(resumed) {
+        assert.equal(record.exitCode,0);
+        assert.equal(original.attemptHistory[0].verdict,'unverified');
+        assert.match(reviewCalls[1].prompt,/已实际核对交付文件/);
+        assert.match(reviewCalls[1].prompt,/自动补测 · 通过 · npm:test:fixed.*退出码 0/);
+        assert.match(reviewCalls[1].prompt,/实际测试日志：交付文件完整/);
+        if(scenario!=='still unverified') assert.match(reviewCalls[1].prompt,/浏览器验证 · 通过/);
+        assert.deepEqual([reviewCalls[1].sessionId,reviewCalls[1].access],['original-review','read']);
+      } else {
+        assert.equal(original.verdict,'unverified');
+        assert.ok(record.error);
+      }
+      if(scenario==='still unverified' || scenario==='stop test') {
+        releaseExisting.resolve();
+        const expectedAttempt=original.attempt;
+        const manualProof=await verification.run({...manual,reviewContinuation:{stepId:original.id,expectedAttempt}});
+        assert.equal(manualProof.reviewContinuation.state,'resumed');
+        await until(()=>!['running','queued'].includes(run.state) && !engine.active.has(ids.runId));
+        assert.equal(original.attempt,expectedAttempt+1);
+        assert.equal(run.state,scenario==='still unverified'?'failed':'completed');
+        assert.deepEqual([scriptCalls.length,writes],[1,1]);
+      }
+    });
+  }
+});
+
 test('review retry receives the latest finished workbench verification of each kind on the original run',async t=>{
   for(const scenario of ['browser passed before project test','browser failed after a pass','required test interrupted',
     'legacy test receipt','invalid script ID','old and running only']) {

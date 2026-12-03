@@ -5,7 +5,7 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const {checkedBrowser}=require('./local-browser.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
-const {isRequiredTestId}=require('./project-team.cjs');
+const {isRequiredTestId,projectTeamKey}=require('./project-team.cjs');
 
 function reviewContinuationError(run,step,expectedAttempt) {
   if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
@@ -24,12 +24,34 @@ function resumedReviewVerification(run,step,resumedAttempt) {
   const record=run.verifications?.find(item=>item?.id===step.reviewVerificationId);
   const continuation=record?.reviewContinuation;
   if(!['test','browser'].includes(record?.kind) || record.state!=='passed' || continuation?.state!=='resumed' ||
+      (record.automaticReview && record.exitCode!==0) ||
       continuation.stepId!==step.id || continuation.expectedAttempt!==resumedAttempt-1) return null;
   const original=step.attemptHistory?.find(item=>item.attempt===continuation.expectedAttempt);
   if(original?.state!=='failed' || original.verdict!=='unverified' || !Number.isFinite(original.finishedAt) ||
       !Number.isFinite(record.finishedAt) || !Number.isFinite(new Date(record.finishedAt).getTime()) ||
       record.finishedAt<original.finishedAt) return null;
   return {record,original};
+}
+
+function automaticReviewStep(run) {
+  if(!isRequiredTestId(run.autoReviewTest) || run.reviewOnly || run.proposalId || run.parallel || run.workflow ||
+      run.verifications?.some(record=>record?.automaticReview)) return null;
+  const step=run.steps.find(item=>item.state==='failed');
+  if(!step || reviewContinuationError(run,step,step.attempt || 1) ||
+      !run.steps.some(item=>item.access==='write') ||
+      run.steps.some(item=>item!==step && item.state!=='completed' && item.state!=='queued')) return null;
+  if(run.steps.some(item=>item.access==='write' && item.state!=='completed')) return null;
+
+  // Every remaining step must be waiting on this review, directly or indirectly.
+  const waiting=run.steps.filter(item=>item.state==='queued');
+  const blocked=new Set([step.id]);
+  for(let size=0;size!==blocked.size;) {
+    size=blocked.size;
+    for(const item of waiting) {
+      if(item.dependsOn.some(id=>blocked.has(id))) blocked.add(item.id);
+    }
+  }
+  return blocked.size===waiting.length+1?step:null;
 }
 
 function requiredTestError(run) {
@@ -82,6 +104,12 @@ class ProjectVerification {
           }
           if(record?.reviewContinuation?.state==='pending') {
             Object.assign(record.reviewContinuation,{state:'skipped',error:'工作台关闭前未接回原审查。'});
+            if(record.automaticReview && run.state==='interrupted') {
+              const original=run.steps.find(step=>step.id===record.reviewContinuation.stepId);
+              if(original?.state==='failed' && original.verdict==='unverified') {
+                run.state='failed';run.error=original.error;run.finishedAt=record.finishedAt;
+              }
+            }
             changed=true;
           }
         }
@@ -102,6 +130,8 @@ class ProjectVerification {
   }
   run(input) {
     const {thread,run}=this.engine.resolve(input);
+    const project=projectTeamKey(thread.project);
+    if(this.projectJobs(project).some(job=>job.automaticReview)) throw new Error('项目正在自动补测，请稍后验证。');
     const kind=input.kind;
     let spec;
     if(kind==='browser') spec=checkedBrowser(input);
@@ -128,16 +158,35 @@ class ProjectVerification {
       catch(error) {Object.assign(reviewContinuation,{state:'skipped',error:error.message});}
     });
   }
-  async validateRequiredTest(project,scriptId) {
+  async validateRequiredTest(project,scriptId,label='必跑测试') {
     if(scriptId==null || scriptId==='') return;
-    if(!isRequiredTestId(scriptId)) throw new Error('请选择本项目清单中的必跑测试。');
+    if(!isRequiredTestId(scriptId)) throw new Error('请选择本项目清单中的'+label+'。');
     const {tests}=await this.commands.catalog(project);
-    if(!tests.some(item=>item.id===scriptId)) throw new Error('所选必跑测试已不在项目测试清单中。');
+    if(!tests.some(item=>item.id===scriptId)) throw new Error('所选'+label+'已不在项目测试清单中。');
+  }
+  projectJobs(project) {
+    return [...this.active.values()].filter(job=>job.project===project);
+  }
+  runAutomaticReviewTest(thread,run,step,signal) {
+    if(signal.aborted || this.closing || step!==automaticReviewStep(run)) return null;
+    const inFlight=this.projectJobs(projectTeamKey(thread.project));
+    const reviewContinuation={stepId:step.id,expectedAttempt:step.attempt || 1,state:'pending'};
+    return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,automaticReview:true,reviewContinuation},signal,(record,effective)=>{
+      if(effective.aborted || record.state!=='passed' || record.exitCode!==0) {
+        if(effective.aborted && record.state==='passed') {
+          Object.assign(record,{state:'interrupted',error:'自动补测已停止。'});
+        } else if(record.state==='passed') {
+          Object.assign(record,{state:'failed',error:'自动补测未取得退出码 0。'});
+        }
+        Object.assign(reviewContinuation,{state:'skipped',error:record.error ||
+          (effective.aborted?'自动补测已停止。':'自动补测未取得退出码 0。')});
+      }
+    },inFlight);
   }
   async runRequired(thread,run,project,signal) {
     if(!run.requiredTest) return null;
     if(project!==thread.project || run.proposalId || run.parallel) throw new Error('必跑测试对应的项目或任务类型无效。');
-    const active=this.active.get(run.id);
+    const active=[...this.active.values()].find(job=>job.runId===run.id);
     if(active) await awaitExisting(active.job,signal);
     if(signal?.aborted) return null;
     return this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true},signal);
@@ -158,24 +207,26 @@ class ProjectVerification {
       this.engine.pump();
     }
   }
-  begin(thread,run,spec,signal,onComplete) {
+  begin(thread,run,spec,signal,onComplete,inFlight) {
     if(this.closing) throw new Error('工作台正在关闭。');
-    if(this.active.has(run.id)) throw new Error('这轮任务正在验证。');
+    if(!inFlight && [...this.active.values()].some(job=>job.runId===run.id)) throw new Error('这轮任务正在验证。');
     const record={id:randomUUID(),state:'running',startedAt:Date.now(),...spec};
     if(!run.verifications) run.verifications=[];
     run.verifications.push(record);
     const controller=new AbortController();
-    const active={controller,id:record.id};
-    this.active.set(run.id,active);
+    const active={controller,runId:run.id,project:projectTeamKey(thread.project),automaticReview:spec.automaticReview};
+    this.active.set(record.id,active);
     try {this.engine.save(thread);} catch(error) {
-      this.active.delete(run.id);run.verifications.pop();throw error;
+      this.active.delete(record.id);run.verifications.pop();throw error;
     }
     const effective=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
-    active.job=this.complete(thread,record,effective,onComplete).finally(()=>this.active.delete(run.id));
+    active.job=this.complete(thread,record,effective,onComplete,inFlight).finally(()=>this.active.delete(record.id));
     return active.job;
   }
-  async complete(thread,record,signal,onComplete) {
+  async complete(thread,record,signal,onComplete,inFlight) {
     try {
+      if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
+      signal.throwIfAborted();
       const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal}):await this.browser.run(record,signal);
       const {image,url,...outcome}=result;
       if(url) record.finalUrl=url;
@@ -188,15 +239,16 @@ class ProjectVerification {
         } catch(e) {record.evidenceError='截图未能保存。'+e.message;}
       }
       Object.assign(record,outcome);
-    } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',error:String(e.message || e).slice(0,1600)});}
+    } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',
+      error:signal.aborted && record.automaticReview?'自动补测已停止。':String(e.message || e).slice(0,1600)});}
     record.finishedAt=record.finishedAt || Date.now();
     onComplete?.(record,signal);
     this.engine.save(thread);
     return record;
   }
   cancel(reference) {
-    const {run}=this.engine.resolve(reference),active=this.active.get(run.id);
-    if(!active || active.id!==reference.id) return false;
+    const {run}=this.engine.resolve(reference),active=this.active.get(reference.id);
+    if(!active || active.runId!==run.id) return false;
     active.controller.abort();
     return true;
   }
@@ -217,4 +269,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep};
