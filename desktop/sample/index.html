@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>示例商城 · 商品搜索</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f5;color:#223632;font:16px "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:620px;margin:12vh auto;padding:32px;background:#fff;border:1px solid #dae4df;border-radius:14px}
+h1{margin:0 0 22px;font-size:25px}form{display:flex;gap:8px}input,button{font:inherit;border:1px solid #a7bcb2;border-radius:6px;padding:9px 12px}
+input{flex:1;min-width:0}button{cursor:pointer;background:#e5f1ea;color:#234b3c}#status{margin:22px 0 8px;font-weight:600}small{color:#61726a}li{margin:8px 0}
+</style></head><body><main><h1>商品搜索</h1><form id="search"><input id="query" aria-label="关键词" placeholder="搜索商品，例如马克杯"><button>搜索</button></form>
+<p id="status" role="status"></p><ul id="items"></ul><button type="button" id="fail">模拟网络错误</button>
+<p><small>可输入没有匹配的关键词，或模拟一次请求失败。</small></p></main><script src="search.js"></script>
+<script>
+const products=['马克杯','帆布袋','笔记本'];
+function display(failed=false){const keyword=document.getElementById('query').value.trim();const items=failed?[]:products.filter(p=>p.includes(keyword));const state=getSearchView(items,failed);document.getElementById('status').textContent=state.message;document.getElementById('items').replaceChildren(...items.map(item=>{const li=document.createElement('li');li.textContent=item;return li}));}
+document.getElementById('search').addEventListener('submit',ev=>{ev.preventDefault();display()});document.getElementById('fail').addEventListener('click',()=>display(true));display();
+</script></body></html>
+

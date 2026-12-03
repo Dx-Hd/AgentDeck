@@ -1,0 +1,27 @@
+.delivery-condition-fields { display: grid; gap: 11px; }
+.chat-conditions-dialog { width: min(100% - 32px, 480px); }
+.chat-conditions-dialog .clear-chat-conditions { margin-right: auto; padding: 5px 0; color: var(--text-secondary); font-size: 12px; }
+.chat-conditions-dialog .clear-chat-conditions:hover { color: var(--danger); text-decoration: underline; }
+.composer-tools .compose-conditions { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 28px; padding: 0 7px; border-radius: 6px; color: var(--text-secondary); font-size: 12px; }
+.compose-conditions:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.composer-tools .compose-conditions.set { background: var(--accent-bg); color: var(--accent); }
+.delivery-freshness { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px 16px; margin: 8px 0; padding-block: 8px; border-block: 1px solid var(--border); }
+.delivery-freshness dt { margin: 0; color: var(--text-muted); font-size: 11px; }
+.delivery-freshness dd { margin: 2px 0 0; overflow-wrap: anywhere; color: var(--text-secondary); }
+.delivery-freshness dd > code { display: block; font-size: 10px; }
+.delivery-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 9px; }
+.delivery-target { display: inline-flex; min-width: 0; align-items: center; gap: 5px; color: var(--text-secondary); }
+.delivery-target select { min-width: 0; max-width: min(275px,45vw); color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 5px; padding: 4px 5px; font-size: 12px; }
+.file-receipt .delivery-actions button { display: inline-flex; align-items: center; gap: 5px; min-height: 27px; padding: 3px 7px; }
+.file-receipt .delivery-actions .delivery-remediate { color: var(--accent); background: var(--accent-bg); border: 1px solid var(--accent-line); border-radius: 6px; }
+.file-receipt .delivery-actions .delivery-remediate:hover:not(:disabled) { background: var(--hover); text-decoration: none; }
+.file-receipt .delivery-pending { color: var(--text-secondary); }
+.delivery-origin, .file-receipt .delivery-file { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; align-self: flex-start; color: var(--accent); font-size: 12px; text-align: left; }
+.file-receipt .delivery-file code { min-width: 0; overflow-wrap: anywhere; }
+.delivery-origin:hover, .file-receipt .delivery-file:hover:not(:disabled) { text-decoration: underline; }
+.file-receipt .delivery-requirements { display: grid; gap: 2px; margin-top: 5px; color: var(--text-secondary); }
+.delivery-requirements span { white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 440px) {
+  .composer-tools .compose-conditions span { display: none; }
+  .composer-tools .compose-conditions { padding: 0; width: 27px; }
+}

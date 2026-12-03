@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "workspace-review",
+  "name": "工作区复核",
+  "version": "1.0.0",
+  "description": "结合当前项目的文件和改动，让审查员逐项核对并给出可定位的依据。",
+  "commands": [
+    {
+      "id": "review-changes",
+      "name": "复核本次改动",
+      "roleId": "reviewer",
+      "description": "读取工作区实际改动，按影响列出问题和验证结果。",
+      "template": "请只读复核当前项目本次改动，重点检查 {{focus}}。先查看实际文件和可用的 Git 差异，再列出有证据的问题及对应文件位置。若没有待提交改动，请直接说明当前工作区状态。最后分别写明已核对的行为和仍需验证的部分。",
+      "inputs": [
+        {"key": "focus", "label": "复核重点", "required": true, "default": "功能正确性、兼容性和相关测试"}
+      ]
+    },
+    {
+      "id": "check-acceptance",
+      "name": "逐项核对验收条件",
+      "roleId": "reviewer",
+      "description": "对照你给出的验收条件逐项定位实现、证据和缺口。",
+      "template": "请以只读方式核对当前项目，验收条件如下。\n{{criteria}}\n\n逐项给出通过、未通过或待验证的结论，写明对应的文件或检查结果。",
+      "inputs": [
+        {"key": "criteria", "label": "验收条件", "required": true, "placeholder": "每行写一个要核对的条件"}
+      ]
+    }
+  ]
+}

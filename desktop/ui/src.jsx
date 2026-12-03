@@ -1,0 +1,702 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {createRoot} from 'react-dom/client';
+import {Icon, Mark, ProviderDirectoryContext, isActive, projectName, stateName} from './components.jsx';
+import {filterHistory, historyBlocks, historyTime, pageHistory, visibleHistory} from './sidebar-history.mjs';
+import {WorkspaceHistory} from './workspace-history.mjs';
+import {projectTeamKey,projectRolesFor} from '../core/project-team.cjs';
+import Composer from './Composer.jsx';
+import {Inspector, StarterActions, Transcript} from './Conversation.jsx';
+import {ProjectPanel} from './ProjectPanel.jsx';
+import EnvironmentPanel from './EnvironmentPanel.jsx';
+import {Roles, Tools} from './Settings.jsx';
+import {draftContext, roleProfile, useModelCatalogs} from './ModelChoices.jsx';
+import RetryModelDialog from './RetryModelDialog.jsx';
+import Appearance from './Appearance.jsx';
+import Automations from './Automations.jsx';
+import Plugins from './Plugins.jsx';
+import Workflows, {WorkflowCapture} from './Workflows.jsx';
+import HistorySearch,{emptySearch} from './HistorySearch.jsx';
+import TaskBoard from './TaskBoard.jsx';
+import {HistoryHitContext,Origin,hasHistoryOrigin} from './HistoryOrigin.jsx';
+import './workspace.css';
+
+const empty={project:'',roles:[],tools:[],threads:[],connectionChecks:{},compatibility:{},plugins:[],packs:[],workflows:[],automations:{rules:[]}};
+const emptyDraft={text:'',overrides:{},focus:'',acceptance:null};
+const newDraftKey=project=>'new:'+String(project || '').toLowerCase();
+const api=window.agentDeck;
+const connectionApi={listModels:provider=>api.connectionModels(provider)};
+const nav=[['chat','messages','任务对话'],['board','stack','任务看板'],['search','search','搜索历史'],['roles','roles','职位管理'],['workflows','route','流程'],['automations','clock','自动化'],['plugins','stack','插件'],['tools','plug','工具连接']];
+
+function storageRead(key) { try { return localStorage.getItem(key); } catch { return null; } }
+function storageWrite(key,value) { try {localStorage.setItem(key,value);} catch {} }
+function briefError(err) {
+  return String(err?.message || err || '操作未完成').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+}
+
+function projectGroups(threads) {
+  const groups=new Map();
+  for(const thread of [...threads].sort((a,b)=>b.updatedAt-a.updatedAt)) {
+    const path=thread.project || '';
+    const parts=path.split(/[\\/]+/).filter(Boolean);
+    const key=path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+    if(!groups.has(key)) groups.set(key,{key,path,parts,name:parts.at(-1) || '未关联项目',threads:[]});
+    groups.get(key).threads.push(thread);
+  }
+  const result=[...groups.values()];
+  for(const group of result) {
+    group.history=historyBlocks(group.threads);
+    const peers=result.filter(other=>other!==group && other.name.toLowerCase()===group.name.toLowerCase());
+    if(!peers.length) continue;
+    let depth=2;
+    while(depth<group.parts.length && peers.some(other=>other.parts.slice(-depth).join('/').toLowerCase()===group.parts.slice(-depth).join('/').toLowerCase())) depth++;
+    group.parent=group.parts.slice(-depth,-1).join(' / ') || group.path;
+  }
+  return result;
+}
+
+function HistoryThread({item,selected,page,rowRef,onOpen}) {
+  const {thread,run,at}=item;
+  const title=thread.title || run?.source.name || '任务对话';
+  const chosen=page==='chat' && selected===thread.id;
+  const busy=thread.active ?? thread.runs?.some(r=>isActive(r.state));
+  const time=run && historyTime(at);
+  const warning=run && ['failed','interrupted','cancelled'].includes(run.state);
+  const detail=run
+    ? [title,'自动化',time?.full || '时间未知',stateName(run.state),(thread.runCount ?? thread.runs?.length)>1?'含后续对话':''].filter(Boolean).join(' · ')
+    : title+(busy?' · 执行中':'');
+  return <button type="button" ref={selected===thread.id?rowRef:null} title={detail}
+    aria-label={detail} aria-current={chosen?'page':undefined} className={'history-item'+(chosen?' active':'')}
+    data-testid={'thread-'+thread.id} onClick={()=>onOpen(thread.id)}>
+    <span className={'history-dot'+(busy?' active':'')} aria-hidden="true"/>
+    <span className="history-item-copy"><span className="history-item-title">{title}</span>
+      {run && <span className="history-run-meta">
+        <Icon name="clock" size={11}/>
+        {time?<time dateTime={time.iso} data-testid={'history-time-'+thread.id}>{time.short}</time>:<span>时间未知</span>}
+        {warning && <span className={'history-run-state state-'+run.state} data-testid={'history-state-'+thread.id}>{stateName(run.state)}</span>}
+      </span>}
+    </span>
+  </button>;
+}
+
+function Sidebar({page,threads,selected,project,online,onPage,onNew,onThread,onTools,onSettings,open,onClose}) {
+  const [query,setQuery]=useState('');
+  const [searching,setSearching]=useState(false);
+  const [folded,setFolded]=useState(new Set());
+  const [expandedHistory,setExpandedHistory]=useState(new Set());
+  const [paging,setPaging]=useState({filter:'',counts:{}});
+  const groups=useMemo(()=>projectGroups(threads),[threads]);
+  const selectedGroup=groups.find(group=>group.threads.some(t=>t.id===selected))?.key;
+  const selectedRow=useRef(null);
+  const searchToggle=useRef(null);
+  const filter=query.trim().toLowerCase();
+  const matches=useMemo(()=>{
+    if(!filter) return groups;
+    return groups.map(group=>({...group,history:filterHistory(group.history,group.name+' '+group.path,filter,stateName)}))
+      .filter(group=>group.history.length);
+  },[groups,filter]);
+  useEffect(()=>{
+    setFolded(old=>{
+      if(!old.has(selectedGroup)) return old;
+      const next=new Set(old);
+      next.delete(selectedGroup);
+      return next;
+    });
+    const id=requestAnimationFrame(()=>selectedRow.current?.scrollIntoView({block:'nearest'}));
+    return ()=>cancelAnimationFrame(id);
+  },[selected,selectedGroup]);
+  function toggle(setter,key) {
+    setter(old=>{
+      const next=new Set(old);
+      if(next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+  }
+  function closeSearch() {
+    setQuery('');
+    setSearching(false);
+    searchToggle.current?.focus();
+  }
+  return <>
+    {open && <button className="sidebar-shade" aria-label="关闭导航" onClick={onClose}/>}
+    <aside className={'sidebar'+(open?' sidebar-open':'')} aria-label="工作空间导航">
+      <div className="brand"><Mark/><span>AgentDeck</span><button className="icon-btn side-close" title="关闭导航" aria-label="关闭导航" onClick={onClose}><Icon name="close" size={17}/></button></div>
+      <button className="new-task" type="button" data-testid="new-thread" onClick={onNew} title="新任务 (Ctrl+N)"><Icon name="compose" size={17}/><span>新任务</span><kbd>Ctrl N</kbd></button>
+      <nav className="side-nav" aria-label="主导航">{nav.map(([id,icon,label])=><button key={id} type="button" className={page===id?'active':''} onClick={()=>onPage(id)} aria-current={page===id?'page':undefined} data-testid={'nav-'+id}><Icon name={icon} size={17}/>{label}</button>)}</nav>
+      <div className="history-head"><span>项目</span><button ref={searchToggle} type="button" className="icon-btn" aria-label="搜索项目和任务" title="搜索项目和任务" aria-expanded={searching} data-testid="project-search-toggle" onClick={()=>searching?closeSearch():setSearching(true)}><Icon name="search" size={15}/></button></div>
+      {searching && <label className="history-search"><Icon name="search" size={14}/><input autoFocus value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>{if(e.key==='Escape' && !e.nativeEvent.isComposing){e.preventDefault();closeSearch();}}} placeholder="搜索项目或任务" aria-label="搜索项目或任务" data-testid="project-search"/></label>}
+      <div className="history-scroll">{matches.map(group=>{
+        const isFolded=!filter && folded.has(group.key);
+        const running=group.threads.some(t=>t.active ?? t.runs?.some(r=>isActive(r.state)));
+        const counts=paging.filter===filter?paging.counts:{};
+        const limit=counts[group.key] || 40;
+        const visible=pageHistory(group.history,limit,selected);
+        function openThread(id) {
+          if(searching) closeSearch();
+          if(folded.has(group.key)) toggle(setFolded,group.key);
+          onThread(id);
+        }
+        const threadRow=item=><HistoryThread key={item.thread.id} item={item} selected={selected} page={page} rowRef={selectedRow} onOpen={openThread}/>;
+        return <section className="project-group" key={group.key} data-testid="project-group" data-project={group.path}>
+          <button type="button" className="project-group-name" aria-expanded={!isFolded} title={group.path || group.name} onClick={()=>toggle(setFolded,group.key)} disabled={Boolean(filter)}>
+            <Icon name="folder" size={15}/><span className="project-group-label"><strong>{group.name}</strong>{group.parent && <small>{group.parent}</small>}</span>
+            {isFolded && running && <i className="history-dot active" aria-label="有任务执行中"/>}<Icon name={isFolded?'chevron':'down'} size={12}/>
+          </button>
+          {!isFolded && visible.map(block=>{
+            if(!block.ruleId || block.items.length===1) return threadRow(block.items[0]);
+            const key=JSON.stringify([group.key,block.ruleId]);
+            const expanded=expandedHistory.has(key);
+            const [latest,...older]=visibleHistory(block.items,selected,Boolean(filter) || expanded);
+            const count=block.items.length-1;
+            const problems=block.olderProblems;
+            const label=(expanded?'收起':'展开')+'「'+(latest.run.source.name || latest.thread.title)+'」较早的 '+count+' 次运行'+(problems?'，其中 '+problems+' 次失败或中断':'');
+            return <div key={'rule:'+block.ruleId} className="history-rule" data-rule={block.ruleId}>
+              {threadRow(latest)}
+              {!filter && <button className="history-rule-toggle" type="button" aria-expanded={expanded} aria-label={label} title={label}
+                data-testid={'automation-history-expand-'+block.ruleId} onClick={()=>toggle(setExpandedHistory,key)}>
+                <Icon name={expanded?'down':'chevron'} size={11}/><span>{expanded?'收起历史':'较早运行'} · {count}</span>
+                {problems>0 && <span className="history-rule-problems">{problems} 次异常</span>}
+              </button>}
+              {older.map(threadRow)}
+            </div>;
+          })}
+          {!isFolded && visible.length<group.history.length && <button type="button" className="history-older" data-testid="history-load-more" data-project={group.path}
+            onClick={()=>setPaging({filter,counts:{...counts,[group.key]:limit+40}})}>加载较早任务<span>{group.history.length-visible.length}</span><Icon name="down" size={12}/></button>}
+        </section>;
+      })}{!matches.length && <p className="history-empty" role="status">{filter?'没有匹配的项目或任务':'创建任务后，可在这里按项目查看。'}</p>}</div>
+      <div className="sidebar-bottom">
+      <button type="button" className="sidebar-footer" onClick={onTools} title="查看本机 CLI" aria-label="查看本机 CLI">
+        <span className="machine"><Icon name="screen" size={16}/></span><span className="footer-text"><strong>本机工作区</strong><small title={project}>{project?projectName(project):'选择项目'}</small></span><span className={'footer-status'+(online?' found':'')}/>
+      </button>
+      <button type="button" className={'sidebar-settings'+(page==='settings'?' active':'')} aria-current={page==='settings'?'page':undefined} title="设置 (Ctrl+,)" onMouseDown={e=>{if(e.button===0)e.preventDefault();}} onClick={onSettings} data-testid="nav-settings"><Icon name="settings" size={17}/><span>设置</span></button>
+      </div>
+    </aside>
+  </>;
+}
+
+function samplePrompt(roles) {
+  const available=roles.filter(role=>role.enabled!==false && role.id!=='manager');
+  const writers=available.filter(role=>role.access==='write');
+  const writer=writers.find(role=>role.name==='前端工程师') || writers.find(role=>role.id==='developer') || writers[0];
+  if(writer && available.some(role=>role.id!==writer.id)) {
+    return '@'+writer.name+' 把商品搜索的空结果提示改得更有帮助。请同事先出一句文案，把它原样用到页面里，保留网络错误提示。改完找同事验收。';
+  }
+  if(available[0]) return '@'+available[0].name+' 请阅读这个示例项目，说明搜索页面怎样区分空结果和网络错误。';
+  return '请阅读这个示例项目，说明搜索页面怎样区分空结果和网络错误。';
+}
+
+function App() {
+  const [history]=useState(()=>new WorkspaceHistory(api,empty));
+  const historyView=useSyncExternalStore(history.subscribe,history.read);
+  const {workspace:snapshot,loaded}=historyView;
+  const [page,setPage]=useState('chat');
+  const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
+  const [pageTarget,setPageTarget]=useState('');
+  const [packTarget,setPackTarget]=useState('');
+  const [initialCommand,setInitialCommand]=useState(null);
+  const [initialWorkflow,setInitialWorkflow]=useState(null);
+  const [workflowPreview,setWorkflowPreview]=useState(null);
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const settingsReturnFocus=useRef(null);
+  const settingsBack=useRef(null);
+  const [selected,setSelected]=useState(()=>storageRead('agentdeck:last-thread'));
+  const [drafts,setDrafts]=useState({});
+  const [inspected,setInspected]=useState({run:null,step:null});
+  const [visualFocus,setVisualFocus]=useState(null);
+  const [retryRequest,setRetryRequest]=useState(null);
+  const [sideOpen,setSideOpen]=useState(false);
+  const [railOpen,setRailOpen]=useState(()=>!window.matchMedia('(max-width: 1000px)').matches);
+  const [notice,setNotice]=useState(null);
+  const [pending,setPending]=useState(new Set());
+  const locks=useRef(new Set());
+  const jumpToRun=useRef(null);
+  const selectedRef=useRef(selected);
+  selectedRef.current=selected;
+
+  const putNotice=useCallback((message,kind='error')=>setNotice({message,kind,at:Date.now()}),[]);
+  const refresh=useCallback(()=>history.refresh(),[history]);
+  useEffect(()=>{
+    if(!api){putNotice('桌面连接未就绪，请从 AgentDeck Windows 客户端打开。');return;}
+    return history.start(error=>putNotice(briefError(error)));
+  },[history,putNotice]);
+  useEffect(()=>{
+    history.select(loaded && page==='chat' && !settingsOpen?selected:'');
+  },[history,loaded,page,settingsOpen,selected]);
+  useEffect(()=>{
+    if(!loaded) return;
+    if(selected===null) setSelected([...snapshot.threads].sort((a,b)=>b.updatedAt-a.updatedAt)[0]?.id || '');
+    else if(selected && historyView.id===selected && historyView.missing && !snapshot.threads.some(t=>t.id===selected)) {
+      if(searchFocus?.threadId===selected){putNotice('此搜索结果的对话已移除，请重新搜索。','info');setSearchFocus(null);}
+      if(jumpToRun.current?.threadId===selected){putNotice('找不到这轮任务，记录可能已被删除。');jumpToRun.current=null;}
+      if(!locks.current.has('send') && !locks.current.has('visual') && !locks.current.has('parallel')) setSelected('');
+    } else storageWrite('agentdeck:last-thread',selected || '');
+  },[loaded,selected,snapshot.threads,historyView.id,historyView.missing,searchFocus,putNotice]);
+  useEffect(()=>{
+    const query=window.matchMedia('(max-width: 1000px)');
+    const changed=e=>setRailOpen(!e.matches);
+    query.addEventListener('change',changed);
+    return ()=>query.removeEventListener('change',changed);
+  },[]);
+  useEffect(()=>{
+    if(notice?.kind!=='success') return;
+    const timer=setTimeout(()=>setNotice(null),3800);
+    return ()=>clearTimeout(timer);
+  },[notice]);
+  function navigate(dest) {
+    setSearchFocus(null);
+    if(dest==='search')setSearchRequest(n=>n+1);
+    setSettingsOpen(false);
+    setPageTarget('');
+    setPackTarget('');
+    setInitialCommand(null);
+    setInitialWorkflow(null);
+    setPage(dest);
+    setSideOpen(false);
+  }
+  useEffect(()=>api?.subscribeNavigation?.(dest=>navigate(dest)),[]);
+  const consumeCommand=useCallback(()=>setInitialCommand(null),[]);
+  const consumeWorkflow=useCallback(()=>setInitialWorkflow(null),[]);
+  function openSource(dest,id) {
+    navigate(dest==='packs'?'plugins':dest);
+    if(dest==='packs') setPackTarget(id);
+    else setPageTarget(id);
+    const records={plugins:snapshot.plugins,automations:snapshot.automations?.rules,workflows:snapshot.workflows,packs:snapshot.packs};
+    const gone={plugins:'原插件已卸载',automations:'原自动化已删除',workflows:'原流程已删除',packs:'原扩展包已卸载'};
+    if(!records[dest]?.some(x=>x.id===id)) putNotice(gone[dest]+'，任务记录仍可查看。','info');
+  }
+  function openSettings() {
+    if(!settingsOpen) settingsReturnFocus.current=document.activeElement;
+    setSideOpen(false);
+    setSettingsOpen(true);
+    requestAnimationFrame(()=>settingsBack.current?.focus({preventScroll:true}));
+  }
+  function closeSettings() {
+    setSettingsOpen(false);
+    requestAnimationFrame(()=>{
+      const previous=settingsReturnFocus.current;
+      const menu=document.querySelector('.topbar .side-menu');
+      const fallback=menu?.getClientRects().length?menu:document.querySelector('[data-testid="nav-settings"]');
+      const target=previous!==document.body && previous?.isConnected && previous.checkVisibility({visibilityProperty:true})?previous:fallback;
+      target?.focus({preventScroll:true});
+    });
+  }
+  async function changeAppearance(patch) {
+    setNotice(null);
+    try {await api.setAppearance(patch);}
+    catch(err) {putNotice(briefError(err));}
+  }
+  function selectThread(id) {
+    jumpToRun.current=null;
+    setSelected(id||'');
+    setVisualFocus(null);
+    setInspected({run:null,step:null});
+    navigate('chat');
+    if(window.matchMedia('(max-width: 1000px)').matches) setRailOpen(false);
+  }
+  function newTask() {
+    selectThread('');
+    requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
+  }
+  useEffect(()=>{
+    const key=e=>{
+      if(e.defaultPrevented || e.isComposing || e.keyCode===229 || document.querySelector('dialog[open]')) return;
+      const shortcut=(e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+      if(shortcut && (e.key===',' || e.code==='Comma')) {
+        e.preventDefault();
+        openSettings();
+      }else if(shortcut && e.key.toLowerCase()==='k'){
+        e.preventDefault();navigate('search');
+      }else if(shortcut && e.key.toLowerCase()==='n'){
+        e.preventDefault();
+        newTask();
+      }else if(e.key==='Escape'){
+        if(sideOpen) setSideOpen(false);
+        else if(settingsOpen) closeSettings();
+        else if(window.matchMedia('(max-width: 1000px)').matches) setRailOpen(false);
+      }
+    };
+    window.addEventListener('keydown',key);
+    return ()=>window.removeEventListener('keydown',key);
+  },[settingsOpen,sideOpen]);
+
+  async function act(key,job,{report=true}={}) {
+    if(locks.current.has(key)) return {ok:false};
+    locks.current.add(key);
+    setPending(new Set(locks.current));
+    setNotice(null);
+    try { return {ok:true,value:await job()}; }
+    catch (err) { if(report) putNotice(briefError(err)); else throw err; return {ok:false}; }
+    finally {locks.current.delete(key);setPending(new Set(locks.current));}
+  }
+  const summary=snapshot.threads.find(t=>t.id===selected);
+  const thread=selected && historyView.id===selected?historyView.thread:null;
+  const project=thread?.project || summary?.project || snapshot.project || '';
+  const catalogs=useModelCatalogs(api,project,selected || '',snapshot.tools);
+  const connectionCatalogs=useModelCatalogs(connectionApi,'',undefined,snapshot.tools);
+  const draftKey=selected?'thread:'+selected:newDraftKey(project);
+  const draft=drafts[draftKey] || emptyDraft;
+  const {text,overrides}=draft;
+  const projectTeam=snapshot.projectTeams?.[projectTeamKey(project)];
+  const enabledRoles=projectRolesFor(snapshot.roles,projectTeam).filter(role=>role.enabled!==false);
+  const context=draftContext(text,enabledRoles);
+  const plannedRole=enabledRoles.find(role=>role.id===context.roleId);
+  const modelRole=enabledRoles.find(role=>role.id===draft.focus) || plannedRole;
+  const plannedChoice=plannedRole && roleProfile(plannedRole,overrides);
+  const plannedProfile=plannedChoice && {...plannedChoice,model:plannedChoice.model || catalogs.entries[plannedChoice.provider]?.defaultModel};
+  const active=(thread?.runs || []).findLast(r=>isActive(r.state));
+  const waitingForHistory=Boolean(selected && !thread || selected===null && !loaded);
+  const historyError=historyView.id===selected?historyView.detailError:'';
+  const contextBusy=Boolean(thread?.contextAction || waitingForHistory || historyError);
+  function updateDraft(update) {
+    setDrafts(all=>({...all,[draftKey]:update(all[draftKey] || emptyDraft)}));
+  }
+  function changeText(value) {
+    updateDraft(old=>({...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:old.focus && draftContext(old.text,enabledRoles).key===draftContext(value,enabledRoles).key?old.focus:''}));
+  }
+  function composePlugin(command) {
+    const role=enabledRoles.find(item=>item.id===command.roleId);
+    if(!role) {putNotice('这条命令的职位已停用，请选择其他职位。');return;}
+    const same=ref=>ref.pluginId===command.pluginId && ref.commandId===command.commandId;
+    const previous=draft.pluginCommands || [];
+    if(command.packId && previous.some(ref=>same(ref) && ref.packVersion!==command.packVersion)) {
+      putNotice('草稿中已有此命令的其他扩展包版本。请核对原文并移除旧来源后，再加入新版命令。');return;
+    }
+    if(previous.length>=8 && !previous.some(same)) {putNotice('每轮最多引用八条插件命令。');return;}
+    const addition='@'+role.name+' '+command.text;
+    if(text.length+addition.length+(text.trim()?2:0)>24000) {putNotice('加入后将超过 24000 字，请先精简草稿。');return;}
+    const ref={pluginId:command.pluginId,pluginVersion:command.pluginVersion,commandId:command.commandId,values:command.values || {},roleId:role.id,name:command.name};
+    if(command.packId) Object.assign(ref,{packId:command.packId,packVersion:command.packVersion});
+    updateDraft(old=>({...old,text:old.text.trim()?old.text.trimEnd()+'\n\n'+addition:addition,
+      pluginCommands:[...(old.pluginCommands || []).filter(item=>!same(item)),ref],focus:role.id}));
+    navigate('chat');
+    requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
+  }
+  function automatePlugin(command) {navigate('automations');setInitialCommand(command);}
+  function automateWorkflow(rule) {navigate('automations');setInitialWorkflow(rule);}
+  function captureWorkflow(threadId,runId) {
+    return act('workflow-preview',async()=>{
+      const preview=await api.previewWorkflow({threadId,runId});
+      if(selectedRef.current===threadId) setWorkflowPreview(preview);
+    });
+  }
+  async function saveWorkflow(input) {
+    const saved=await api.saveWorkflow(input);
+    await refresh();
+    setWorkflowPreview(null);
+    navigate('workflows');
+    setPageTarget(saved.id);
+  }
+  function openExecution(threadId,runId) {
+    if(!threadId) return;
+    selectThread(threadId);
+    if(runId) {
+      jumpToRun.current={threadId,runId};
+      setInspected({run:runId,step:null,panel:'run'});
+      if(!window.matchMedia('(max-width: 1000px)').matches) setRailOpen(true);
+    }
+  }
+  function openSearchHit(hit) {
+    if(!hit?.threadId)return;
+    selectThread(hit.threadId);
+    setSearchFocus(hit);
+    const name=hit.valuePath?.at(-1);
+    const panel=hit.scope==='verification'?'verification':hit.scope?.startsWith('parallel-') || hit.scope==='branch-delivery'?'parallel':
+      hit.scope==='attempt' || hit.scope==='step' && !(hit.field==='reply' && name==='output')?'run':'';
+    setInspected({run:hit.runId || null,step:hit.stepId || null,panel:panel || 'environment',searchHit:hit});
+    setRailOpen(Boolean(panel));
+  }
+  function openBoardRow(row) {
+    openExecution(row.threadId,row.runId);
+    if(row.kind==='parallel') showParallel(row.runId,row.stepId,row.recordId);
+    else if(row.kind==='visual' && row.proposalId) {
+      setVisualFocus({id:row.proposalId,diff:row.panel!=='preview'});
+      setRailOpen(true);
+    } else if(row.panel==='verification') showVerification(row.runId,row.recordId);
+    else if(row.stepId || row.status==='attention') inspect(row.runId,row.stepId);
+    else if(row.panel==='delivery') {
+      jumpToRun.current={threadId:row.threadId,runId:row.runId,delivery:true};
+      setRailOpen(false);
+    }
+  }
+  useEffect(()=>{
+    const target=jumpToRun.current;
+    if(!target || thread?.id!==target.threadId || page!=='chat' || settingsOpen)return;
+    jumpToRun.current=null;
+    if(!thread.runs.some(item=>item.id===target.runId)) {putNotice('找不到这轮任务，记录可能已被删除。');return;}
+    const frame=requestAnimationFrame(()=>{
+      const entry=document.querySelector('[data-testid="run-'+CSS.escape(target.runId)+'"]');
+      (target.delivery && entry?.querySelector('[data-testid="delivery-receipt"]') || entry)?.scrollIntoView({block:'nearest'});
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[thread,inspected,page,settingsOpen,putNotice]);
+  function selectProfile(role,choice) {
+    updateDraft(old=>{
+      const next={...old.overrides};
+      if(!choice || (choice.provider===role.provider && choice.model===(role.model || '') && (choice.effort || '')===(role.effort || ''))) delete next[role.id];
+      else next[role.id]=choice;
+      return {...old,overrides:next};
+    });
+  }
+  function pickProject() {
+    return act('project',async()=>{
+      const before=snapshot.project;
+      const picked=await api.selectProject();
+      const next=await refresh();
+      if(picked && (typeof picked==='string' || picked.path || picked.project) || (next.project && next.project!==before)) {
+        if(!thread && !before && next.project) {
+          const key=newDraftKey(next.project);
+          setDrafts(all=>{
+            if(!all[draftKey] || all[key]) return all;
+            const moved={...all,[key]:all[draftKey]};
+            delete moved[draftKey];
+            return moved;
+          });
+        }
+        if(!thread || thread.project!==next.project) selectThread('');
+      }
+    });
+  }
+  function useSample() {
+    return act('project',async()=>{
+      await api.useSample();
+      const next=await refresh();
+      selectThread('');
+      const key=newDraftKey(next.project);
+      setDrafts(all=>({...all,[key]:{...(all[key] || emptyDraft),text:samplePrompt(next.roles),pluginCommands:[],focus:''}}));
+      requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
+    });
+  }
+  async function send() {
+    const prompt=text.trim();
+    if(!prompt || active || contextBusy || !project || !api) return;
+    const origin=selected;
+    await act('send',async()=>{
+      const activeOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
+      const result=await api.send({threadId:thread?.id || '',text:prompt,modelOverrides:activeOverrides,pluginCommands:draft.pluginCommands,acceptance:draft.acceptance || null});
+      setDrafts(all=>{
+        const current=all[draftKey] || emptyDraft;
+        const unchanged=current.text===text;
+        return {...all,[draftKey]:{...current,text:unchanged?'':current.text,pluginCommands:unchanged?[]:current.pluginCommands,
+          acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,
+          overrides:current.overrides===overrides?{}:current.overrides,focus:current===draft?'':current.focus}};
+      });
+      if(selectedRef.current===origin) {
+        setSelected(result.threadId);
+        setInspected({run:result.runId,step:null});
+      }
+      await refresh();
+    });
+  }
+  function sendSupplement(mode='steps',stepId) {
+    const requirement=text.trim();
+    if(!requirement || !active || !thread || contextBusy) return;
+    return act('supplement',async()=>{
+      const ref={threadId:thread.id,runId:active.id,text:requirement};
+      if(mode==='steer') await api.steerRunSupplement({...ref,stepId});
+      else await api.addRunSupplement({...ref,mode});
+      updateDraft(current=>current.text===text ? {...current,text:'',pluginCommands:[]} : current);
+      await refresh();
+    });
+  }
+  async function reviseSupplement(runId,item,text) {
+    const result=await act('supplement',async()=>{
+      await api.reviseRunSupplement({threadId:thread.id,runId,supplementId:item.id,expectedAt:item.updatedAt || item.createdAt,text});
+      await refresh();
+    });
+    return result.ok;
+  }
+  function sendQueuedSupplement(runId,item) {
+    return act('supplement',async()=>{
+      const next=await api.sendQueuedSupplement({threadId:thread.id,runId,supplementId:item.id});
+      if(selectedRef.current===next.threadId) setInspected({run:next.runId,step:null});
+      await refresh();
+    });
+  }
+  function reuseSupplement(requirement) {
+    const previous=text.trimEnd();
+    if(previous!==requirement && !previous.endsWith('\n\n'+requirement)) {
+      const next=previous?previous+'\n\n'+requirement:requirement;
+      if(next.length>24000) {putNotice('放入后将超过 24000 字，请先精简输入框内容。');return;}
+      changeText(next);
+    }
+    document.getElementById('task-prompt')?.focus();
+  }
+  function inspect(run,step) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step,panel:'run'});setRailOpen(true);}
+  function showVerification(run,recordId) {setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId});setRailOpen(true);}
+  function showGitDelivery(run) {setVisualFocus(null);setInspected({run,step:null,panel:'git'});setRailOpen(true);}
+  function showParallel(run,step=null,recordId) {setVisualFocus(null);setInspected({run,step,panel:'parallel',recordId});setRailOpen(true);}
+  function openGitEvidence(run,record) {
+    if(record?.panel==='parallel') showParallel(run,null,record.id);
+    else if(record?.panel==='delivery') {
+      jumpToRun.current={threadId:thread.id,runId:run,delivery:true};
+      setInspected({run,step:null,panel:'environment'});setRailOpen(false);
+    } else showVerification(run,record?.id);
+  }
+  async function startParallel(input) {
+    const origin=selected;
+    const response=await act('parallel',async()=>{
+      const next=await api.startParallel({...input,project,threadId:thread?.id || ''});
+      setDrafts(all=>{const old=all[draftKey];return old?{...all,[draftKey]:{...old,parallel:null}}:all;});
+      if(selectedRef.current===origin) {setSelected(next.threadId);showParallel(next.runId);}
+      await refresh();return next;
+    },{report:false});
+    if(!response.ok) throw new Error('正在准备上一项并行试改。');
+    return response.value;
+  }
+  function selectEnvironment(run,step) {setVisualFocus(null);setInspected({run,step,panel:'environment'});}
+  function openVisual(id) {setVisualFocus(id?{id}:{id:'',open:true});setRailOpen(true);}
+  async function submitVisual(input) {
+    const origin=selected;
+    const response=await act('visual',async()=>{
+      const modelOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
+      const result=await api.visualSubmit({...input,threadId:thread?.id || '',project,modelOverrides});
+      await refresh();
+      setDrafts(all=>{
+        const current=all[draftKey];
+        return current && current.overrides===overrides ? {...all,[draftKey]:{...current,overrides:{}}} : all;
+      });
+      if(selectedRef.current===origin) {
+        setSelected(result.threadId);
+        setInspected({run:result.runId,step:null});
+        openVisual(result.proposalId);
+      }
+      return result;
+    },{report:false});
+    if(!response.ok) throw new Error('上一个操作仍在处理中。');
+    return response.value;
+  }
+  async function submitDiffReview(runId,stepId,selection,proposalId) {
+    const threadId=thread?.id;
+    const result=await act('review',async()=>{
+      const next=await api.reviewDiff({threadId,runId,stepId,selection,proposalId});
+      if(selectedRef.current===next.threadId) {
+        if(next.proposalId) openVisual(next.proposalId);
+        else if(next.stepId) showParallel(next.runId,next.stepId);
+        else inspect(next.runId,null);
+      }
+      await refresh();return next;
+    },{report:false});
+    if(!result.ok) throw new Error('上一条返工要求正在发送。');
+    return result.value;
+  }
+  async function decideVisual(method,id) {
+    const result=await act('visual',async()=>{
+      const value=await api[method]({threadId:thread.id,proposalId:id});
+      await refresh();
+      return value;
+    },{report:false});
+    if(!result.ok) throw new Error('上一个操作仍在处理中。');
+    return result.value;
+  }
+  function cancelRun() {
+    if (!active || !thread) return;
+    return act('cancel',async()=>{await api.cancel({threadId:thread.id,runId:active.id});await refresh();});
+  }
+  function retry(run,step,previewNote,options={}) {
+    if (!thread) return;
+    const ids={threadId:thread.id,runId:run.id,stepId:step.id,expectedAttempt:step.attempt || 1,previewNote};
+    if(options.chooseModel || options.transfer) {setRetryRequest({ids,step,transfer:options.transfer===true});return;}
+    return act('retry',async()=>{await api.retry(ids);await refresh();});
+  }
+  function recheckDelivery(runId) {
+    return act('delivery',async()=>{await api.recheckDelivery({threadId:thread.id,runId});await refresh();});
+  }
+  function remediateDelivery(runId,stepId,expectedCheckAt) {
+    return act('delivery',async()=>{await api.remediateDelivery({threadId:thread.id,runId,stepId,expectedCheckAt});await refresh();});
+  }
+  function openArtifact(threadId,path,proposalId,runId,stepId) {
+    return act('open',()=>api.openArtifact({threadId,path,proposalId,runId,stepId}));
+  }
+  async function submitRetryModel(modelOverride) {
+    const method=retryRequest.transfer?'transferRunStep':'retry';
+    const result=await act('retry',async()=>{await api[method]({...retryRequest.ids,modelOverride});await refresh();},{report:false});
+    if(!result.ok) throw new Error('正在提交这一步，请稍候。');
+  }
+  function toolsAction(name,id) {
+    return act('tool',async()=>{
+      if(name==='refreshTools') await api.refreshTools();
+      if(name==='setBinary') await api.setBinary(id);
+      if(name==='login') await api.login(id);
+      catalogs.invalidate(id);
+      connectionCatalogs.invalidate(id);
+      await refresh();
+    });
+  }
+  async function changeRole(operation,message,report=false) {
+    const result=await act('role',async()=>{
+      const saved=await operation();
+      await refresh();
+      putNotice(message,'success');
+      return saved;
+    },{report});
+    return result.ok && (result.value || true);
+  }
+  const onChat=page==='chat';
+  const title=settingsOpen?'设置':onChat?(thread?.title || summary?.title || (selected?'任务对话':'新任务')):nav.find(item=>item[0]===page)?.[2];
+  const emptyChat=!thread?.runs?.length;
+  const showPanel=onChat && railOpen && !waitingForHistory;
+  const validHit=useMemo(()=>hasHistoryOrigin(searchFocus,thread),[searchFocus,thread]);
+  const hit=onChat && !settingsOpen && validHit?searchFocus:null;
+  useEffect(()=>{
+    if(onChat && searchFocus && thread?.id===searchFocus.threadId && !validHit) {
+      putNotice('这项搜索结果的轮次、职位或验收记录已更新，请重新搜索。','info');setSearchFocus(null);
+    }
+  },[onChat,searchFocus,thread,validHit,putNotice]);
+  return <HistoryHitContext.Provider value={hit}><ProviderDirectoryContext.Provider value={snapshot.tools}><div className={'app-layout'+(showPanel&&!settingsOpen?' with-inspector':'')+(settingsOpen?' show-settings':'')}>
+    <Sidebar page={settingsOpen?'settings':page} selected={selected} project={project} threads={snapshot.threads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onNew={newTask} onThread={selectThread} onTools={()=>navigate('tools')} onSettings={openSettings} open={sideOpen} onClose={()=>setSideOpen(false)}/>
+    <main className="main-pane">
+      <header className="topbar">
+        <button type="button" className="icon-btn side-menu" title="打开导航" aria-label="打开导航" onClick={()=>setSideOpen(true)}><Icon name="menu"/></button>
+        {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
+        <div className="top-title">{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></div>
+        {onChat && !settingsOpen && <button type="button" className={'inspector-btn'+(railOpen?' is-on':'')} aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)}><Icon name="sidebar" size={16}/><span>项目面板</span></button>}
+      </header>
+      {notice && <div className={'notice '+notice.kind} role={notice.kind==='error'?'alert':'status'}><span>{notice.message}</span><button type="button" className="icon-btn" title="关闭提示" aria-label="关闭提示" onClick={()=>setNotice(null)}><Icon name="close" size={14}/></button></div>}
+      {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><Appearance appearance={snapshot.appearance || api?.initialAppearance} onChange={changeAppearance}/></div>}
+      <div className="workbench-body" hidden={settingsOpen}>
+      {!loaded && api ? <div className="loading" role="status">{notice?.kind==='error'?<button type="button" className="subtle small-button" onClick={()=>refresh().catch(error=>putNotice(briefError(error)))}>重新载入工作区</button>:'正在载入工作区…'}</div>
+        :onChat && waitingForHistory?<div className="history-read-status" role={historyError?'alert':'status'} data-testid="chat-history-loading">
+          <span>{historyError || (historyView.id===selected && historyView.missing?'找不到这条对话。':'正在读取对话…')}</span>
+          {(historyError || historyView.missing) && <button type="button" className="subtle small-button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button>}
+        </div>:onChat?<div className={'chat-workspace'+(emptyChat?' is-empty':'')}>
+        {historyError && <div className="notice error" role="alert"><span>{historyError}</span><button type="button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button></div>}
+        <Transcript thread={thread} visible={!settingsOpen} onInspect={inspect} onVisual={openVisual} onSource={openSource} onCapture={captureWorkflow} onArtifact={openArtifact} onRecheck={recheckDelivery} onRemediate={remediateDelivery} onVerification={showVerification} onParallel={showParallel} onRetry={retry} onReuseSupplement={reuseSupplement}
+          onReviseSupplement={api?.reviseRunSupplement?reviseSupplement:undefined} onSendQueuedSupplement={api?.sendQueuedSupplement?sendQueuedSupplement:undefined}
+          canTransfer={Boolean(api?.transferRunStep)} onGitDelivery={api?.gitDeliveryPreview?showGitDelivery:undefined} pending={pending.size>0 || contextBusy}/>
+        {draft.pluginCommands?.length>0 && <div className="draft-command-refs" aria-label="草稿引用的插件">{draft.pluginCommands.map(ref=><button key={ref.pluginId+'/'+ref.commandId} type="button" title={'移除来源标记，保留草稿文字 · '+ref.name} onClick={()=>updateDraft(old=>({...old,pluginCommands:old.pluginCommands.filter(item=>item!==ref)}))}><Icon name="stack" size={13}/>{ref.name}<Icon name="close" size={12}/></button>)}</div>}
+        <Composer text={text} setText={changeText} roles={enabledRoles} project={project} activeRun={active} pending={pending.size>0 || contextBusy} onSend={send} onSupplement={api.addRunSupplement?sendSupplement:undefined} onCancel={cancelRun} onProject={pickProject} resetKey={draftKey} catalogs={catalogs} modelRole={modelRole} overrides={overrides} onModelRole={id=>updateDraft(old=>({...old,focus:id}))} onProfile={selectProfile}
+          onQueue={api?.sendQueuedSupplement?()=>sendSupplement('next'):undefined} onSteer={api?.steerRunSupplement?id=>sendSupplement('steer',id):undefined}
+          acceptance={draft.acceptance} onAcceptance={acceptance=>updateDraft(old=>({...old,acceptance}))}
+          tools={snapshot.tools} parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
+        {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
+      </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
+        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
+        tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
+        :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
+        :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
+        :page==='board'?<TaskBoard api={api} revision={snapshot.revision} onOpen={openBoardRow}/>
+        :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
+          onProjectTeam={api?.saveProjectTeam? team=>changeRole(()=>api.saveProjectTeam({project,team}),'项目团队已保存'):undefined}
+          fetchVerification={api?.projectTeamVerification}
+        onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}
+        onCreate={role=>changeRole(()=>api.createRole(role),'职位已创建')}
+        onSetEnabled={(id,enabled)=>changeRole(()=>api.setRoleEnabled(id,enabled),enabled?'职位已启用':'职位已停用',true)}/>
+        :<Tools api={api} version={snapshot.version} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')}
+          onCheck={choice=>act('connection:'+choice.provider,()=>api.checkConnection(choice))}
+          onCancelCheck={id=>act('cancel-connection:'+id,()=>api.cancelConnection(id))}
+          onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>toolsAction('login',id)}/>}
+      </div>
+    </main>
+    {showPanel && <><button type="button" className="inspector-shade" aria-label="收起详情面板" onClick={()=>setRailOpen(false)}/>
+      <ProjectPanel key={thread?.id || project} project={project} thread={thread} runId={inspected.run} stepId={inspected.step} inspectRequest={inspected} roles={enabledRoles} visualFocus={visualFocus} onVisualSubmit={submitVisual} onVisualAccept={id=>decideVisual('visualAccept',id)} onVisualDiscard={id=>decideVisual('visualDiscard',id)} onRetry={retry} onClose={()=>setRailOpen(false)}
+        onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence}
+        environment={<EnvironmentPanel project={project} thread={thread} runId={inspected.run} stepId={inspected.step} plannedRole={plannedRole} plannedProfile={plannedProfile}
+          tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
+        <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
+      </ProjectPanel></>}
+    {retryRequest && <RetryModelDialog request={retryRequest} tools={snapshot.tools} checks={snapshot.connectionChecks}
+      catalogs={catalogs} onSubmit={submitRetryModel} onClose={()=>setRetryRequest(null)}/>}
+    {workflowPreview && <WorkflowCapture preview={workflowPreview} onPreview={api.previewWorkflow} onClose={()=>setWorkflowPreview(null)} onSave={saveWorkflow}/>}
+  </div></ProviderDirectoryContext.Provider></HistoryHitContext.Provider>;
+}
+
+createRoot(document.getElementById('root')).render(<App/>);

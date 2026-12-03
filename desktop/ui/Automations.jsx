@@ -1,0 +1,261 @@
+import React, {useEffect, useRef, useState} from 'react';
+import {Icon, projectName} from './components.jsx';
+import {ConditionFields,conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
+import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
+import {PackIssues,PackOrigin} from './Packs.jsx';
+import {AutomationOverview,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import './automations.css';
+
+const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
+const states={dispatching:'正在派活',queued:'等待执行',running:'执行中',completed:'已完成',failed:'失败',cancelled:'已停止',interrupted:'已中断',skipped:'已跳过'};
+const examples=[
+  {name:'每日项目巡检',roleId:'reviewer',schedule:{type:'daily',time:'09:00'},text:'只读检查项目近期改动，优先列出会影响使用者的问题。每项写明文件和依据，最后给出已核对与尚待验证的内容。'},
+  {name:'每周工作交接',roleId:'manager',schedule:{type:'weekly',weekday:5,time:'16:00'},text:'汇总本周项目内已有的变更、验证结果和待办。按事实给出一份简短的交接说明，列出需要接手者优先关注的文件。'},
+];
+const formatDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+const timestamp=value=>value?formatDate.format(new Date(value)):'—';
+const errorText=err=>String(err?.message || err || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+
+function triggerText(schedule) {
+  if (schedule.type==='interval') return '每 '+schedule.minutes+' 分钟';
+  if (schedule.type==='daily') return '每天 '+schedule.time;
+  if (schedule.type==='weekly') return '每'+weekdays[schedule.weekday]+' '+schedule.time;
+  return '手动运行';
+}
+
+function draftFrom(initial,project,roles) {
+  const enabled=roles.filter(role=>role.enabled!==false);
+  const suggested=enabled.find(role=>role.id==='reviewer') || enabled[0];
+  return {name:'',project:project || '',roleId:suggested?.id || '',text:'',schedule:{type:'manual'},enabled:true,...initial};
+}
+
+function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,checks,catalogs,api,onClose,onSaved}) {
+  const dialog=useRef(null);
+  const [draft,setDraft]=useState(()=>draftFrom(initial,project,roles));
+  const [useCommand,setUseCommand]=useState(Boolean(initial?.command));
+  const [verify,setVerify]=useState(Boolean(initial?.acceptance));
+  const [acceptance,setAcceptance]=useState(()=>editConditions(initial?.acceptance));
+  const [frequency,setFrequency]=useState(()=>({minutes:60,time:'09:00',weekday:1,...initial?.schedule}));
+  const [recovery,setRecovery]=useState(()=>initial.recoveryPolicy || {maxRetries:0});
+  const [pending,setPending]=useState('');
+  const [error,setError]=useState('');
+  const set=(key,value)=>setDraft(old=>({...old,[key]:value}));
+  const changeFrequency=(key,value)=>setFrequency(old=>({...old,[key]:value}));
+  const bound=draft.workflow;
+  const flow=bound && workflowTemplates.find(item=>item.id===bound.id);
+  const packMember=flow || (useCommand && plugins.find(item=>item.id===initial.command?.pluginId));
+  function chooseWorkflow(id) {
+    setDraft(old=>({...old,workflow:id?{id,values:initial.workflow?.id===id?initial.workflow.values:{}}:null,
+      roleId:old.roleId || roles.find(item=>item.enabled!==false)?.id || '',text:old.workflow && !id?'':old.text}));
+  }
+  useEffect(()=>{
+    const node=dialog.current;
+    node.showModal();
+    return ()=>{if(node.open)node.close();};
+  },[]);
+  async function choose() {
+    if (pending) return;
+    setPending('directory');
+    setError('');
+    try {const picked=await api.chooseDirectory(); if (picked) set('project',picked);}
+    catch (err) {setError(errorText(err));}
+    finally {setPending('');}
+  }
+  async function submit(event) {
+    event.preventDefault();
+    if (pending) return;
+    setPending('save');
+    setError('');
+    try {
+      const conditions=!bound && verify?readConditions(acceptance):null;
+      const type=draft.schedule.type;
+      const schedule=type==='interval'?{type,minutes:Number(frequency.minutes)}:type==='weekly'?{type,time:frequency.time,weekday:Number(frequency.weekday)}:type==='daily'?{type,time:frequency.time}:{type};
+      const task=bound?{workflow:bound,command:null,acceptance:null}:{workflow:null,roleId:draft.roleId,text:draft.text,command:useCommand?initial.command:null,acceptance:conditions};
+      const recoveryPolicy=recovery.maxRetries>0?recovery:null;
+      const saved=await api.saveAutomation({id:draft.id,name:draft.name,project:draft.project,enabled:draft.enabled,schedule,recoveryPolicy,...task});
+      onSaved(saved.id);
+    } catch (err) {setError(errorText(err));}
+    finally {setPending('');}
+  }
+  const visibleRoles=roles.filter(role=>role.enabled!==false || role.id===draft.roleId);
+  const selectedRole=roles.find(role=>role.id===draft.roleId);
+  const neededAccess=bound?[...new Set((flow?.steps || []).map(step=>step.access).filter(Boolean))]:selectedRole?.access?[selectedRole.access]:[];
+  const type=draft.schedule.type;
+  return <dialog ref={dialog} className="editor-dialog automation-editor" aria-labelledby="automation-edit-title" data-testid="automation-editor"
+    onCancel={event=>{event.preventDefault();if(!pending)onClose();}}>
+    <form onSubmit={submit} aria-busy={Boolean(pending)}>
+      <div className="dialog-head"><h2 id="automation-edit-title">{draft.id?'编辑自动化':'新建自动化'}</h2>
+        <button className="icon-btn" type="button" aria-label="关闭规则编辑" disabled={Boolean(pending)} onClick={onClose}><Icon name="close"/></button></div>
+      <div className="dialog-body">
+        <label className="field">规则名称<input autoFocus required maxLength={80} value={draft.name} placeholder="例如，每日项目巡检" onChange={e=>set('name',e.target.value)} data-testid="automation-name"/></label>
+        <div className="field" data-testid={flow?.parameters?.some(p=>p.id==='project')?'automation-workflow-value-project':undefined}><label htmlFor="automation-project-path">项目文件夹</label>
+          <div className="automation-project-field"><input id="automation-project-path" required value={draft.project} onChange={e=>set('project',e.target.value)} placeholder="选择或粘贴项目的绝对路径" data-testid="automation-project"/>
+            <button type="button" className="subtle" disabled={Boolean(pending)} onClick={choose} data-testid="automation-choose-project"><Icon name="folder" size={14}/>选择</button></div></div>
+        {!initial.command && (workflowTemplates.length>0 || bound) && <label className="field">任务来源<select value={bound?.id || ''} onChange={event=>chooseWorkflow(event.target.value)} data-testid="automation-workflow">
+          <option value="">直接指派给职位</option>{bound && !flow && <option value={bound.id}>{initial.workflowName || '原流程'} · 已删除</option>}
+          {workflowTemplates.map(item=><option key={item.id} value={item.id}>{item.name}{item.packId?' · '+(item.packName || item.packId):''}{item.packIssues?.length?' · 需要处理':''}</option>)}
+        </select></label>}
+        {bound && (flow?<div className="automation-workflow"><strong><Icon name="route" size={14}/>{flow.steps.map(step=>step.roleName).join(' → ')}</strong>
+          <WorkflowValues parameters={flow.parameters} values={bound.values} onChange={values=>set('workflow',{id:bound.id,values})} prefix="automation-workflow-value"/>
+          <details className="workflow-rule-preview"><summary>查看流程步骤和验收</summary><WorkflowPlan workflow={flow}/></details>
+        </div>:<p className="inline-error">原流程已删除。选择现有流程即可重新绑定这条规则。</p>)}
+        <PackIssues issues={packMember?.packIssues} testId="automation-editor-pack-issues"/>
+        <div className={bound?'field':'field-pair'}>{!bound && <label className="field">负责职位<select required value={draft.roleId} onChange={e=>set('roleId',e.target.value)} data-testid="automation-role">
+          {!selectedRole && <option value={draft.roleId} disabled>{draft.roleId?'原职位已不存在':'请选择职位'}</option>}
+          {visibleRoles.map(role=><option key={role.id} value={role.id} disabled={role.enabled===false}>{role.name}{role.enabled===false?' · 已停用':''}</option>)}
+        </select></label>}<label className="field">触发方式<select value={type} onChange={e=>set('schedule',{type:e.target.value})} data-testid="automation-type">
+          <option value="manual">手动运行</option><option value="interval">按间隔</option><option value="daily">每天</option><option value="weekly">每周</option>
+        </select></label></div>
+        {type==='interval' && <label className="field">间隔分钟数<input type="number" min="1" max="43200" step="1" required value={frequency.minutes} onChange={e=>changeFrequency('minutes',e.target.value)} data-testid="automation-minutes"/></label>}
+        {(type==='daily' || type==='weekly') && <div className={type==='weekly'?'field-pair':'field'}>
+          {type==='weekly' && <label className="field">星期<select value={frequency.weekday} onChange={e=>changeFrequency('weekday',Number(e.target.value))} data-testid="automation-weekday">
+            {[1,2,3,4,5,6,0].map(day=><option key={day} value={day}>{weekdays[day]}</option>)}</select></label>}
+          <label className="field">本地时间<input type="time" required value={frequency.time} onChange={e=>changeFrequency('time',e.target.value)} data-testid="automation-time"/></label></div>}
+        {initial?.command && <label className="automation-command-choice"><input type="checkbox" checked={useCommand} onChange={e=>setUseCommand(e.target.checked)} data-testid="automation-use-command"/>
+          <span>使用插件指令 <code>{initial.command.pluginId} / {initial.command.commandId}</code></span></label>}
+        {!bound && <><label className="field">{useCommand?'插件任务预览':'任务内容'}<textarea required rows={4} maxLength={24000} readOnly={useCommand} value={draft.text}
+          placeholder="写下要完成的工作，以及怎样核对结果。" onChange={e=>set('text',e.target.value)} data-testid="automation-text"/></label>
+        <div className="automation-verification"><label className="automation-command-choice"><input type="checkbox" checked={verify} aria-controls="automation-verification-fields"
+          onChange={e=>setVerify(e.target.checked)} data-testid="automation-verification-toggle"/>交付验收</label>
+          {verify && <div id="automation-verification-fields"><ConditionFields draft={acceptance} onChange={setAcceptance} prefix="automation-verification"/></div>}
+        </div></>}
+        <RecoveryFields policy={recovery} onChange={setRecovery} tools={tools} checks={checks} catalogs={catalogs} neededAccess={neededAccess}/>
+        {error && <p className="inline-error" role="alert">{error}</p>}
+      </div>
+      <div className="dialog-actions"><button className="subtle" type="button" onClick={onClose} disabled={Boolean(pending)}>取消</button>
+        <button className="primary" type="submit" disabled={Boolean(pending)} data-testid="automation-save">{pending==='save'?'正在保存…':'保存规则'}</button></div>
+    </form>
+  </dialog>;
+}
+
+function History({rule,onOpenThread,overview}) {
+  return <section className="automation-history" aria-label="运行记录" data-testid={'automation-history-'+rule.id}>
+    <h4>运行记录</h4>
+    {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
+      <ol>{rule.history.map(entry=><li key={entry.occurrence}>
+        <span className={'automation-history-dot state-'+entry.state} aria-hidden="true"/>
+        <div className="automation-history-main"><div><strong>{states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
+          {entry.error && <p>{entry.error}</p>}<RecoveryLog recovery={entry.recovery || overview.find(item=>item.runId && item.runId===entry.runId)?.recovery} testId={'automation-history-recovery-'+(entry.runId || entry.occurrence)}/></div>
+        {entry.threadId && <button type="button" className="automation-link" onClick={()=>onOpenThread?.(entry.threadId,entry.runId)} data-testid={'automation-open-'+entry.runId}>打开任务<Icon name="open" size={13}/></button>}
+      </li>)}</ol>}
+  </section>;
+}
+
+export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,api,
+  startupPreference,onStartupChange,focusRuleId,workflowTemplates=[],plugins=[],initialWorkflow,onConsumeWorkflow,onOpenWorkflow,onOpenPack,tools=[],checks={},catalogs}) {
+  const rules=automations?.rules || [];
+  const overview=automations?.overview?.entries || [];
+  const attentionCount=automations?.overview?.counts?.attention ?? overview.filter(entry=>entry.category==='attention').length;
+  const [area,setArea]=useState('rules');
+  const [attentionOnly,setAttentionOnly]=useState(false);
+  const [selected,setSelected]=useState('');
+  const [editor,setEditor]=useState(null);
+  const [confirm,setConfirm]=useState('');
+  const [notice,setNotice]=useState('');
+  const [busy,setBusy]=useState('');
+  const current=rules.find(rule=>rule.id===selected) || rules[0];
+  const consumed=useRef(null);
+  const flowConsumed=useRef(null);
+  useEffect(()=>{
+    if(!initialWorkflow){flowConsumed.current=null;return;}
+    if(flowConsumed.current===initialWorkflow) return;
+    flowConsumed.current=initialWorkflow;
+    setEditor({...initialWorkflow,schedule:{type:'daily',time:'09:00'}});
+    onConsumeWorkflow?.();
+  },[initialWorkflow,onConsumeWorkflow]);
+  useEffect(()=>{
+    if (!initialCommand) {consumed.current=null;return;}
+    if (consumed.current===initialCommand) return;
+    consumed.current=initialCommand;
+    const {pluginId,commandId,values,name,text,roleId}=initialCommand;
+    setEditor({name,text,roleId,command:{pluginId,commandId,values},schedule:{type:'daily',time:'09:00'}});
+    onConsumeCommand?.();
+  },[initialCommand,onConsumeCommand]);
+  useEffect(()=>{if(focusRuleId){setSelected(focusRuleId);setConfirm('');setArea('rules');}},[focusRuleId]);
+  function selectArea(name,attention=false) {setAttentionOnly(attention);setArea(name);}
+  function openRule(id) {setSelected(id);setConfirm('');setArea('rules');}
+  function tabKey(event) {
+    let next;
+    if(event.key==='ArrowLeft' || event.key==='ArrowRight') next=area==='rules'?'overview':'rules';
+    else if(event.key==='Home') next='rules';
+    else if(event.key==='End') next='overview';
+    else return;
+    event.preventDefault();selectArea(next);event.currentTarget.querySelector('#automation-'+next+'-tab')?.focus();
+  }
+  function open(initial={}) {setNotice('');setConfirm('');setEditor(initial);}
+  async function act(key,operation) {
+    if (busy) return;
+    setBusy(key);
+    setNotice('');
+    try {await operation();}
+    catch (err) {setNotice(errorText(err));}
+    finally {setBusy('');}
+  }
+  const role=roles.find(item=>item.id===current?.roleId);
+  const currentFlow=current?.workflow && workflowTemplates.find(item=>item.id===current.workflow.id);
+  const packMember=currentFlow || (current?.command && plugins.find(item=>item.id===current.command.pluginId));
+  return <section className="automation-page" data-testid="automations-page" aria-labelledby="automations-title"><div className="automation-content">
+    <header className="automation-page-head"><div><h2 id="automations-title">自动化</h2><p>按计划运行职位或流程，查看每次交付。</p></div>
+      <button type="button" className="primary" onClick={()=>open()} data-testid="automation-new"><Icon name="plus" size={15}/>新建规则</button></header>
+    <div className="automation-view-switch"><div role="tablist" aria-label="自动化视图" onKeyDown={tabKey}>
+      {[['rules','规则'],['overview','运行总览']].map(([id,label])=><button type="button" key={id} role="tab" aria-controls={'automation-'+id+'-panel'}
+        aria-selected={area===id} tabIndex={area===id?0:-1} id={'automation-'+id+'-tab'} data-testid={'automation-'+id+'-tab'} onClick={()=>selectArea(id)}>{label}</button>)}</div>
+      {area==='rules' && attentionCount>0 && <button className="automation-attention-shortcut" type="button" data-testid="automation-attention-shortcut" onClick={()=>selectArea('overview',true)}>
+        <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>}
+    </div>
+    {notice && <div className="automation-error" role="alert">{notice}<button type="button" className="icon-btn" onClick={()=>setNotice('')} aria-label="关闭提示"><Icon name="close" size={14}/></button></div>}
+    {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview report={automations?.overview} api={api} onOpenTask={onOpenThread} onOpenRule={openRule} attentionOnly={attentionOnly}/></div>:
+      <div role="tabpanel" id="automation-rules-panel" aria-labelledby="automation-rules-tab">
+    {!rules.length?<section className="automation-starters" aria-labelledby="automation-starter-title">
+      <h3 id="automation-starter-title">从常用任务开始</h3>
+      <div className="automation-example-list">{examples.map(example=><button key={example.name} type="button" onClick={()=>open({...example,
+        roleId:roles.some(r=>r.id===example.roleId && r.enabled!==false)?example.roleId:roles.find(r=>r.enabled!==false)?.id})}>
+        <span className="automation-example-icon"><Icon name={example.roleId==='reviewer'?'search':'route'} size={19}/></span>
+        <span><strong>{example.name}</strong><small>{triggerText(example.schedule)}</small></span><Icon name="chevron" size={14}/></button>)}</div>
+    </section>:<div className="automation-split">
+      <nav className="automation-rule-list" aria-label="自动化规则">{rules.map(rule=><button key={rule.id} type="button" aria-current={rule.id===current?.id?'true':undefined}
+        onClick={()=>{setSelected(rule.id);setNotice('');setConfirm('');}} data-testid={'automation-rule-'+rule.id}>
+        <span className="automation-list-icon"><Icon name="clock" size={15}/></span>
+        <span><strong>{rule.name}</strong><small>{rule.workflow?'流程 · ':''}{!rule.enabled?'已暂停':triggerText(rule.schedule)}</small></span>
+        {rule.busy && <i aria-label="运行中"/>}</button>)}</nav>
+      {current && <article className="automation-detail">
+        <div className="automation-detail-head"><h3>{current.name}</h3><span className={'automation-status'+(!current.enabled?' paused':'')}><i/>{current.enabled?'已启用':'已暂停'}</span></div>
+        <dl className="automation-meta">
+          <div><dt>项目</dt><dd title={current.project}><Icon name="folder" size={14}/>{projectName(current.project)}</dd></div>
+          {current.workflow?<div className="automation-plugin-meta"><dt>绑定流程</dt><dd>
+            <button type="button" className="automation-link" data-testid={'automation-workflow-'+current.id} onClick={()=>onOpenWorkflow?.(current.workflow.id)}><Icon name="route" size={13}/>{currentFlow?.name || current.workflowName || '原流程'}{currentFlow?'':' · 已删除'}<Icon name="chevron" size={12}/></button>
+          </dd>{Object.entries(current.workflow.values || {}).map(([id,value])=><dd key={id}>{currentFlow?.parameters?.find(p=>p.id===id)?.label || (id==='filename'?'文件名':id)} · {value}</dd>)}</div>:
+          <div><dt>负责职位</dt><dd>{role?.name || '原职位已不存在'}{role?.enabled===false?' · 已停用':''}</dd></div>}
+          <div><dt>触发方式</dt><dd>{triggerText(current.schedule)}</dd></div>
+          <div><dt>下次运行</dt><dd data-testid={'automation-next-'+current.id}>{current.nextAt?timestamp(current.nextAt):current.enabled?'按需运行':'已暂停'}</dd></div>
+          <div className="automation-plugin-meta"><dt>自动恢复</dt><dd data-testid={'automation-policy-'+current.id}><RecoveryPolicyText policy={current.recoveryPolicy}/></dd></div>
+          {current.command && <div className="automation-plugin-meta"><dt>插件指令</dt><dd title={current.command.pluginId+' / '+current.command.commandId}>{current.command.pluginId} / {current.command.commandId}</dd></div>}
+          {packMember?.packId && <div className="automation-plugin-meta"><dt>来源</dt><dd><PackOrigin item={packMember} onOpen={onOpenPack} testId="automation-pack-origin"/></dd></div>}
+          {current.acceptance && <div className="automation-plugin-meta" data-testid={'automation-conditions-'+current.id}><dt>交付验收</dt>
+            {conditionLines(current.acceptance).map((line,i)=><dd key={i} title={line}>{line}</dd>)}
+          </div>}
+        </dl>
+        <PackIssues issues={packMember?.packIssues} testId="automation-pack-issues"/>
+        {currentFlow?<details className="workflow-rule-preview"><summary>查看职位、步骤和验收条件</summary><WorkflowPlan workflow={currentFlow}/></details>:
+          <p className="automation-instruction">{current.text}</p>}
+        <div className="automation-actions">
+          <button type="button" className="subtle automation-run" disabled={Boolean(busy) || current.busy || Boolean(packMember?.packIssues?.length)} onClick={()=>act('run',()=>api.runAutomation(current.id))} data-testid={'automation-run-'+current.id}>
+            <Icon name="arrow" size={14}/>{current.busy?'运行中':'立即运行'}</button>
+          <button type="button" className="automation-link" onClick={()=>open(current)} data-testid={'automation-edit-'+current.id}>编辑</button>
+          <button type="button" className="automation-link" disabled={Boolean(busy)} onClick={()=>act('toggle',()=>api.toggleAutomation({id:current.id,enabled:!current.enabled}))} data-testid={'automation-toggle-'+current.id}>{current.enabled?'暂停':'启用'}</button>
+          <button type="button" className="automation-link automation-remove" disabled={Boolean(busy) || current.busy} onClick={()=>setConfirm(current.id)} data-testid={'automation-remove-'+current.id}>删除</button>
+        </div>
+        {confirm===current.id && <div className="automation-confirm"><p>删除「{current.name}」及此处的运行记录？已创建的任务仍可从左侧项目打开。</p>
+          <div><button type="button" className="subtle" onClick={()=>setConfirm('')}>取消</button>
+            <button type="button" className="subtle" disabled={Boolean(busy)} onClick={()=>act('remove',async()=>{await api.removeAutomation(current.id);setConfirm('');})} data-testid="automation-confirm-remove">删除规则</button></div></div>}
+        <History rule={current} onOpenThread={onOpenThread} overview={overview}/>
+      </article>}
+    </div>}
+    <section className="automation-background" aria-label="后台运行"><div><Icon name="screen" size={16}/><strong>后台运行</strong></div>
+      <p>启用定时规则后，关闭窗口会继续在系统托盘运行。电脑休眠或应用退出时错过的计划，会在恢复后补最近一次。</p>
+      {startupPreference?.supported && <label><input type="checkbox" checked={Boolean(startupPreference.enabled)} disabled={Boolean(busy)}
+        onChange={e=>{const enabled=e.target.checked;act('startup',()=>onStartupChange?onStartupChange(enabled):api.setStartupPreference(enabled));}} data-testid="automation-login-start"/>随 Windows 登录在后台启动</label>}
+    </section></div>}
+    {editor && <RuleEditor initial={editor} roles={roles} workflowTemplates={workflowTemplates} plugins={plugins} tools={tools} checks={checks} catalogs={catalogs} project={project} api={api} onClose={()=>setEditor(null)} onSaved={id=>{openRule(id);setEditor(null);}}/>}
+  </div></section>;
+}

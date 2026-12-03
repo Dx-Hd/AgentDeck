@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "release-handoff",
+  "name": "发布交接",
+  "version": "1.0.0",
+  "description": "从本机项目整理交付变化、验收依据和接手人需要知道的事项。",
+  "commands": [
+    {
+      "id": "handoff",
+      "name": "整理交接单",
+      "roleId": "manager",
+      "description": "按接手人的需要整理变更、复现入口与待办。",
+      "template": "请只读查看当前项目，给{{audience}}整理一份交接单。引用项目中实际存在的文件和命令，概括已完成变化、使用入口、可复现的检查和待确认事项。范围是{{scope}}。请在本轮直接给出结果，无需派给其他职位。",
+      "inputs": [
+        {"key": "audience", "label": "接手人", "default": "下一位维护者", "required": true},
+        {"key": "scope", "label": "交接范围", "default": "当前工作区及最近一次改动", "required": true}
+      ]
+    },
+    {
+      "id": "release-notes",
+      "name": "起草发布说明",
+      "roleId": "manager",
+      "description": "按实际改动和用户受影响的场景起草说明。",
+      "template": "请只读核对当前项目与已有发布记录，为 {{version}} 起草简短的中文发布说明。写清具体变化、用户在哪里使用以及需要手动处理的兼容事项，只写能够从当前项目确认的内容。请直接在任务里回复。",
+      "inputs": [
+        {"key": "version", "label": "版本或里程碑", "required": true, "placeholder": "例如 1.1.0"}
+      ]
+    }
+  ]
+}

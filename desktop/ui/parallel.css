@@ -1,0 +1,75 @@
+.composer-parallel { display: inline-flex; align-items: center; gap: 5px; flex: none; min-height: 25px; padding: 2px 6px; margin-right: auto; border-radius: 4px; color: var(--text-secondary); font-size: 12px; }
+.composer-parallel:hover:not(:disabled) { background: var(--hover); color: var(--accent); }
+.parallel-start-form > fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.parallel-start-form fieldset > button { justify-self: start; }
+.parallel-project { display: flex; align-items: center; gap: 6px; color: var(--text-muted); overflow-wrap: anywhere; }
+.parallel-project svg { flex: none; }
+.parallel-assignment { display: grid; gap: 9px; padding-top: 12px; border-top: 1px solid var(--border); }
+.parallel-assignment > header, .parallel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px; }
+.parallel-assignment h3, .parallel-section h3 { margin: 0; font-size: 13px; font-weight: 630; }
+.parallel-form-pair { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 8px; }
+.parallel-form-pair > * { min-width: 0; }
+.parallel-start-form .field { gap: 4px; }
+.parallel-start-form textarea { min-height: 48px; }
+.parallel-contract-toggle { display: inline-flex; justify-self: start; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
+.parallel-contract-toggle input { margin: 0; accent-color: var(--accent); }
+.parallel-contract-fields { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,1fr); gap: 8px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); }
+.parallel-contract-fields .field { min-width: 0; }
+.parallel-contract-fields .field:last-child { grid-column: 1 / -1; }
+.parallel-summary { margin: 10px 0; }
+.parallel-summary button { display: flex; align-items: center; gap: 9px; max-width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; text-align: left; }
+.parallel-summary button:hover { background: var(--hover); }
+.parallel-summary button > svg { flex: none; color: var(--accent); }
+.parallel-summary button > span, .parallel-branch summary span, .parallel-check summary span { display: grid; gap: 2px; min-width: 0; }
+.parallel-summary strong, .parallel-check strong, .parallel-branch strong { color: var(--text); font-weight: 580; font-size: 12px; }
+.parallel-summary small, .parallel-branch small, .parallel-check small { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.project-panel-bar .project-tabs { flex-wrap: wrap; min-width: 0; }
+.project-panel-bar .project-panel-actions { flex: none; }
+.project-parallel-slot { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.project-parallel-slot[hidden] { display: none; }
+.parallel-pane { display: flex; flex: 1; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; padding: 13px 14px 24px; overflow: auto; scrollbar-width: thin; }
+.parallel-pane .field, .parallel-pane .field select { min-width: 0; max-width: 100%; font-size: 12px; }
+.parallel-status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.parallel-status[data-state='validated'], .parallel-status[data-state='applied'] { color: var(--success); }
+.parallel-status[data-state='conflicts'], .parallel-status[data-state='failed'] { color: var(--danger); }
+.parallel-review > p, .parallel-section p { margin: 6px 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.parallel-review .inline-error { color: var(--danger); }
+.parallel-section { min-width: 0; margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.parallel-section > .field, .parallel-section > .parallel-actions { margin-top: 8px; }
+.parallel-branch, .parallel-check { margin-top: 6px; padding-block: 5px; }
+.parallel-branch > summary, .parallel-check > summary { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: baseline; gap: 6px; cursor: pointer; }
+.parallel-branch > summary::before, .parallel-check > summary::before { content: '›'; color: var(--text-muted); }
+.parallel-branch[open] > summary::before, .parallel-check[open] > summary::before { transform: rotate(90deg); }
+.parallel-branch summary em, .parallel-check summary time { color: var(--text-muted); font-size: 10px; font-style: normal; }
+.parallel-check[data-state='failed'] summary strong, .parallel-check[data-state='interrupted'] summary strong { color: var(--danger); }
+.parallel-check[data-state='passed'] summary strong { color: var(--success); }
+.parallel-files { max-height: 155px; margin: 7px 0; padding-inline-start: 17px; overflow: auto; color: var(--text-secondary); font: 11px/1.65 Consolas,monospace; overflow-wrap: anywhere; }
+.parallel-conflict > span { overflow-wrap: anywhere; }
+.parallel-log { max-height: 210px; padding: 7px; margin: 6px 0; overflow: auto; border-radius: 5px; background: var(--code-bg); color: var(--text-secondary); font: 11px/1.55 Consolas,monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.parallel-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.parallel-discard { margin-top: 15px; color: var(--danger); }
+.branch-chat-receipt { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 27px; margin: 4px 0; padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; color: var(--text-secondary); font-size: 12px; text-align: left; }
+.branch-chat-receipt:hover, .branch-open-folder:hover { background: var(--hover); }
+.branch-chat-receipt strong, .branch-chat-receipt svg { flex: none; }
+.branch-chat-receipt span, .branch-file, .branch-evidence code, .branch-baseline code { min-width: 0; overflow-wrap: anywhere; }
+.branch-chat-receipt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch-receipt, .combined-deliveries { display: grid; gap: 4px; min-width: 0; margin-top: 8px; padding-inline-start: 9px; border-inline-start: 2px solid var(--border); color: var(--text-secondary); font-size: 12px; }
+.branch-receipt-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px; }
+.branch-receipt-heading time, .branch-evidence small, .branch-history small { color: var(--text-muted); font-size: 11px; }
+.branch-required-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.branch-receipt-heading strong, .branch-chat-receipt strong, .combined-deliveries li > strong { font-weight: 570; }
+.branch-chat-receipt[data-state='failed'] strong, .branch-receipt[data-state='failed'] .branch-receipt-heading strong, .parallel-branch em[data-state='failed'], .combined-deliveries li[data-state='failed'] > strong { color: var(--danger); }
+.branch-chat-receipt[data-state='passed'] strong, .branch-receipt[data-state='passed'] .branch-receipt-heading strong, .parallel-branch em[data-state='passed'], .combined-deliveries li[data-state='passed'] > strong { color: var(--success); }
+.branch-receipt button { justify-self: start; }
+.branch-open-folder { display: inline-flex; align-items: center; gap: 5px; margin-top: 7px; }
+.branch-file, .branch-evidence code, .branch-baseline code { font: 11px/1.55 Consolas, monospace; }
+.branch-evidence, .branch-baseline, .branch-history li, .combined-deliveries li { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.branch-history { margin-block: 3px; }
+.branch-history > summary { display: list-item; color: var(--text-secondary); cursor: pointer; }
+.branch-history ol, .combined-deliveries ul { display: grid; gap: 8px; margin: 6px 0 2px; padding: 0; list-style: none; }
+.branch-history li, .branch-baseline { padding-inline-start: 7px; border-inline-start: 1px solid var(--border); }
+.branch-baseline { margin-top: 6px; }
+.combined-deliveries h4 { margin: 0; font-size: 12px; font-weight: 600; }
+@media (max-width: 520px) {
+  .parallel-form-pair, .parallel-contract-fields { grid-template-columns: minmax(0,1fr); }
+}

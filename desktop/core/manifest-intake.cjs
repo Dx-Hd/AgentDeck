@@ -1,0 +1,69 @@
+'use strict';
+
+const {randomUUID}=require('node:crypto');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {setTimeout:delay}=require('node:timers/promises');
+const limit=256*1024;
+
+async function writeManifest(file,value,{maxBytes}={}) {
+  let body=JSON.stringify(value,null,2)+'\n';
+  if(maxBytes && Buffer.byteLength(body)>maxBytes) {
+    body=JSON.stringify(value);
+    if(Buffer.byteLength(body)>maxBytes) throw new Error('清单超过可导出的文件大小。');
+  }
+  const staging=path.join(path.dirname(file),'.agentdeck-manifest-'+randomUUID()+'.tmp');
+  const handle=await fs.open(staging,'wx');
+  try {
+    try {await handle.writeFile(body,'utf8');await handle.sync();} finally {await handle.close();}
+    // Windows can briefly hold the destination open while another reader closes its handle.
+    for (let attempt=0;;attempt++) {
+      try {await fs.rename(staging,file);break;}
+      catch (error) {
+        if (process.platform!=='win32' || !['EPERM','EACCES','EBUSY'].includes(error.code) || attempt>=5) throw error;
+        await delay(15 * 2**attempt);
+      }
+    }
+  } finally {await fs.rm(staging,{force:true});}
+}
+
+async function readManifest(file) {
+  const handle=await fs.open(file,'r');
+  try {
+    const stat=await handle.stat();
+    if(!stat.isFile() || stat.size>limit) throw new Error('请选择 256 KB 以内的 JSON 清单。');
+    const buffer=Buffer.alloc(limit+1);
+    let length=0;
+    while(length<buffer.length) {
+      const {bytesRead}=await handle.read(buffer,length,buffer.length-length,null);
+      if(!bytesRead) break;
+      length+=bytesRead;
+    }
+    if(length>limit) throw new Error('清单超过 256 KB。');
+    try {return JSON.parse(buffer.toString('utf8',0,length).replace(/^\uFEFF/,''));}
+    catch {throw new Error('清单需要是有效的 UTF-8 JSON 文件。');}
+  } finally {await handle.close();}
+}
+
+class ManifestIntake {
+  constructor(){this.pending=new Map();}
+  async preview(kind,file,inspect) {
+    return this.previewValue(kind,await readManifest(file),inspect);
+  }
+  async previewValue(kind,manifest,inspect) {
+    const preview=await inspect(manifest);
+    const token=randomUUID();
+    for(const [id,item] of this.pending) if(item.expires<=Date.now()) this.pending.delete(id);
+    while(this.pending.size>=12) this.pending.delete(this.pending.keys().next().value);
+    this.pending.set(token,{kind,manifest,expires:Date.now()+15*60000});
+    return {token,preview};
+  }
+  take(kind,token) {
+    const item=this.pending.get(token);
+    if(!item || item.kind!==kind || item.expires<=Date.now()) throw new Error('预览已失效，请重新选择清单。');
+    this.pending.delete(token);
+    return item.manifest;
+  }
+}
+
+module.exports={ManifestIntake,writeManifest};

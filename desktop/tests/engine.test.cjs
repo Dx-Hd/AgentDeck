@@ -1,0 +1,394 @@
+'use strict';
+
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const {setTimeout:delay} = require('node:timers/promises');
+const {Store,defaults} = require('../core/store.cjs');
+const {Engine} = require('../core/engine.cjs');
+const {validatePlan,mentions} = require('../core/planning.cjs');
+const {searchContent} = require('../core/history-search-content.cjs');
+const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
+
+async function fixture(t,runStep) {
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-test-'));
+  const db=path.join(dir,'state.sqlite');
+  const store=new Store(db), engine=new Engine(store,{runStep,probeTools:async()=>[]});
+  await engine.setProject(dir);
+  t.after(async()=>{await engine.stop();store.close();await fs.rm(dir,{recursive:true,force:true});});
+  return {dir,db,store,engine};
+}
+
+async function until(predicate) {
+  const deadline=Date.now()+6000;
+  while(!predicate()) {
+    if(Date.now()>deadline) throw new Error('Run never reached expected state');
+    await delay(10);
+  }
+}
+
+test('a failed reviewer is independently retryable without repeating a successful write; the upstream text and disk diff survive', async t=>{
+  let reviewCalls=0, writes=0;
+  const token='独立交接-7ca9';
+  const {dir,engine,store,db}=await fixture(t,async({role,prompt,project,schema})=>{
+    let text;
+    if(role.id==='manager' && schema) text=JSON.stringify({reply:'分三步进行',tasks:[
+      {key:'design',role:'designer',goal:'交付文案',after:[]},
+      {key:'edit',role:'developer',goal:'使用文案',after:['design']},
+      {key:'check',role:'reviewer',goal:'检查文件',after:['edit']},
+    ]});
+    else if(role.id==='designer') text=token;
+    else if(role.id==='developer') {
+      assert.equal(role.access,'write');assert.ok(prompt.includes(token));writes++;
+      await fs.writeFile(path.join(project,'result.txt'),token);text='已写入 result.txt';
+    } else if(role.id==='reviewer') {
+      assert.ok(prompt.includes(token));
+      if(++reviewCalls===1) throw new Error('temporary fixture interruption');
+      text=JSON.stringify({verdict:'pass',summary:'文件已核对',checks:['内容一致']});
+    } else text='已完成验收';
+    return {text,sessionId:'fixture-'+role.id,model:'offline-test'};
+  });
+  const ids=await engine.send({text:'让 @交互设计师 写文案，@开发工程师 实施，最后 @审查员 验证。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='failed');
+  assert.equal(writes,1);assert.equal(await fs.readFile(path.join(dir,'result.txt'),'utf8'),token);
+  const review=run.steps.find(s=>s.kind==='review'), developer=run.steps.find(s=>s.roleId==='developer');
+  assert.ok(developer.files.includes('result.txt'));assert.ok(developer.diff.includes(token));
+  assert.equal(run.steps.find(s=>s.kind==='summary').state,'queued');
+  engine.retry({...ids,stepId:review.id});
+  await until(()=>run.state==='completed');assert.equal(writes,1);assert.equal(reviewCalls,2);
+  const history=new Store(db);
+  try { assert.equal(history.threads.get(ids.threadId).runs[0].steps.at(-1).output,'已完成验收'); }
+  finally {history.close();}
+  assert.equal(store.threads.size,1);
+});
+
+test('a single explicit role obeys review-only instructions; cancellation stops the live adapter and survives in history',async t=>{
+  let access, started=false;
+  const {engine}=await fixture(t,async call=>{
+    access=call.role.access;started=true;
+    await new Promise((_,reject)=>call.signal.addEventListener('abort',()=>reject(new Error('aborted')), {once:true}));
+  });
+  const ids=await engine.send({text:'@开发工程师 先出方案，我来看看。'});
+  await until(()=>started);assert.equal(access,'read');
+  engine.cancel(ids);const {run}=engine.resolve(ids);
+  await until(()=>run.state==='cancelled');
+  assert.equal(run.steps.length,1);assert.equal(run.steps[0].state,'cancelled');
+});
+
+test('running supplements first reach later dispatches and preserve the original task and every receiving step',async t=>{
+  const planner=Promise.withResolvers(),writer=Promise.withResolvers();
+  const calls=[];
+  const original='请 @开发工程师 完成交付，再请 @审查员 验证。';
+  const first='先运行项目测试。\n把结果写入交付回执。';
+  const second='验证时再核对搜索计数。';
+  const {engine,db}=await fixture(t,async call=>{
+    calls.push(call);
+    if(call.schema?.properties?.tasks) {
+      await planner.promise;
+      return {text:JSON.stringify({reply:'先改后查',tasks:[
+        {key:'edit',role:'developer',goal:'完成交付',after:[]},
+        {key:'check',role:'reviewer',goal:'独立验收',after:['edit']},
+      ]})};
+    }
+    if(call.role.id==='developer') {
+      await writer.promise;
+      return {text:'已交付'};
+    }
+    if(call.role.id==='reviewer') return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已结束'};
+  });
+  try {
+    const ids=await engine.send({text:original});
+    const {run}=engine.resolve(ids);
+    await until(()=>calls.length===1);
+    const added=engine.addRunSupplement({...ids,text:first});
+    assert.deepEqual(engine.addRunSupplement({...ids,text:first}),added);
+    assert.equal(run.supplements.length,1);
+    assert.ok(!calls[0].prompt.includes(first));
+    assert.equal(run.prompt,original);
+    assert.ok(!run.steps[0].supplementSubmissions);
+
+    planner.resolve();
+    await until(()=>calls.length===2);
+    assert.ok(calls[1].prompt.includes(first));
+    assert.equal(calls[1].role.access,'write');
+    assert.ok(!run.steps[1].supplementSubmissions);
+    const later=engine.addRunSupplement({...ids,text:second});
+    assert.ok(!calls[1].prompt.includes(second));
+    calls[1].onLifecycle({type:'submitted',pid:123});
+    assert.deepEqual(run.steps[1].supplementSubmissions.map(s=>[s.attempt,s.count]),[[1,1]]);
+    writer.resolve();
+
+    await until(()=>run.state==='completed' && !engine.active.has(ids.runId));
+    assert.ok(calls[2].prompt.indexOf(first)<calls[2].prompt.indexOf(second));
+    assert.ok(calls[2].prompt.includes(first) && calls[2].prompt.includes(second));
+    assert.equal(calls[2].role.access,'read');
+    assert.deepEqual(run.steps.map(s=>s.supplementSubmissions?.[0].count),[undefined,1,2,2]);
+    assert.throws(()=>engine.addRunSupplement({...ids,text:'太晚的要求'}),/本轮已结束/);
+    const reopened=new Store(db);
+    try {
+      const saved=reopened.threads.get(ids.threadId);
+      assert.deepEqual(saved.runs[0].supplements,run.supplements);
+      assert.deepEqual(saved.runs[0].steps[1].supplementSubmissions,run.steps[1].supplementSubmissions);
+      const indexed=searchContent(saved).filter(entry=>[added.id,later.id].includes(entry.location.recordId));
+      assert.deepEqual(indexed.map(entry=>entry.value),[first,second]);
+    } finally {reopened.close();}
+  } finally {planner.resolve();writer.resolve();}
+});
+
+test('an unsent supplement survives a step failure and is recorded only when its retry actually dispatches',async t=>{
+  const paused=Promise.withResolvers();
+  const calls=[];
+  const request='按交付清单再复核一次。';
+  const {engine}=await fixture(t,async call=>{
+    calls.push(call);
+    if(calls.length===1) await paused.promise;
+    if(calls.length<3) throw new Error('测试进程在发送前退出');
+    return {text:'核对完毕'};
+  });
+  try {
+    const ids=await engine.send({text:'@审查员 独立核对现有文件。'});
+    const {run}=engine.resolve(ids);
+    const [step]=run.steps;
+    const failed=()=>run.state==='failed' && !engine.active.has(ids.runId);
+    await until(()=>calls.length===1);
+    engine.addRunSupplement({...ids,text:request});
+    paused.resolve();
+    await until(failed);
+    assert.ok(!step.supplementSubmissions);
+    assert.ok(!calls[0].prompt.includes(request));
+
+    engine.retry({...ids,stepId:step.id});
+    await until(()=>calls.length===2 && failed());
+    assert.ok(calls[1].prompt.includes(request));
+    assert.ok(!step.supplementSubmissions);
+
+    engine.retry({...ids,stepId:step.id});
+    await until(()=>run.state==='completed');
+    assert.ok(calls[2].prompt.includes(request));
+    assert.deepEqual(step.supplementSubmissions.map(s=>[s.attempt,s.count]),[[3,1]]);
+  } finally {paused.resolve();}
+});
+
+test('pending supplements can be edited or withdrawn, and the next round excludes current-step steering',async t=>{
+  const first=Promise.withResolvers(),sent=[],calls=[];
+  const {engine,db}=await fixture(t,async call=>{
+    calls.push(call);
+    if(calls.length===1) {
+      call.onSteerReady(async text=>{sent.push(text);});
+      await first.promise;
+    }
+    return {text:'完成本轮',sessionId:'reader'};
+  });
+  try {
+    const ids=await engine.send({text:'@审查员 核对项目。'});
+    const {thread,run}=engine.resolve(ids);
+    const stepId=run.steps[0].id;
+    await until(()=>engine.stepControls.get(stepId)?.steer);
+    const add=(text,mode)=>{
+      const {id}=engine.addRunSupplement({...ids,text,mode});
+      return run.supplements.find(note=>note.id===id);
+    };
+    const change=(note,text)=>engine.reviseRunSupplement({...ids,supplementId:note.id,expectedAt:note.updatedAt || note.createdAt,text});
+    const withdrawn=add('撤回这条下一轮要求','next');
+    const queued=add('下一轮原文','next');
+    const saved=change(queued,'@审查员 请核对新文案。');
+    assert.throws(()=>change(queued,'过期编辑'),/已更新/);
+    assert.ok(change(withdrawn,null).withdrawnAt);
+    const current='请在当前步骤先检查说明。';
+    const {id:immediate}=await engine.steerRunSupplement({...ids,stepId,text:current});
+    assert.deepEqual(sent,[current]);
+    assert.throws(()=>change(run.supplements.find(note=>note.id===immediate),null),/已经进入执行请求/);
+    assert.deepEqual(run.steps[0].supplementSubmissions[0].ids,[immediate]);
+    assert.equal(calls.length,1);
+    first.resolve();
+    await until(()=>thread.runs[1]?.state==='completed' && !engine.active.size);
+    assert.deepEqual(thread.runs[1].source,{kind:'followup',runId:run.id,supplementIds:[queued.id]});
+    assert.equal(thread.runs[1].prompt,saved.text);
+    assert.match(calls[1].prompt,/请核对新文案/);
+    assert.ok(!calls[1].prompt.includes(current) && !calls[1].prompt.includes(withdrawn.text));
+    assert.throws(()=>engine.sendQueuedSupplement(ids),/已经发送或撤回/);
+    const reopened=new Store(db);
+    try {assert.equal(reopened.threads.get(thread.id).runs.length,2);}
+    finally {reopened.close();}
+  } finally {first.resolve();}
+});
+
+test('transferring a running step continues on the selected tool with its real progress and original file access',async t=>{
+  const calls=[],ready=Promise.withResolvers();
+  const {engine,dir}=await fixture(t,async call=>{
+    calls.push(call);
+    if(calls.length===1) {
+      await fs.writeFile(path.join(dir,'partial.txt'),'原工具已经落盘\n');
+      call.onUpdate({text:'已有一半，下一步检查标题',sessionId:'old-session'});
+      call.onSteerReady(async()=>{});
+      await new Promise((_,reject)=>{
+        call.signal.addEventListener('abort',()=>reject(call.signal.reason),{once:true});
+        ready.resolve();
+      });
+    }
+    assert.equal(await fs.readFile(path.join(call.project,'partial.txt'),'utf8'),'原工具已经落盘\n');
+    assert.equal(call.sessionId,undefined);
+    assert.equal(call.role.provider,'antigravity');
+    assert.equal(call.role.model,'new-model');
+    assert.equal(call.role.access,'write');
+    for(const excerpt of ['已有一半','partial.txt','原工具已经落盘','测试证据-2','只核对标题']) assert.ok(call.prompt.includes(excerpt),excerpt);
+    return {text:'接力完成',sessionId:'new-session'};
+  });
+  const ids=await engine.send({text:'@开发工程师 完成工作并保存文件。'});
+  const {run}=engine.resolve(ids);
+  const [step]=run.steps;
+  await ready.promise;
+  run.verifications=[{state:'passed',kind:'test',command:'npm test',log:'测试证据-2'}];
+  const note=await engine.steerRunSupplement({...ids,stepId:step.id,text:'只核对标题'});
+  const choice={...ids,stepId:step.id,modelOverride:{provider:'antigravity',model:'new-model'}};
+  assert.throws(()=>engine.transferRunStep({...choice,expectedAttempt:2}),/已经结束或正在处理/);
+  engine.transferRunStep({...choice,expectedAttempt:1});
+  await until(()=>run.state==='completed' || run.state==='failed');
+  assert.equal(run.state,'completed',run.error);
+  assert.equal(calls.length,2);
+  assert.ok(calls[0].signal.aborted);
+  assert.equal(step.sessionId,'new-session');
+  assert.equal(step.attemptHistory[0].sessionId,'old-session');
+  assert.equal(step.toolTransfers[0].to.provider,'antigravity');
+  assert.deepEqual(step.supplementSubmissions.map(entry=>[entry.attempt,entry.ids]),[[1,[note.id]],[2,[note.id]]]);
+});
+
+test('inline rework validates the archived hunk and returns to the same writer with a traceable source',async t=>{
+  const calls=[],file='copy.txt';
+  const original='禁止修改段落数量';
+  const {dir,engine}=await fixture(t,async call=>{
+    calls.push(call);
+    await fs.writeFile(path.join(call.project,file),(calls.length===1?original:'返工完成')+'\n');
+    return {text:'完成'};
+  });
+  const ids=await engine.send({text:'@开发工程师 更新项目文案。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='completed' && !engine.active.size);
+  const [step]=run.steps;
+  const [patch]=stepChanges(step,dir).get(file);
+  const row=diffRows(patch).find(item=>item.after===1);
+  const selection={file,block:0,side:'after',hunk:row.hunk,startLine:1,endLine:1,lines:[original],patchKey:createHash('sha256').update(patch).digest('hex'),note:'恢复项目已确认的文案。'};
+  await assert.rejects(engine.reviewDiff({...ids,stepId:step.id,selection:{...selection,lines:['旧记录']}}),/选区/);
+  const next=await engine.reviewDiff({...ids,stepId:step.id,selection});
+  const review=engine.resolve(next).run;
+  await until(()=>review.state==='completed' || review.state==='failed');
+  assert.equal(review.state,'completed',review.error);
+  assert.equal(review.source.stepId,step.id);
+  assert.equal(review.source.startLine,1);
+  assert.equal(review.steps.length,1);
+  assert.equal(review.steps[0].roleId,step.roleId);
+  assert.equal(calls[1].role.access,'write');
+  assert.match(calls[1].prompt,/恢复项目已确认的文案/);
+  assert.equal(await fs.readFile(path.join(dir,file),'utf8'),'返工完成\n');
+});
+
+test('Chinese mentions and actual dependency graphs are checked before execution',()=>{
+  assert.deepEqual(mentions('请＠交互设计师给文案，test@domain.com，@开发工程师实现。',defaults),['designer','developer']);
+  assert.throws(()=>mentions('@不存在的职位',defaults),/没有找到/);
+  const reply={reply:'安排',tasks:[{key:'a',role:'developer',goal:'修改',after:['b']},{key:'b',role:'reviewer',goal:'检查',after:['a']}]};
+  assert.throws(()=>validatePlan(reply,defaults,[]),/等待/);
+});
+
+test('project-specific teams apply to normal dispatch with isolated defaults and respect round overrides',async t=>{
+  const calls=[];
+  const {dir,engine}=await fixture(t,async call=>{calls.push(call);return {text:'已检查'};});
+  const second=path.join(dir,'other');
+  await fs.mkdir(second);
+  await engine.saveProjectTeam(dir,{roleIds:['reviewer'],profiles:{reviewer:{provider:'codex',model:'project-review',effort:'low'}}});
+  await assert.rejects(engine.send({text:'@交互设计师 复查。'}),/已停用/);
+  const first=await engine.send({text:'@审查员 复查。'});
+  await until(()=>engine.resolve(first).run.state==='completed' && !engine.active.has(first.runId));
+  const override=await engine.send({threadId:first.threadId,text:'@审查员 再复查。',modelOverrides:{reviewer:{model:'one-round'}}});
+  await until(()=>engine.resolve(override).run.state==='completed' && !engine.active.has(override.runId));
+  await engine.setProject(second);
+  const next=await engine.send({text:'@审查员 复查另一个项目。'});
+  await until(()=>engine.resolve(next).run.state==='completed' && !engine.active.has(next.runId));
+  assert.deepEqual(calls.map(call=>[call.project,call.role.model]),[
+    [await fs.realpath(dir),'project-review'],[await fs.realpath(dir),'one-round'],[await fs.realpath(second),''],
+  ]);
+});
+
+test('a rejected delivery goes back to its writer before the second review and final summary',async t=>{
+  const {engine}=await fixture(t,async({role,schema,prompt,project})=>{
+    if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'开发后审查',tasks:[
+      {key:'work',role:'developer',goal:'完成交付',after:[]},
+      {key:'review',role:'reviewer',goal:'核对交付',after:['work']},
+    ]})};
+    const file=path.join(project,'result.txt');
+    if(role.id==='developer') {
+      const text=prompt.includes('应写入最终稿')?'最终稿':'草稿';
+      await fs.writeFile(file,text);
+      return {text};
+    }
+    if(role.id==='reviewer') {
+      const pass=await fs.readFile(file,'utf8')==='最终稿';
+      return {text:JSON.stringify({verdict:pass?'pass':'fail',summary:pass?'验收通过':'应写入最终稿',checks:[]})};
+    }
+    assert.ok(prompt.includes('验收通过'));
+    return {text:'完成'};
+  });
+  const ids=await engine.send({text:'@开发工程师 完成交付，再请 @审查员 验证。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='completed' || run.state==='failed');
+  assert.equal(run.state,'completed');
+  assert.deepEqual(run.steps.map(s=>s.kind),['plan','work','review','work','review','summary']);
+  assert.deepEqual(run.steps.filter(s=>s.kind==='review').map(s=>s.verdict),['fail','pass']);
+});
+
+test('each selected CLI, model and effort follows its role through a dispatch without changing its saved defaults',async t=>{
+  const calls=[];
+  const {engine,store}=await fixture(t,async({role,schema,onUpdate})=>{
+    calls.push([role.id,role.provider,role.model,role.effort]);
+    onUpdate({model:role.model,effort:role.effort});
+    const text=schema ? JSON.stringify({reply:'两人检查',tasks:[
+      {key:'a',role:'designer',goal:'给出建议',after:[]},
+      {key:'b',role:'reviewer',goal:'审查建议',after:['a']},
+    ]}) : '已交付';
+    return {text,model:role.model,effort:role.effort,sessionId:'session-'+role.id};
+  });
+  const original=store.roles.map(role=>({...role}));
+  const ids=await engine.send({text:'请 @交互设计师 提建议，@审查员 核对。',modelOverrides:{
+    manager:{model:'planner',effort:'low'},
+    designer:{provider:'codex',model:'design',effort:'medium'},
+    reviewer:{provider:'antigravity',model:'review',effort:'high'},
+  }});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='completed' || run.state==='failed');
+  assert.equal(run.state,'completed');
+  assert.deepEqual(calls,[
+    ['manager','codex','planner','low'],['designer','codex','design','medium'],
+    ['reviewer','antigravity','review','high'],['manager','codex','planner','low'],
+  ]);
+  assert.deepEqual(store.roles,original);
+  assert.deepEqual(engine.snapshot().threads[0].runs[0].steps.map(s=>[s.model,s.effort]),
+    [['planner','low'],['design','medium'],['review','high'],['planner','low']]);
+
+  const next=await engine.send({threadId:ids.threadId,text:'@交互设计师 只给一个建议。'});
+  const nextRun=engine.resolve(next).run;
+  await until(()=>nextRun.state==='completed');
+  assert.deepEqual(calls.at(-1),['designer','antigravity','','']);
+});
+
+test('concurrent requests share a model catalog; a CLI error or explicit refresh allows a fresh lookup',async t=>{
+  const {engine}=await fixture(t,async()=>{});
+  let calls=0;
+  engine.adapters.listModels=async({provider,project})=>{
+    assert.equal(project,engine.project);
+    calls++;
+    if(calls===1) throw new Error('temporary unavailable');
+    return {provider,defaultModel:'configured',defaultEffort:'',models:[]};
+  };
+  await assert.rejects(engine.listModels('codex'),/temporary unavailable/);
+  const [a,b]=await Promise.all([engine.listModels('codex'),engine.listModels('codex')]);
+  assert.deepEqual(a,b);
+  assert.equal(calls,2);
+  await engine.refreshTools();
+  await engine.listModels('codex');
+  assert.equal(calls,3);
+});
+

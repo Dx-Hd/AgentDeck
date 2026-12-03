@@ -1,0 +1,1138 @@
+'use strict';
+
+const {randomUUID} = require('node:crypto');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+const {version}=require('../../package.json');
+const {directory, capture, differences,trackChanges} = require('./workspace.cjs');
+const {builtinProvider} = require('./store.cjs');
+const P = require('./planning.cjs');
+const H = require('./handoff.cjs');
+const V = require('./visual-edits.cjs');
+const {antigravityFailure}=require('./antigravity-provider.cjs');
+const {ConnectionChecks}=require('./connection-checks.cjs');
+const {providerFailure}=require('./provider-errors.cjs');
+const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
+const {sessionRecord,contextView,observeContext,measuredUsage}=require('./session-context.cjs');
+const {gitEnvironment}=require('./git-environment.cjs');
+const {normalizeAcceptance,captureDeliveryBaseline,verifyDelivery}=require('./delivery-check.cjs');
+const {normalizeBranchAcceptance,branchFilePrompt,checkBranchDelivery}=require('./branch-delivery.cjs');
+const {acceptanceFor,answerStep,remediationTargets,correctionGoal}=require('./delivery-remediation.cjs');
+const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./workflows.cjs');
+const recovery=require('./run-recovery.cjs');
+const {HistoryProjection}=require('./history-projection.cjs');
+const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
+const {settleRequiredTest}=require('./project-verification.cjs');
+const {resolveDiffReview}=require('./diff-review.cjs');
+
+const live = state => state === 'running' || state === 'queued';
+const now = () => Date.now();
+const errorText = err => String(err?.message || err).slice(0,3000);
+
+function parallelOverview(parallel) {
+  const {review,checks,...state}=parallel;
+  const overview={...state,checks:(checks || []).map(({log,...check})=>check)};
+  if(review) {
+    const {diff,branches,...files}=review;
+    overview.review={...files,branches:(branches || []).map(({diff,...branch})=>branch)};
+  }
+  return overview;
+}
+
+function createStep(role,kind,goal,dependsOn=[],readOnly=false) {
+  const access = readOnly || kind==='plan' || kind==='summary' || kind==='review' ? 'read' : role.access;
+  return {id:randomUUID(),roleId:role.id,roleName:role.name,provider:role.provider,model:role.model,effort:role.effort || '',role:{...role},
+    kind,goal,access,dependsOn,state:'queued',detail:'',output:'',error:'',sessionId:'',files:[],diff:'',attempt:1};
+}
+
+class Engine {
+  constructor(store, adapters, onChange=()=>{}, proposals=null, observeVisual=null) {
+    this.store=store; this.adapters=adapters; this.onChange=onChange;
+    this.tools=[]; this.toolRefresh=0; this.pending=[]; this.active=new Map(); this.busyProjects=new Set();
+    this.timers=new Map(); this.closing=false; this.stopped=false;
+    this.history=new HistoryProjection(store);
+    this.catalogs=new Map(); this.catalogRequests=new Set();
+    this.proposals=proposals; this.commits=new Map();
+    this.contextJobs=new Map();
+    this.deliveryJobs=new Set();
+    this.stepControls=new Map();
+    this.observeVisual=observeVisual;
+    this.connections=new ConnectionChecks(adapters,{initial:store.settings.get('connectionChecks'),overrides:()=>this.overrides,
+      persist:checks=>store.set('connectionChecks',checks),change:()=>this.onChange()});
+  }
+  get project() { return this.store.settings.get('project') || ''; }
+  get overrides() { return this.store.settings.get('tools') || {}; }
+  async refreshTools() {
+    const revision=++this.toolRefresh;
+    this.catalogs.clear();
+    const tools=await this.adapters.probeTools(this.overrides);
+    if(revision===this.toolRefresh) {this.tools=tools; this.onChange();}
+    return this.tools;
+  }
+  async listModels(provider,threadId,isolated=false) {
+    if(this.closing) throw new Error('应用正在关闭。');
+    if(!this.store.hasProvider(provider)) throw new Error('执行工具无效。');
+    const project=isolated?'':threadId ? this.store.threads.get(threadId)?.project : this.project;
+    if(!project&&!isolated && builtinProvider(provider)) throw new Error('请先选择一个项目。');
+    const overrides=this.overrides;
+    const key=JSON.stringify([provider,project,overrides[provider] || '',this.adapters.providerRevision?.(provider) || '',isolated]);
+    const entry=this.catalogs.get(key);
+    if(entry && entry.expires>now()) return entry.promise;
+    for(const [id,item] of this.catalogs) if(item.expires<=now()) this.catalogs.delete(id);
+    const controller=new AbortController();
+    this.catalogRequests.add(controller);
+    const promise=Promise.resolve().then(async()=>{
+      const temporary=isolated?await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-models-')):'';
+      try {
+        controller.signal.throwIfAborted();
+        return await this.adapters.listModels({provider,project:temporary||project,overrides,signal:controller.signal});
+      } finally {
+        if(temporary&&path.dirname(path.resolve(temporary))===path.resolve(os.tmpdir())&&path.basename(temporary).startsWith('agentdeck-models-')) {
+          await fs.rm(temporary,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+        }
+      }
+    });
+    this.catalogs.set(key,{promise,expires:now()+5*60*1000});
+    try { return await promise; }
+    catch(error) {
+      if(this.catalogs.get(key)?.promise===promise) this.catalogs.delete(key);
+      throw error;
+    } finally { this.catalogRequests.delete(controller); }
+  }
+  async setProject(value) { const dir=await directory(value); this.store.set('project',dir); this.onChange(); return dir; }
+  async saveProjectTeam(project,input) {
+    const team=await this.store.saveProjectTeam(project,input);
+    this.onChange();
+    return team;
+  }
+  async environment({threadId,runId,stepId}={}) {
+    const thread=threadId && this.store.threads.get(threadId);
+    const run=runId && thread?.runs.find(item=>item.id===runId);
+    if ((threadId && !thread) || (runId && !run) || (stepId && !run?.steps.some(item=>item.id===stepId))) throw new Error('找不到对应任务的执行环境。');
+    const project=thread?.project || this.project;
+    let folder=project, directoryState='ready';
+    if (run?.parallel && stepId) {
+      folder='';directoryState='preparing';
+      if(run.parallel.prepared) {
+        try {folder=await this.parallel.workspaces.branchDirectory(run.id,project,stepId);directoryState='ready';}
+        catch {directoryState='unavailable';}
+      }
+    } else if (run?.proposalId) {
+      folder='';
+      if (thread.visualEdits?.find(edit=>edit.id===run.proposalId)?.prepared) {
+        try {folder=await this.proposals.inspectDirectory(run.proposalId,project);}
+        catch {directoryState='unavailable';}
+      } else directoryState='preparing';
+    }
+    return {project,directory:folder,directoryState,workspace:run?.parallel && stepId?'parallel':run?.proposalId?'draft':'project',host:os.hostname(),git:await gitEnvironment(folder)};
+  }
+  saveRole(role) {this.store.updateRole(role);this.onChange();}
+  createRole(role) {const created=this.store.createRole(role);this.onChange();return created;}
+  setRoleEnabled(id,enabled) {const updated=this.store.setRoleEnabled(id,enabled);this.onChange();return updated;}
+  async setBinary(provider,value) {
+    if (!builtinProvider(provider)) throw new Error('请重新导入适配器以更改其程序路径。');
+    await this.connections.invalidate(provider);
+    this.store.set('tools',{...this.overrides,[provider]:value});
+    return this.refreshTools();
+  }
+  globals() {
+    return {version,project:this.project,roles:this.store.roles,projectTeams:this.store.projectTeams(),tools:this.tools,connectionChecks:this.connections.snapshot()};
+  }
+  threadIndex() {return this.history.index();}
+  threadSummary(threadId) {return this.history.summary(threadId);}
+  threadDetail(threadId,lightParallel=true) {
+    const thread=this.store.threads.get(threadId);
+    if(!thread) return null;
+    const {sessionContexts,...visibleThread}=thread;
+    return {...visibleThread,contextAction:this.contextJobs.get(threadId)?.action,
+      visualEdits:(thread.visualEdits || []).map(({reviewDiff,...edit})=>edit),
+      runs:thread.runs.map(({roles,...run})=>{
+        const acceptance=acceptanceFor(run);
+        const controls=run.steps.flatMap(step=>{
+          const control=this.stepControls.get(step.id);
+          return control?[{step,control}]:[];
+        });
+        return {...run,...(lightParallel && run.parallel?{parallel:parallelOverview(run.parallel)}:{}),
+          ...(controls.length?{supplementLocks:[...new Set(controls.flatMap(({control})=>control.supplementIds))],
+            steerSteps:controls.filter(({control})=>control.steer && !control.signal.aborted).map(({step})=>({id:step.id,roleName:step.roleName}))}:{}),
+          ...(acceptance?{acceptance,deliveryActions:this.deliveryActions(thread,run)}:{}),
+          steps:run.steps.map(step=>{
+            const {role,...visible}=step;
+            return {...visible,requestedProfile:requestedProfile(step),...contextView(thread,run,step)};
+          })};
+      })};
+  }
+  snapshot(lightParallel=false) {
+    const threads=Array.from(this.store.threads.values()).sort((a,b)=>b.updatedAt-a.updatedAt);
+    return {...this.globals(),threads:threads.map(thread=>this.threadDetail(thread.id,lightParallel))};
+  }
+  clearStream(id) {
+    const batch=this.timers.get(id);
+    if(batch) {clearTimeout(batch.timer);this.timers.delete(id);}
+  }
+  persistThread(thread,streams) {
+    this.clearStream(thread.id);
+    this.store.save(thread);
+    this.history.saved(thread);
+    if(streams) this.onChange(thread.id,undefined,streams);
+    else this.onChange(thread.id);
+  }
+  save(thread) {
+    if (this.stopped) return;
+    thread.updatedAt=now(); this.persistThread(thread);
+  }
+  setProjectBusy(thread,busy) {
+    const key=thread.project.toLowerCase();
+    if(this.busyProjects.has(key)===busy) return;
+    if(busy) this.busyProjects.add(key); else this.busyProjects.delete(key);
+    if(!this.stopped) this.onChange(thread.id,thread.project);
+  }
+  stream(thread,run,step) {
+    if(this.stopped || this.closing) return;
+    let batch=this.timers.get(thread.id);
+    if(!batch) {
+      batch={steps:new Map(),full:false};
+      batch.timer=setTimeout(()=>{
+        if(this.timers.get(thread.id)!==batch) return;
+        thread.updatedAt=now();
+        this.persistThread(thread,batch.full?undefined:Array.from(batch.steps.values()));
+      },220);
+      this.timers.set(thread.id,batch);
+    }
+    if(!run?.id || !step?.id) batch.full=true;
+    else batch.steps.set(JSON.stringify([run.id,step.id]),{runId:run.id,stepId:step.id});
+  }
+  async prepareThread(threadId,text,expectedProject,newProject) {
+    if(this.closing) throw new Error('应用正在关闭。');
+    const thread=threadId?this.store.threads.get(threadId):null;
+    if(threadId && !thread) throw new Error('任务对话不存在。');
+    if(this.contextJobs.has(threadId)) throw new Error('该对话正在处理上下文，请稍后派活。');
+    const project=await directory(thread?.project || newProject || this.project);
+    if(expectedProject && project!==expectedProject) throw new Error('项目已更换，请在当前项目重新选择元素。');
+    if(thread?.runs.some(r=>live(r.state) || this.active.has(r.id))) throw new Error('当前对话的上一轮仍在执行。');
+    return thread || {id:randomUUID(),title:text.replace(/[\r\n]+/g,' ').slice(0,34),project,createdAt:now(),updatedAt:now(),runs:[]};
+  }
+  async send({threadId='',text,modelOverrides,acceptance}={},source=null) {
+    if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
+    text=text.trim();
+    const thread=await this.prepareThread(threadId,text);
+    const named=P.mentions(text,this.store.roles);
+    const disabled=this.store.projectRoles(thread.project).find(role=>role.enabled===false && named.includes(role.id));
+    if(disabled) throw new Error(`职位「${disabled.name}」已停用，请先启用或选择其他职位。`);
+    const roles=this.store.rolesForRun(modelOverrides,thread.project);
+    return this.startRun(thread,text,roles,named,null,source,acceptance);
+  }
+  automationReceipt(source) {
+    if(source?.kind!=='automation') return null;
+    if(!source.id || !source.occurrence) throw new Error('自动化缺少触发记录。');
+    // The task can be durable before the scheduler records its own receipt.
+    for(const thread of this.store.threads.values()) {
+      const run=thread.runs.find(item=>item.source?.kind==='automation' && item.source.id===source.id && item.source.occurrence===source.occurrence);
+      if(run) return {threadId:thread.id,runId:run.id};
+    }
+    return null;
+  }
+  async dispatchAutomation({project,text,roleId,source}) {
+    if(source?.kind!=='automation') throw new Error('自动化缺少触发记录。');
+    const existing=this.automationReceipt(source);
+    if(existing) return existing;
+    if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('自动化任务内容需要在 1 至 24000 字以内。');
+    if(typeof project!=='string' || !path.isAbsolute(project)) throw new Error('自动化未指定项目文件夹。');
+    text=text.trim();
+    const thread=await this.prepareThread('',text,undefined,project);
+    const raced=this.automationReceipt(source);
+    if(raced) return raced;
+    const role=this.store.projectRoles(thread.project).find(item=>item.id===roleId);
+    if(!role || role.enabled===false) throw new Error('自动化指定的职位已停用或不存在，请重新选择。');
+    const roles=this.store.rolesForRun(undefined,thread.project);
+    const named=[role.id];
+    if(role.id==='manager') {
+      for(const id of P.mentions(text,this.store.roles)) {
+        if(!roles.some(member=>member.id===id)) throw new Error('自动化任务提到了已停用的职位，请检查规则。');
+        if(!named.includes(id)) named.push(id);
+      }
+    }
+    thread.title=source.name.slice(0,100);
+    return this.startRun(thread,text,roles,named,null,{...source,acceptance:normalizeAcceptance(source.acceptance)});
+  }
+  async dispatchWorkflow({project,workflow,source}={}) {
+    const existing=this.automationReceipt(source);
+    if(existing) return existing;
+    if(!workflow?.id || typeof workflow.name!=='string' || typeof workflow.text!=='string' || !workflow.text.trim() || workflow.text.length>24000) throw new Error('工作流缺少名称或已填好的原始请求。');
+    if(typeof project!=='string' || !path.isAbsolute(project)) throw new Error('工作流未指定项目文件夹。');
+    const thread=await this.prepareThread('',workflow.text,undefined,project);
+    const raced=this.automationReceipt(source);
+    if(raced) return raced;
+    if(workflow.project!==thread.project) throw new Error('工作流参数对应的项目已更换，请重新运行。');
+    requireGraph(workflow.steps);
+    const roles=currentRoles(this.store,workflow.steps,thread.project);
+    const recorded=source?.kind==='automation'?{...source,workflowId:workflow.id,acceptance:workflow.acceptance}:
+      {kind:'workflow',id:workflow.id,name:workflow.name};
+    if(workflow.packId) Object.assign(recorded,{packId:workflow.packId,packVersion:workflow.packVersion});
+    thread.title=workflow.name.slice(0,100);
+    return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,workflow);
+  }
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null) {
+    if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
+    if(this.closing || thread.runs.some(r=>live(r.state))) throw new Error('当前对话暂时无法接受新任务。');
+    const requested=named.filter(id=>id!=='manager');
+    const rework=source?.kind==='diff-review';
+    const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:P.reviewOnly(rework?source.note:text),noDelegation:rework || P.noDelegation(text),handoffVersion:1,
+      createdAt:now(),state:'queued',error:'',steps:[]};
+    const requiredTest=!edit && !parallel && this.store.projectTeam(thread.project)?.requiredTest;
+    if(requiredTest) run.requiredTest=requiredTest;
+    const spec=normalizeAcceptance(criteria);
+    if(spec) {run.acceptance=spec;run.deliveryCheckPending=true;}
+    if(source) run.source=Object.hasOwn(source,'acceptance')?{...source,acceptance:spec}:source;
+    const budget=recovery.initialRecovery(source);
+    if(budget) {
+      run.source={...run.source,recoveryPolicy:structuredClone(source.recoveryPolicy)};
+      run.recovery=budget;
+    }
+    if(parallel) {
+      run.noDelegation=true;run.handoffVersion=0;
+      run.parallel={state:'preparing',prepared:false,branches:[],choices:{},checks:[]};
+      run.reviewOnly=P.reviewOnly(parallel.title);
+      for(const {role,goal,acceptance} of parallel.items) {
+        const step=createStep(role,'work',goal,[],run.reviewOnly || P.reviewOnly(goal));
+        step.parallelBranchId=step.id;
+        const file=normalizeBranchAcceptance(acceptance);
+        if(file) {
+          if(file.freshness==='changed' && step.access!=='write') throw new Error('只读职位「'+role.name+'」无法新建或改动交付文件，可核验现有文件。');
+          step.branchAcceptance=file;
+        }
+        run.steps.push(step);
+        run.parallel.branches.push({id:step.id,roleId:role.id,roleName:role.name,goal});
+      }
+    } else if(workflow) {
+      run.workflow={id:workflow.id,name:workflow.name,...(workflow.packId?{packId:workflow.packId,packVersion:workflow.packVersion}:{})};
+      run.noDelegation=true;run.handoffVersion=0;
+      const slots=new Map();
+      for(const def of workflow.steps) {
+        const role=roles.find(item=>item.id===def.roleId);
+        const deps=def.dependsOn.map(id=>slots.get(id).id);
+        const step=createStep(role,def.kind,def.goal,deps,run.reviewOnly || def.access==='read');
+        step.workflowStepId=def.id;
+        if(def.relation) step.relation=def.relation;
+        for(const key of workflowLinks) if(def[key]) step[key]=slots.get(def[key]).id;
+        slots.set(def.id,step);run.steps.push(step);
+      }
+      // Rebuild the return link with this run's IDs and colleague, never old CLI sessions or receipts.
+      for(const def of workflow.steps.filter(item=>item.resumeFromStepId && item.returnFromStepId)) {
+        const parent=slots.get(def.resumeFromStepId);
+        const child=run.steps.find(step=>step.parentStepId===parent.id && ['review','delegation'].includes(step.relation)) || slots.get(def.returnFromStepId);
+        parent.handoff={kind:child.kind==='review'?'review':'delegate',targetRoleId:child.roleId,targetRoleName:child.roleName,
+          goal:child.goal,childStepId:child.id,continuationStepId:slots.get(def.id).id};
+      }
+    } else if(edit) {
+      Object.assign(run,{proposalId:edit.id,visualTarget:{...edit.target},visualRevision:edit.revision,visualInitialInstruction:edit.firstInstruction});
+      edit.runId=run.id;
+      run.steps.push(createStep(roles.find(role=>role.id===edit.roleId),'work',text,[],run.reviewOnly));
+    } else if(named.length===1 && requested.length===1) {
+      run.steps.push(createStep(roles.find(role=>role.id===requested[0]),'work',text,[],run.reviewOnly));
+    } else if(run.noDelegation && !requested.length) {
+      run.steps.push(createStep(roles.find(role=>role.id==='manager'),'work',text,[],true));
+    } else {
+      run.steps.push(createStep(roles.find(role=>role.id==='manager'),'plan','理解需求并安排职位',[],true));
+    }
+    thread.runs.push(run); this.save(thread); this.enqueue(thread,run);
+    return {threadId:thread.id,runId:run.id};
+  }
+  async visualSubmit({threadId='',proposalId='',project,roleId,target,instruction,modelOverrides}={},source=null) {
+    if(!this.proposals) throw new Error('试改工作区尚未就绪。');
+    const text=V.instruction(instruction);
+    const thread=await this.prepareThread(threadId,text,project);
+    const prior=proposalId?V.getEdit(thread,proposalId):null;
+    if(prior && (!['ready','failed','unchanged'].includes(prior.state) || this.commits.has(prior.id))) throw new Error('这条试改当前无法退回。');
+    const roles=this.store.rolesForRun(modelOverrides,thread.project);
+    const owner=roles.find(role=>role.id===(prior?.roleId || roleId));
+    if(!owner || owner.access!=='write' || owner.id==='manager') throw new Error('请启用负责这一处的可修改职位后再派活。');
+    const item=prior || {id:randomUUID(),target:V.selection(target),roleId:owner.id,roleName:owner.name,
+      firstInstruction:text,revision:0,prepared:false,createdAt:now()};
+    const named=source?.kind==='diff-review'?[owner.id]:[...new Set([owner.id,...P.mentions(text,this.store.roles)])];
+    const disabled=named.find(id=>!roles.some(role=>role.id===id));
+    if(disabled) throw new Error('点名的职位已停用，请先重新启用。');
+    if(this.closing || this.contextJobs.has(thread.id) || thread.runs.some(run=>live(run.state))) throw new Error('请等待当前运行或上下文操作结束。');
+    if(!prior) (thread.visualEdits ||= []).push(item);
+    Object.assign(item,{revision:item.revision+1,instruction:text,state:'running',error:'',files:[],reviewDiff:undefined,reviewStale:false,updatedAt:now()});
+    const ids=this.startRun(thread,text,roles,named,item,source);
+    return {...ids,proposalId:item.id};
+  }
+  async visualProject(threadId,proposalId) {
+    const thread=this.store.threads.get(threadId);
+    const edit=V.getEdit(thread,proposalId);
+    return this.proposals.working(edit.id,thread.project);
+  }
+  async visualDiff({threadId,proposalId}={}) {
+    const thread=this.store.threads.get(threadId);
+    const edit=V.getEdit(thread,proposalId);
+    if(edit.reviewStale && edit.state==='ready') {
+      const revision=edit.revision;
+      const reviewed=await this.proposals.diff(edit.id,thread.project);
+      if(edit.revision!==revision || edit.state!=='ready') throw new Error('试改状态已更新，请重新打开差异。');
+      edit.reviewDiff=reviewed;edit.files=reviewed.files;edit.reviewStale=false;
+      edit.state=edit.files.length?'ready':'unchanged';edit.error='';edit.updatedAt=now();this.save(thread);
+    }
+    return edit.reviewDiff || this.proposals.diff(edit.id,thread.project);
+  }
+  async settleVisual(thread,run) {
+    if(!run.proposalId) return;
+    const edit=V.getEdit(thread,run.proposalId);
+    if(edit.runId!==run.id || edit.state!=='running') return;
+    if(run.state==='completed') {
+      try {
+        edit.reviewDiff=await this.proposals.diff(edit.id,thread.project);
+        edit.files=edit.reviewDiff.files;
+        edit.state=edit.files.length?'ready':'unchanged';
+        edit.error='';
+      } catch(error) {edit.state='failed';edit.error=errorText(error);}
+    } else {
+      edit.state='failed';edit.error=run.error || '试改未完成，可以重试执行步骤或退回补充要求。';
+    }
+    edit.updatedAt=now();
+  }
+  async recoverVisual() {
+    for(const thread of this.store.threads.values()) {
+      for(const item of thread.visualEdits || []) {
+        const run=thread.runs.find(r=>r.id===item.runId);
+        if(item.state==='ready' && run?.state==='completed') {
+          const invalid=run.steps.filter(step=>step.provider==='antigravity' && step.state==='completed' && antigravityFailure(step.output));
+          if(invalid.length) {
+            for(const step of invalid) {
+              step.state='failed';step.error=antigravityFailure(step.output);step.rawOutput=step.output;step.detail='CLI 返回了服务错误';
+            }
+            run.needsVisualRevision=true;run.state='failed';
+            run.error=invalid[0].error+' 可退回这处草稿，继续处理未完成的要求。';
+            Object.assign(item,{state:'failed',error:run.error,applying:false,updatedAt:now()});this.save(thread);continue;
+          }
+        }
+        if(item.applying && item.state==='ready') {
+          await this.visualAccept({threadId:thread.id,proposalId:item.id}).catch(()=>{});
+          continue;
+        }
+        if(item.state!=='running') continue;
+        if(run && !live(run.state)) {await this.settleVisual(thread,run);this.save(thread);}
+      }
+    }
+  }
+  async visualAccept({threadId,proposalId}={}) {
+    const thread=this.store.threads.get(threadId);
+    const edit=V.getEdit(thread,proposalId);
+    if(edit.state==='accepted') return edit.files;
+    if(this.commits.has(edit.id)) return this.commits.get(edit.id);
+    if(edit.reviewStale) throw new Error('草稿已经变化，请先点「查看差异」核对最新内容，再采纳。');
+    if(this.closing || edit.state!=='ready') throw new Error('只有已完成且有改动的试改可以采纳。');
+    const key=thread.project.toLowerCase();
+    if(this.busyProjects.has(key)) throw new Error('同一项目还有任务在执行，完成后即可采纳。');
+    this.setProjectBusy(thread,true);
+    edit.applying=true;this.save(thread);
+    const operation=(async()=>{
+      try {
+        edit.files=await this.proposals.accept(edit.id,thread.project,edit.reviewDiff?.reviewKey);
+        edit.state='accepted';edit.applying=false;edit.error='';edit.acceptedAt=edit.updatedAt=now();this.save(thread);
+        return edit.files;
+      } catch(error) {
+        edit.applying=false;edit.error=errorText(error);
+        if(error.code==='STALE_REVIEW') edit.reviewStale=true;
+        this.save(thread);throw error;
+      }
+      finally {this.commits.delete(edit.id);this.setProjectBusy(thread,false);this.pump();}
+    })();
+    this.commits.set(edit.id,operation);
+    return operation;
+  }
+  visualDiscard({threadId,proposalId}={}) {
+    const thread=this.store.threads.get(threadId);
+    const edit=V.getEdit(thread,proposalId);
+    if(edit.state==='discarded') return;
+    if(!['ready','unchanged','failed'].includes(edit.state) || this.commits.has(edit.id)) throw new Error('这条试改当前不能放弃。');
+    edit.state='discarded';edit.error='';edit.updatedAt=now();this.save(thread);
+  }
+  enqueue(thread,run) { this.pending.push({thread,run}); setImmediate(()=>this.pump()); }
+  pump() {
+    if(this.closing) return;
+    for(let i=0;i<this.pending.length;) {
+      const {thread,run}=this.pending[i]; const key=thread.project.toLowerCase();
+      if(this.busyProjects.has(key)) {i++;continue;}
+      this.pending.splice(i,1);
+      if(run.state!=='queued') continue;
+      const control=new AbortController(); this.active.set(run.id,control);this.setProjectBusy(thread,true);
+      this.execute(thread,run,control.signal).catch(err=>{
+        run.state=control.signal.aborted?'cancelled':'failed'; run.error=errorText(err);
+        if(run.parallel) Object.assign(run.parallel,{state:control.signal.aborted?'interrupted':'failed',error:run.error});
+        const first=run.steps.find(step=>live(step.state));
+        if(first) {first.state=run.state;first.error=run.error;}
+        return this.settleVisual(thread,run).finally(()=>this.save(thread));
+      }).finally(()=>{
+        this.active.delete(run.id);this.setProjectBusy(thread,false);this.pump();
+        if(run.state==='completed' && !this.closing && thread.runs.at(-1)===run && pendingQueue(thread,run).length) {
+          try {this.sendQueuedSupplement({threadId:thread.id,runId:run.id});}
+          catch(error) {run.followupError=errorText(error);this.save(thread);}
+        }
+      });
+    }
+  }
+  resolve({threadId,runId}) {
+    const thread=this.store.threads.get(threadId);
+    const run=thread?.runs.find(r=>r.id===runId);
+    if(!run) throw new Error('找不到这一轮任务。');
+    return {thread,run};
+  }
+  addRunSupplement({threadId,runId,text,mode='steps'}={}) {
+    const {thread,run}=this.resolve({threadId,runId});
+    if(this.closing || !live(run.state) || this.active.get(runId)?.signal.aborted) {
+      throw new Error('本轮已结束或正在停止。可用输入框发送下一轮。');
+    }
+    if(!['steps','next'].includes(mode)) throw new Error('请选择补充要求的发送方式。');
+    const supplements=run.supplements || [];
+    const value=supplementText(text,[]);
+    const last=supplements.at(-1);
+    if(last?.text===value && !last.withdrawnAt && (last.mode || 'steps')===mode) return {id:last.id};
+    supplementText(value,supplements);
+    const supplement={id:randomUUID(),text:value,createdAt:now(),...(mode==='next'?{mode}:{})};
+    run.supplements=[...supplements,supplement];
+    this.save(thread);
+    return {id:supplement.id};
+  }
+  reviseRunSupplement({threadId,runId,supplementId,expectedAt,text}={}) {
+    const {thread,run}=this.resolve({threadId,runId});
+    const notes=run.supplements || [],index=notes.findIndex(item=>item.id===supplementId),item=notes[index];
+    if(!item || item.withdrawnAt || (item.updatedAt || item.createdAt)!==expectedAt) throw new Error('补充记录已更新，请刷新后重试。');
+    const locked=run.steps.some(step=>hasSubmission(step,item,index) || this.stepControls.get(step.id)?.supplementIds.includes(item.id));
+    if(this.closing || locked || queuedRun(thread,item.id)) throw new Error('这条补充已经进入执行请求。可以再发一条要求。');
+    const time=Math.max(now(),expectedAt+1);
+    const updated=text===null?{...item,updatedAt:time,withdrawnAt:time}:
+      {...item,updatedAt:time,text:supplementText(text,notes.filter(note=>note!==item))};
+    run.supplements=notes.map(note=>note===item?updated:note);
+    this.save(thread);
+    return updated;
+  }
+  sendQueuedSupplement({threadId,runId,supplementId}={}) {
+    const {thread,run}=this.resolve({threadId,runId});
+    if(this.closing || thread.runs.some(item=>live(item.state) || this.active.has(item.id))) {
+      throw new Error('请等当前一轮结束后再发送排队要求。');
+    }
+    const notes=pendingQueue(thread,run).filter(item=>!supplementId || item.id===supplementId);
+    if(!notes.length) throw new Error('这条要求已经发送或撤回。');
+    const text=notes.map(item=>item.text).join('\n\n');
+    const named=P.mentions(text,this.store.roles);
+    const roles=this.store.rolesForRun(undefined,thread.project);
+    if(named.some(id=>!roles.some(role=>role.id===id))) throw new Error('排队要求点名了这个项目未启用的职位，请先调整要求。');
+    delete run.followupError;
+    return this.startRun(thread,text,roles,named,null,{kind:'followup',runId:run.id,supplementIds:notes.map(item=>item.id)});
+  }
+  async steerRunSupplement({threadId,runId,stepId,text}={}) {
+    const {thread,run}=this.resolve({threadId,runId});
+    const step=run.steps.find(item=>item.id===stepId),control=this.stepControls.get(stepId);
+    if(this.closing || step?.state!=='running' || !control?.steer || control.signal.aborted || control.steering) {
+      throw new Error('当前步骤暂时无法接收即时要求。可以排到后续步骤。');
+    }
+    const value=supplementText(text,run.supplements || []);
+    const supplement={id:randomUUID(),text:value,createdAt:now(),mode:'steer'};
+    const attempt=step.attempt || 1;
+    control.steering=true;
+    try {
+      await control.steer(value);
+      run.supplements=[...(run.supplements || []),supplement];
+      (step.supplementSubmissions ||= []).push({ids:[supplement.id],count:1,attempt,submittedAt:now()});
+      this.save(thread);
+      return {id:supplement.id};
+    } finally {control.steering=false;}
+  }
+  async recordDelivery(thread,run,{settle=true}={}) {
+    const answer=answerStep(run);
+    const evidence=await verifyDelivery(thread.project,acceptanceFor(run),answer?.output,run.deliveryBaseline);
+    if(answer) evidence.replyStepId=answer.id;
+    const history=run.deliveryChecks ||= [];
+    evidence.checkedAt=Math.max(evidence.checkedAt,(history.at(-1)?.checkedAt || 0)+1);
+    history.push(evidence);run.deliveryCheckPending=false;
+    if(settle) {
+      if(run.requiredTest) settleRequiredTest(run);
+      else {
+        run.state=evidence.state==='passed'?'completed':'failed';
+        run.error=evidence.state==='passed'?'':'交付验收未通过。'+evidence.detail;
+      }
+    }
+    return evidence;
+  }
+  async recoverDeliveries() {
+    for(const thread of this.store.threads.values()) for(const run of thread.runs) {
+      const unfinished=run.state==='completed' && !run.deliveryChecks?.length ||
+        run.deliveryCheckPending && ['completed','interrupted'].includes(run.state);
+      if(unfinished && acceptanceFor(run) && run.steps.length && run.steps.every(step=>step.state==='completed')) {
+        await this.recordDelivery(thread,run);this.persistThread(thread);
+      }
+    }
+  }
+  recoverAutomationRuns() {return recovery.recoverReservations(this);}
+  deliveryActions(thread,run) {
+    const spec=acceptanceFor(run), check=run.deliveryChecks?.at(-1);
+    const ready=Boolean(spec && check && !this.closing && !this.busyProjects.has(thread.project.toLowerCase()) &&
+      !this.contextJobs.has(thread.id) && !thread.runs.some(r=>live(r.state) || this.active.has(r.id)) &&
+      run.steps.every(step=>step.state==='completed'));
+    const mayRepair=ready && run.state==='failed' && check.state==='failed' && thread.runs.at(-1)?.id===run.id;
+    const targets=mayRepair?remediationTargets(thread,run,this.store.roles):[];
+    return {canRecheck:ready && Boolean(spec.path),canRemediate:targets.length>0,targets};
+  }
+  async recheckDelivery(ids) {
+    const {thread,run}=this.resolve(ids);
+    if(!acceptanceFor(run) || !run.deliveryChecks?.length || !run.steps.every(step=>step.state==='completed')) throw new Error('这项任务尚无可复核的文件验收。');
+    const key=thread.project.toLowerCase();
+    if(this.closing || this.busyProjects.has(key)) throw new Error('项目仍在执行，请稍后核验。');
+    this.setProjectBusy(thread,true);
+    const job=this.recordDelivery(thread,run).then(result=>{this.save(thread);return result;});
+    this.deliveryJobs.add(job);
+    try {return await job;} finally {this.deliveryJobs.delete(job);this.setProjectBusy(thread,false);this.pump();}
+  }
+  remediateDelivery({threadId,runId,stepId,expectedCheckAt}={}) {
+    const {thread,run}=this.resolve({threadId,runId});
+    const check=run.deliveryChecks?.at(-1);
+    if(!check || check.state!=='failed') throw new Error('这轮任务当前没有待补交的验收项。');
+    if(expectedCheckAt!==undefined && expectedCheckAt!==check.checkedAt) throw new Error('验收记录已更新，请根据最新结果操作。');
+    const {canRemediate,targets}=this.deliveryActions(thread,run);
+    if(!canRemediate) throw new Error('当前无法补交。请核对任务状态、可用职位与项目文件权限。');
+    const selected=stepId===undefined?targets.filter(t=>t.recommended):targets.filter(t=>t.stepId===stepId);
+    if(!selected.length) throw new Error('该职位并非本轮可补交此项的步骤。');
+    const assignments=selected.map(target=>({target,scopes:stepId===undefined?target.recommendedScopes:target.scopes}));
+    assignments.sort((a,b)=>Number(b.scopes.includes('file'))-Number(a.scopes.includes('file')));
+    const spec=acceptanceFor(run), appended=[];
+    for(const {target,scopes} of assignments) {
+      const source=run.steps.find(step=>step.id===target.stepId);
+      const preceding=appended.at(-1) || run.steps.findLast(s=>s.deliveryRemediation && s.state==='completed');
+      const deps=[...new Set([source.id,...(preceding?[preceding.id]:[])])];
+      const correction=createStep(source.role,'work',correctionGoal(scopes,spec,check),deps,!scopes.includes('file'));
+      correction.noDelegation=true;
+      correction.deliveryRemediation={stepId:source.id,checkAt:check.checkedAt,scopes};
+      if(run.recovery?.used) correction.manualContinuationPending=true;
+      appended.push(correction);
+    }
+    run.deliveryCheckPending=true;run.state='queued';run.error='';delete run.finishedAt;
+    run.steps.push(...appended);this.save(thread);this.enqueue(thread,run);
+    return {threadId,runId,stepIds:appended.map(step=>step.id)};
+  }
+  cancel(ids) {
+    const {thread,run}=this.resolve(ids);
+    if(!live(run.state)) return;
+    const active=this.active.get(run.id);
+    if(active) { active.abort(); return; }
+    this.pending=this.pending.filter(p=>p.run.id!==run.id);
+    for(const s of run.steps) if(live(s.state)) {s.state='cancelled';recovery.finishEvent(run,s);}
+    run.state='cancelled';run.error='已停止派活。';run.finishedAt=now();
+    if(run.parallel) Object.assign(run.parallel,{state:'interrupted',error:run.error});
+    if(run.proposalId) Object.assign(V.getEdit(thread,run.proposalId),{state:'failed',error:run.error,updatedAt:now()});
+    this.save(thread);
+  }
+  adoptionFor(ref) {
+    if(ref.proposalId) {
+      const thread=this.store.threads.get(ref.threadId);
+      const edit=V.getEdit(thread,ref.proposalId);
+      if(edit.state!=='accepted' || (ref.runId && edit.runId!==ref.runId)) throw new Error('请选择已经采纳的网页试改。');
+      return {thread,history:this.proposals,id:edit.id,record:edit};
+    }
+    const {thread,run}=this.resolve(ref);
+    const record=run.parallel?.applied;
+    if(!record) throw new Error('请选择已经采纳的并行改动。');
+    return {thread,history:this.parallel.workspaces,id:run.id,record};
+  }
+  adoptionUndoPreview(ref) {
+    const {thread,history,id}=this.adoptionFor(ref);
+    return history.undoPreview(id,thread.project,ref.choices);
+  }
+  async adoptionUndoApply(ref) {
+    const {thread,history,id,record}=this.adoptionFor(ref);
+    if(this.closing || this.busyProjects.has(thread.project.toLowerCase())) throw new Error('项目正在执行任务，请稍后撤销。');
+    this.setProjectBusy(thread,true);
+    const operation=(async()=>{
+      try {
+        const result=await history.undoApply(id,thread.project,ref.reviewKey,ref.choices);
+        if(result.receipt) {record.undo=result.receipt;this.save(thread);}
+        return result;
+      } finally {
+        this.commits.delete('undo:'+id);
+        this.setProjectBusy(thread,false);this.pump();
+      }
+    })();
+    this.commits.set('undo:'+id,operation);
+    return operation;
+  }
+  async reviewDiff(ref) {
+    const {thread,run}=this.resolve(ref);
+    if(this.closing || thread.runs.some(item=>live(item.state) || this.active.has(item.id))) throw new Error('请等当前执行结束后再发起返工。');
+    const edit=ref.proposalId?V.getEdit(thread,ref.proposalId):null;
+    if(edit && (edit.runId!==run.id || !['ready','failed','unchanged','accepted'].includes(edit.state) || edit.applying)) {
+      throw new Error('网页试改已经更新，请打开当前差异。');
+    }
+    const step=edit?run.steps.find(item=>item.roleId===edit.roleId && item.access==='write'):run.steps.find(item=>item.id===ref.stepId);
+    if(step?.access!=='write') throw new Error('请选择实际负责文件改动的职位。');
+    const roles=this.store.rolesForRun(undefined,thread.project),owner=roles.find(role=>role.id===step.roleId);
+    if(owner?.access!=='write') throw new Error('请先启用原项目的负责职位和写入权限。');
+    const entry=edit?await this.visualDiff({threadId:thread.id,proposalId:edit.id}):step;
+    const review=resolveDiffReview({step:entry,project:thread.project,selection:ref.selection});
+    const {instruction,lines,...anchor}=review;
+    const source={kind:'diff-review',runId:run.id,stepId:step.id,...anchor};
+    if(edit && edit.state!=='accepted') {
+      return this.visualSubmit({threadId:thread.id,proposalId:edit.id,project:thread.project,instruction},source);
+    }
+    if(run.parallel && !run.parallel.applied) {
+      const parallel=run.parallel;
+      if(!parallel.prepared || !['ready','conflicts','validated','failed','interrupted'].includes(parallel.state) ||
+          this.parallel.jobs.has(run.id) || this.busyProjects.has(thread.project.toLowerCase()) || thread.runs.at(-1)!==run ||
+          run.steps.some(item=>item!==step && item.state!=='completed')) throw new Error('并行分支状态已经变化，请从当前任务检查后返工。');
+      requeueStep(step,null);
+      step.goal=instruction;
+      (step.reviewNotes ||= []).push({...anchor,at:now(),attempt:step.attempt});
+      Object.assign(parallel,{state:'preparing',choices:{},review:undefined,pendingManual:undefined,error:''});
+      Object.assign(run,{state:'queued',error:'',finishedAt:undefined});
+      this.save(thread);this.enqueue(thread,run);
+      return {threadId:thread.id,runId:run.id,stepId:step.id};
+    }
+    const result=await this.prepareThread(thread.id,instruction);
+    return this.startRun(result,instruction+'\n\n请由原职位执行，禁止二次委派。',roles,[owner.id],null,source);
+  }
+  async gitDeliveryContext(ref) {
+    const {thread,run}=this.resolve(ref);
+    if(run.state!=='completed') throw new Error('请完成本轮职位和验收后再预览提交。');
+    const verification=run.verifications?.at(-1);
+    let evidence=verification || run.deliveryChecks?.at(-1), changes=run.taskChanges;
+    let panel=verification?'verification':'delivery';
+    const edit=run.proposalId && V.getEdit(thread,run.proposalId);
+    if(edit) {
+      if(edit.state!=='accepted' || edit.undo) throw new Error('请先采纳这次网页试改。');
+      if(!evidence || (evidence.finishedAt || evidence.checkedAt || 0)<(edit.acceptedAt || edit.updatedAt)) {
+        throw new Error('请在采纳后验证当前原项目。');
+      }
+      changes=await this.proposals.adoptionChanges(edit.id,thread.project);
+    }
+    if(run.parallel) {
+      const applied=run.parallel.applied;
+      if(!applied || applied.undo) throw new Error('请先采纳这次并行改动。');
+      evidence=run.parallel.checks.findLast(check=>check.phase==='project' && check.reviewKey===applied.reviewKey);
+      changes=await this.parallel.workspaces.adoptionChanges(run.id,thread.project);
+      panel='parallel';
+    }
+    if(panel==='verification' && verification?.startedAt) {
+      const writesFinishedAt=Math.max(edit?.acceptedAt || edit?.updatedAt || 0,...run.steps.filter(step=>step.access==='write').map(step=>step.finishedAt || 0));
+      if(verification.startedAt<writesFinishedAt) throw new Error('任务改动在验证后仍有变动，请重新验证。');
+    }
+    if(evidence?.state!=='passed') throw new Error('请先完成当前项目验证。');
+    const usable=(changes || []).filter(entry=>!entry.conflict);
+    if(!usable.length) throw new Error('这轮记录没有可确认的任务文件版本。');
+    const check={id:evidence.id,panel,kind:evidence.kind || evidence.type || 'delivery',state:evidence.state,
+      label:evidence.command || evidence.detail || '项目验证通过',at:evidence.finishedAt || evidence.checkedAt,exitCode:evidence.exitCode};
+    return {thread,run,options:{project:thread.project,taskId:run.id,changes:usable,files:ref.files},evidence:[check]};
+  }
+  async gitDeliveryPreview(ref) {
+    try {
+      const {options,evidence}=await this.gitDeliveryContext(ref);
+      return {...await this.gitDelivery.preview(options),evidence};
+    } catch(error) {return {state:'blocked',reason:errorText(error),files:[],selectedFiles:[],remotes:[]};}
+  }
+  async gitDeliveryAction(action,ref) {
+    const {thread,run}=this.resolve(ref),key=thread.project.toLowerCase();
+    if(this.closing || this.busyProjects.has(key)) throw new Error('项目正在执行，请稍后操作 Git 交付。');
+    this.setProjectBusy(thread,true);
+    const id='git:'+run.id;
+    const operation=Promise.resolve().then(async()=>{
+      if(action==='commit') {
+        if(run.gitDelivery) return run.gitDelivery;
+        const {options,evidence}=await this.gitDeliveryContext(ref);
+        const receipt=await this.gitDelivery.commit({...options,reviewKey:ref.reviewKey,message:ref.message});
+        run.gitDelivery={...receipt,evidence};
+      } else {
+        const receipt=run.gitDelivery;
+        if(!receipt) throw new Error('请先提交这轮任务。');
+        run.gitDelivery=await this.gitDelivery[action]({project:thread.project,receipt,remote:ref.remote,title:ref.title});
+      }
+      this.save(thread);
+      return run.gitDelivery;
+    }).finally(()=>{this.commits.delete(id);this.setProjectBusy(thread,false);this.pump();});
+    this.commits.set(id,operation);
+    return operation;
+  }
+  retry(ids) {
+    const {thread,run}=this.resolve(ids);
+    if(run.parallel && this.parallel?.jobs?.has(run.id)) throw new Error('这组并行改动正在复核或采纳，请等待当前操作完成后重试。');
+    if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后重试。');
+    if(this.closing || live(run.state) || this.active.has(run.id) || thread.runs.some(r=>r!==run && live(r.state))) throw new Error('请等待当前运行结束。');
+    if(run.needsVisualRevision) throw new Error('已有后续试改，请从预览退回这一处，保留已有草稿。');
+    if(run.parallel && ['applying','applied','discarded'].includes(run.parallel.state)) throw new Error('这次并行试改已经结束。');
+    const step=run.steps.find(s=>s.id===ids.stepId);
+    if(!step || !['failed','cancelled','interrupted'].includes(step.state)) throw new Error('请选择失败或中断的步骤。');
+    if(thread.runs.at(-1)!==run) throw new Error('这轮之后已有新对话，请在最新一轮说明要补做的工作。');
+    if(ids.expectedAttempt!==undefined && ids.expectedAttempt!==(step.attempt || 1)) throw new Error('该步骤已有新的执行记录，请查看最新结果后重试。');
+    const replacement=retryChoice(step,ids.modelOverride,id=>this.store.hasProvider(id));
+    if(ids.previewNote!==undefined && (!run.proposalId || step.kind!=='review' || typeof ids.previewNote!=='string' || ids.previewNote.length>1500)) throw new Error('试用说明仅用于该选区的审查，最多 1500 字。');
+    if(run.proposalId) {
+      const edit=V.getEdit(thread,run.proposalId);
+      if(edit.runId!==run.id || edit.state!=='failed' || this.commits.has(edit.id)) throw new Error('这条试改已处理，无法重复执行。');
+      Object.assign(edit,{state:'running',error:'',updatedAt:now()});
+    }
+    for(const s of run.steps) {
+      if(s===step || (!run.parallel && ['cancelled','interrupted'].includes(s.state))) {
+        requeueStep(s,s===step?replacement:null);
+        if(run.recovery?.used) s.manualContinuationPending=true;
+      }
+    }
+    if(ids.previewNote!==undefined) step.previewNote=ids.previewNote.trim();
+    if(run.parallel) Object.assign(run.parallel,{state:'preparing',error:''});
+    run.state='queued';run.error='';run.finishedAt=undefined;this.save(thread);this.enqueue(thread,run);
+  }
+  transferRunStep(ids) {
+    const {thread,run}=this.resolve(ids);
+    const step=run.steps.find(item=>item.id===ids.stepId);
+    const control=this.stepControls.get(ids.stepId);
+    if(this.closing || step?.state!=='running' || !control || control.signal.aborted || control.steering ||
+        (step.attempt || 1)!==ids.expectedAttempt) throw new Error('该步骤已经结束或正在处理另一项操作，请刷新执行记录。');
+    const choice=retryChoice(step,ids.modelOverride,id=>this.store.hasProvider(id));
+    if(!choice) throw new Error('请选择新的执行工具或模型。');
+    this.store.assertProviderAccess(choice.provider,step.access);
+    const tool=this.tools.find(item=>item.id===choice.provider);
+    if(tool?.available===false) throw new Error('所选执行工具需要先完成连接。');
+    control.transfer=choice;
+    step.detail='正在交接给所选工具';
+    this.save(thread);
+    control.controller.abort();
+    return {stepId:step.id};
+  }
+  async updateSessionContext(ids,action) {
+    const compact=action==='compact';
+    const {thread,run}=this.resolve(ids);
+    const step=run.steps.find(item=>item.id===ids.stepId);
+    if(!step?.sessionId || step.sessionId!==ids.expectedSessionId) throw new Error('会话已变更，请重新选择对应的步骤。');
+    if(this.closing || this.contextJobs.has(thread.id) || thread.runs.some(r=>live(r.state) || this.active.has(r.id))) throw new Error('请等待这段对话的执行或上下文操作结束。');
+    if(compact && !contextView(thread,run,step).canCompact) throw new Error('这个 CLI 会话尚未提供压缩命令。');
+
+    const record=sessionRecord(thread,run,step,true);
+    // A replay of pre-compaction telemetry cannot certify the size after compaction.
+    if(!compact && record.compaction?.state==='completed' && !record.contextUsage) return contextView(thread,run,step);
+    const controller=new AbortController();
+    const operation=Promise.resolve().then(async()=>{
+      let freshUsage;
+      try {
+        // Only the engine resolves the real task directory and role. Renderer input carries IDs.
+        const project=run.parallel?await this.parallel.workspaces.branchDirectory(run.id,thread.project,step.id):
+          run.proposalId?await this.proposals.inspectDirectory(run.proposalId,thread.project):thread.project;
+        const result=await this.adapters[compact?'compactContext':'readContext']({
+          role:{...step.role,provider:step.provider,access:step.access},sessionId:step.sessionId,project,
+          signal:controller.signal,overrides:this.overrides,onUpdate:patch=>{
+            if(controller.signal.aborted) return;
+            if(typeof patch.canCompact==='boolean') record.canCompact=patch.canCompact;
+            freshUsage=measuredUsage(patch.contextUsage) || freshUsage;
+          },
+        });
+        controller.signal.throwIfAborted();
+        if(typeof result?.canCompact==='boolean') record.canCompact=result.canCompact;
+        const after=measuredUsage(result?.contextUsage) || freshUsage;
+        if(after) record.contextUsage=after;
+        else if(compact) delete record.contextUsage;
+        if(compact) record.compaction={state:'completed',at:now()};
+        return contextView(thread,run,step);
+      } catch(error) {
+        if(compact) {
+          record.compaction={state:controller.signal.aborted?'interrupted':'failed',at:now(),error:errorText(error)};
+          if(controller.signal.aborted || error?.contextUncertain) delete record.contextUsage;
+        }
+        throw error;
+      } finally {this.contextJobs.delete(thread.id);this.save(thread);}
+    });
+    this.contextJobs.set(thread.id,{controller,operation,action});
+    if(compact) {record.compaction={state:'running',at:now()};this.save(thread);}
+    else this.onChange(thread.id);
+    return operation;
+  }
+  readContext(ids) {return this.updateSessionContext(ids,'read');}
+  compactContext(ids) {return this.updateSessionContext(ids,'compact');}
+  async execute(thread,run,signal) {
+    run.state='running';this.save(thread);
+    let project=thread.project;
+    const directories=run.parallel?await this.parallel.prepare(thread,run):null;
+    if(run.proposalId) {
+      const edit=V.getEdit(thread,run.proposalId);
+      project=edit.prepared?await this.proposals.working(edit.id,thread.project)
+        :await this.proposals.create(edit.id,thread.project,edit.target.file);
+      if(!edit.prepared) {edit.prepared=true;this.save(thread);}
+    }
+    const criteria=acceptanceFor(run);
+    if(run.workflow && criteria?.path) checkFileLocation(project,criteria.path);
+    if(criteria?.freshness==='changed' && !['present','missing'].includes(run.deliveryBaseline?.state) &&
+        !run.steps.some(s=>s.startedAt || s.state==='completed')) {
+      // The project dispatch lock is held here. Persist the actual baseline before the first CLI may write.
+      run.deliveryBaseline=await captureDeliveryBaseline(project,criteria);
+      this.save(thread);
+      if(run.deliveryBaseline.state==='unreadable') throw new Error('无法建立运行前的交付文件基线。'+run.deliveryBaseline.detail);
+    }
+    while(!signal.aborted) {
+      const ready=run.steps.filter(s=>s.state==='queued' && s.dependsOn.every(id=>run.steps.find(other=>other.id===id)?.state==='completed'));
+      if(!ready.length) break;
+      const reserved=ready.find(step=>recovery.eventFor(run,step)?.status==='reserved');
+      const first=reserved || ready[0], seen=new Set();
+      const group=directories?ready.slice(0,4):reserved || first.access==='write'?[first]:ready.filter(s=>{
+        if(s.access==='write' || seen.has(s.roleId)) return false;
+        seen.add(s.roleId);return true;
+      }).slice(0,3);
+      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project)));
+      if(run.recovery) {
+        // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
+        for(const step of group.filter(item=>item.state==='failed')) {
+          while(await recovery.reserveRetry(this,thread,run,step,signal)) {
+            await new Promise(resolve=>setImmediate(resolve));
+            if(signal.aborted || this.closing) {
+              step.state='cancelled';step.detail='自动重试已停止';recovery.finishEvent(run,step);
+              this.save(thread);break;
+            }
+            await this.runOne(thread,run,step,signal,project);
+          }
+        }
+      }
+      if(run.steps.some(s=>s.state==='failed')) break;
+    }
+    if(signal.aborted) {
+      for(const s of run.steps) if(live(s.state)) {s.state='cancelled';s.detail='已停止';recovery.finishEvent(run,s);}
+      run.state='cancelled';run.error='已停止派活。已完成的交付已保存。';
+    } else if(run.steps.every(s=>s.state==='completed')) {
+      if(criteria) await this.recordDelivery(thread,run,{settle:!run.requiredTest});
+      if(run.requiredTest) {
+        if(!this.requiredValidation) throw new Error('项目必跑测试服务尚未就绪。');
+        await this.requiredValidation(thread,run,project,signal);
+        if(signal.aborted) {run.state='cancelled';run.error='已停止项目必跑测试。';}
+        else settleRequiredTest(run);
+      } else if(!criteria) {run.state='completed';run.error='';}
+    } else {
+      const failed=run.steps.find(s=>s.state==='failed');
+      run.state='failed';run.error=failed?.error || '尚有前置任务未完成。';
+    }
+    await this.settleVisual(thread,run);
+    if(run.parallel) await this.parallel.settle(thread,run);
+    run.finishedAt=now();this.save(thread);
+  }
+  sessionFor(thread,step,proposalId) {
+    if(step.freshSessionAttempt && (step.freshSessionAttempt===step.attempt || !step.sessionId)) return undefined;
+    // A summary retry has all deliveries in its prompt and may follow a
+    // disconnected manager session. Reopen only the final read-only step.
+    if(step.kind==='summary' && step.attempt>1) return undefined;
+    if(step.attempt>1 && step.sessionId) return step.sessionId;
+    if(step.parallelBranchId) return undefined;
+    const profile=requestedProfile(step);
+    const compatible=prior=>prior.id!==step.id && prior.state==='completed' && prior.sessionId && prior.roleId===step.roleId
+      && prior.access===step.access && sameProfile(requestedProfile(prior),profile);
+    const relevant=thread.runs.filter(run=>!run.parallel && run.proposalId===proposalId);
+    const sourceId=step.deliveryRemediation?.stepId || step.resumeFromStepId;
+    if(sourceId) {
+      const source=relevant.flatMap(run=>run.steps).find(s=>s.id===sourceId);
+      if(source && compatible(source)) return source.sessionId;
+    }
+    for(const run of relevant.reverse()) {
+      const prev=[...run.steps].reverse().find(compatible);
+      if(prev) return prev.sessionId;
+    }
+    return undefined;
+  }
+  addPlan(run,step,result) {
+    const {reply,tasks}=P.validatePlan(P.jsonReply(result),run.roles,run.mentions);
+    const items=new Map();
+    step.output=reply || '已分派 '+tasks.length+' 个步骤。';
+    for(const task of tasks) {
+      const role=run.roles.find(r=>r.id===task.role);
+      const deps=task.after.map(key=>items.get(key).id);
+      const kind=role.id==='reviewer' && !run.reviewOnly && [...items.values()].some(s=>s.access==='write')?'review':'work';
+      if(kind==='review') for(const item of items.values()) if(item.access==='write' && !deps.includes(item.id)) deps.push(item.id);
+      const work=createStep(role,kind,task.goal,deps.length?deps:[step.id],run.reviewOnly);
+      items.set(task.key,work);run.steps.push(work);
+    }
+    if(tasks.length) {
+      run.steps.push(createStep(step.role,'summary','汇总各职位实际完成的工作、产物和验证结果',Array.from(items.values(),s=>s.id),true));
+    }
+  }
+  applyReview(run,step,text) {
+    const review=P.jsonReply(text);
+    if(!['pass','fail','unverified'].includes(review?.verdict) || typeof review.summary!=='string' || !review.summary.trim() || !Array.isArray(review.checks) || review.checks.some(check=>typeof check!=='string')) throw new Error('审查员没有提供可核对的验收结果。');
+    step.verdict=review.verdict;
+    step.output=[review.summary,...review.checks.map(s=>'• '+P.bounded(s,2200))].join('\n');
+    if(review.verdict==='pass') return;
+    const upstream=P.upstream(run,step);
+    const owner=step.parentStepId && run.steps.find(s=>s.id===step.parentStepId);
+    const writer=owner ? (owner.access==='write'?owner:null) : upstream.filter(s=>s.access==='write').at(-1);
+    if(review.verdict==='fail' && !run.workflow && !run.reviewOnly && writer && !step.repairOfStepId && !step.repairStepId && (owner || !run.repairIssued)) {
+      if(!owner) run.repairIssued=true;
+      step.detail='发现问题，已交回'+writer.roleName;
+      const fix=createStep(writer.role,'work','修正审查员已指出的问题，然后重新验证。',[step.id]);
+      const check=createStep(step.role,'review','重新独立核对上次失败项和原始验收条件。',[fix.id],true);
+      Object.assign(fix,{repairOfStepId:step.id,noDelegation:true});
+      check.repairOfStepId=step.id;
+      if(owner) {fix.parentStepId=step.id;check.parentStepId=owner.id;check.relation='review';}
+      H.replaceDependency(run,step.id,check.id);
+      run.steps.splice(run.steps.indexOf(step)+1,0,fix,check);
+      step.repairStepId=fix.id;
+      return;
+    }
+    throw new Error((review.verdict==='fail'?'验收未通过。':'验收仍待验证。')+review.summary);
+  }
+  async runOne(thread,run,step,runSignal,project) {
+    const mayHandoff=Boolean(run.handoffVersion && !step.deliveryRemediation && ['work','continue'].includes(step.kind));
+    const peers=mayHandoff?H.peers(run,step):undefined;
+    const schema=step.kind==='plan'?P.planSchema:step.kind==='review'?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined;
+    const attempt=step.attempt || 1;
+    const supplements=(run.supplements || []).filter((item,index)=>!item.withdrawnAt &&
+      (!item.mode || item.mode==='steps' || item.mode==='steer' && attempt>1 && hasSubmission(step,item,index)));
+    const controller=new AbortController(),signal=AbortSignal.any([runSignal,controller.signal]);
+    const control={controller,signal,supplementIds:supplements.map(item=>item.id)};
+    this.stepControls.set(step.id,control);
+    let supplementSubmitted=false;
+    const recordSupplementSubmission=()=>{
+      if(!supplements.length || supplementSubmitted || step.state!=='running' || (step.attempt || 1)!==attempt) return;
+      supplementSubmitted=true;
+      (step.supplementSubmissions ||= []).push({attempt,ids:control.supplementIds,count:supplements.length,submittedAt:now()});
+      this.stream(thread,run,step);
+    };
+    step.state='running';step.startedAt=now();step.detail='正在连接工具';step.error='';step.output='';
+    step.failure=undefined;
+    step.rawOutput='';
+    if(step.branchAcceptance) {delete step.branchProviderAttempt;delete step.branchCheckPending;}
+    const previousDiff=step.diff || '', previousFiles=step.files || [];
+    this.save(thread);
+    let baseline,inProviderCall=false;
+    try {
+      if(step.access==='write') baseline=await capture(project);
+      if(step.kind==='review' && run.proposalId && this.observeVisual) {
+        try {step.visualEvidence=await this.observeVisual(project,run.visualTarget);}
+        catch(error) {step.visualEvidence={error:errorText(error)};}
+        this.save(thread);
+      }
+      if(signal.aborted) throw new Error('已停止。');
+      const context=project===thread.project?thread:{...thread,project};
+      const options={
+        role:{...step.role,access:step.access},project,
+        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements):P.workerPrompt(context,run,step,peers,supplements)+
+          (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):''),
+        sessionId:this.sessionFor(thread,step,run.proposalId),signal,overrides:this.overrides,
+        schema,
+        onSteerReady:send=>{
+          if(this.stepControls.get(step.id)!==control || control.steer===send || signal.aborted) return;
+          control.steer=send;
+          this.save(thread);
+        },
+        onLifecycle:supplements.length?({type,pid})=>{
+          if(type==='submitted' && Number.isInteger(pid) && pid>0) recordSupplementSubmission();
+        }:undefined,
+        onUpdate:patch=>{
+          if(signal.aborted || step.state!=='running') return;
+          if(patch.text!==undefined) {
+            if(!schema) step.output=P.bounded(patch.text,160000);
+            else control.partialText=P.bounded(patch.text,4000);
+          }
+          if(patch.detail) step.detail=P.bounded(patch.detail,500);
+          if(patch.sessionId) step.sessionId=patch.sessionId;
+          observeContext(thread,run,step,patch);
+          if(patch.model) step.model=patch.model;
+          if(patch.effort!==undefined) step.effort=patch.effort;
+          if(typeof patch.diff==='string') step.diff=P.bounded(patch.diff,75000);
+          if(patch.files) step.files=Array.from(new Set([...step.files,...patch.files])).slice(0,160);
+          this.stream(thread,run,step);
+        }
+      };
+      recovery.startReserved(this,thread,run,step,signal);
+      signal.throwIfAborted();
+      inProviderCall=true;
+      const operation=this.adapters.runStep(options);
+      if(step.manualContinuationPending && run.recovery?.used) {
+        run.recovery.manualContinuationAt??=now();
+        delete step.manualContinuationPending;this.save(thread);
+      }
+      const response=await operation;
+      inProviderCall=false;
+      if(signal.aborted) throw new Error('已停止。');
+      if(!response?.text?.trim()) throw new Error('工具没有返回有效正文。');
+      recordSupplementSubmission();
+      step.sessionId=response.sessionId || step.sessionId;
+      observeContext(thread,run,step,response);
+      step.model=response.model || step.model;
+      if(response.effort!==undefined) step.effort=response.effort;
+      step.files=Array.from(new Set([...step.files,...(response.files || [])])).slice(0,160);
+      if(response.diff) step.diff=P.bounded(response.diff,75000);
+      step.output=P.bounded(response.text,160000);step.detail='已收到工具的完成回执';
+      if(step.kind==='plan' || step.kind==='review') step.rawOutput=step.parentStepId?response.text:step.output;
+      if(step.kind==='plan') this.addPlan(run,step,response.text);
+      if(step.kind==='review') this.applyReview(run,step,response.text);
+      if(mayHandoff) {
+        const receipt=H.readReceipt(response.text,step);
+        if(receipt.action!=='complete') H.add(run,step,receipt,createStep);
+        // Keep a delegated colleague's delivery verbatim for the return turn.
+        step.output=step.parentStepId?receipt.reply:P.bounded(receipt.reply,160000);
+        if(receipt.protocol) step.rawOutput=P.bounded(response.text,160000);
+      }
+      step.state='completed';
+      if(step.branchAcceptance) {
+        step.branchProviderAttempt=step.attempt || 1;step.branchCheckPending=true;
+        step.rawOutput ||= P.bounded(response.text,160000);
+        step.detail='已收到工具回执，正在核验职位交付文件';
+        // Persist the completed provider call before file I/O. Recovery can
+        // resume this local check without submitting the CLI request again.
+        this.save(thread);
+        await checkBranchDelivery(step,project,'reply');
+      }
+      this.save(thread);
+    } catch(err) {
+      if(typeof err.providerOutput==='string') step.rawOutput=P.bounded(err.providerOutput,160000);
+      step.state=signal.aborted?'cancelled':'failed';step.error=signal.aborted?'已停止。':errorText(err);
+      if(!signal.aborted) {
+        step.failure=providerFailure(err);
+        if(inProviderCall && run.recovery) {
+          const kind=recovery.recoverableFailure(err,step.failure.kind);
+          if(kind) step.failure.recoverableKind=kind;
+        }
+      }
+      step.detail=signal.aborted?'已停止':'步骤未完成';
+    } finally {
+      if(baseline) {
+        try {
+          const after=await capture(project),changed=differences(baseline,after);
+          if(!run.proposalId && !run.parallel) run.taskChanges=trackChanges(run.taskChanges,baseline,after);
+          step.files=Array.from(new Set([...previousFiles,...step.files,...changed.files])).slice(0,160);
+          if(changed.diff) step.diff=changed.diff;
+          else if(!step.diff) step.diff=previousDiff;
+        } catch { /* CLI-provided diff and completion state remain available. */ }
+      }
+      step.finishedAt=now();recovery.finishEvent(run,step);
+      this.stepControls.delete(step.id);
+      if(control.transfer && !runSignal.aborted && !this.closing) {
+        const from=requestedProfile(step);
+        step.error='用户将此步骤交给了另一执行配置。';
+        step.rawOutput ||= control.partialText || '';
+        requeueStep(step,control.transfer);
+        (step.toolTransfers ||= []).push({at:now(),from,to:control.transfer,attempt:step.attempt});
+      }
+      this.save(thread);
+    }
+  }
+  async stop() {
+    this.closing=true;
+    for(const id of this.timers.keys()) {
+      const thread=this.store.threads.get(id);
+      if(thread) this.save(thread);else this.clearStream(id);
+    }
+    await Promise.allSettled([...this.deliveryJobs]);
+    for(const {controller} of this.contextJobs.values()) controller.abort(new Error('工作台关闭，上下文操作尚未确认。'));
+    await Promise.allSettled(Array.from(this.contextJobs.values(),item=>item.operation));
+    await this.connections.stop();
+    await Promise.allSettled([...this.commits.values()]);
+    for(const controller of this.catalogRequests) controller.abort();
+    this.catalogs.clear();
+    for(const item of [...this.pending]) this.cancel({threadId:item.thread.id,runId:item.run.id});
+    for(const active of this.active.values()) active.abort();
+    const until=now()+6500;
+    while(this.active.size && now()<until) await new Promise(r=>setTimeout(r,70));
+    for (const thread of this.store.threads.values()) {
+      for (const run of thread.runs) {
+        if (!this.active.has(run.id) || !live(run.state)) continue;
+        run.state='interrupted';run.error='关闭时仍在停止 CLI。继续前请核对已有改动。';
+        for(const s of run.steps) if(s.state==='running') {s.state='interrupted';s.error=run.error;}
+        this.save(thread);
+      }
+    }
+    this.stopped=true;
+  }
+}
+
+module.exports={Engine};
+

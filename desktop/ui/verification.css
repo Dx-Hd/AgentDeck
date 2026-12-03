@@ -1,0 +1,73 @@
+.project-verification-slot { flex: 1; display: flex; min-width: 0; min-height: 0; overflow: hidden; }
+.project-panel { container-type: inline-size; }
+.project-verification-slot[hidden] { display: none; }
+.verification-pane { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 13px 14px 24px; scrollbar-width: thin; container-type: inline-size; }
+.verify-heading, .verify-heading > span, .verify-tools, .verify-section h3, .verify-history h3, .verify-script-row, .verify-step-head,
+.verify-step-head > div, .verify-step-head button, .verify-browser-submit, .verify-record-head, .verify-disclosure, .verify-record-meta,
+.verify-record-meta button, .verify-progress, .verify-result-list li > div, .verify-evidence > button, .verify-image-dialog > div { display: flex; align-items: center; }
+.verify-heading, .verify-tools, .verify-record-head, .verify-step-head, .verify-image-dialog > div { justify-content: space-between; gap: 6px; }
+.verify-heading { margin-bottom: 8px; }
+.verify-heading h2 { font-size: 15px; font-weight: 625; }
+.verify-heading > span { min-width: 0; gap: 4px; color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.verify-tools { flex-wrap: wrap; margin: 6px 0 1px; }
+.verification-pane .project-text-action { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.verify-section, .verify-history { display: grid; gap: 8px; margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--border); }
+.verify-section h3, .verify-history h3 { gap: 5px; font-size: 13px; font-weight: 600; }
+.verify-history h3 > span { color: var(--text-muted); font-size: 11px; }
+.verify-script-row { align-items: flex-end; gap: 6px; }
+.verify-script-row > label { flex: 1; min-width: 0; }
+.verification-pane .field input, .verification-pane .field select, .verification-pane .field textarea { min-width: 0; font-size: 12px; }
+.verification-pane .field textarea { min-height: 40px; }
+.verify-note, .verify-server-state, .verify-browser-submit small, .verify-command, .verify-server-log > summary { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.verify-server-log > summary { cursor: pointer; }
+.verify-command, .verify-server-state { overflow-wrap: anywhere; }
+.verify-progress { gap: 5px; border-radius: 6px; padding: 5px 7px; margin-top: 5px; color: var(--accent); background: var(--accent-bg); font-size: 12px; }
+.verify-progress button { margin-left: auto; }
+.verify-step-list, .verify-result-list { display: grid; gap: 7px; padding: 0; margin: 0; list-style: none; }
+.verify-step-list > li { display: grid; gap: 5px; padding: 6px 8px 8px; background: var(--surface); border: 1px solid var(--border-subtle); border-radius: 7px; }
+.verify-step-list + button { margin-top: 6px; }
+.verify-step-head > span, .verify-result-list small { color: var(--text-muted); font-size: 11px; }
+.verify-step-head > div { gap: 2px; }
+.verify-step-head button { justify-content: center; width: 24px; height: 24px; border-radius: 4px; color: var(--text-secondary); }
+.verify-step-head button:hover:not(:disabled) { background: var(--hover); }
+.verify-step-target { display: grid; grid-template-columns: minmax(68px,.6fr) minmax(0,1.4fr); gap: 6px; }
+.verify-browser-submit { gap: 7px; flex-wrap: wrap; }
+.verify-browser-submit .primary { min-height: 29px; height: auto; font-size: 12px; }
+.verify-history:focus { outline: none; }
+.verify-record { min-width: 0; border-bottom: 1px solid var(--border-subtle); padding: 3px 0 8px; }
+.verify-disclosure { min-width: 0; gap: 4px; text-align: left; font-size: 12px; }
+.verify-state { color: var(--text-secondary); font-size: 11px; }
+.verify-state.passed { color: var(--success); }
+.verify-state.failed, .verify-state.interrupted { color: var(--danger); }
+.verify-state.running { color: var(--accent); }
+.verify-record-meta { gap: 2px 8px; flex-wrap: wrap; color: var(--text-muted); font-size: 11px; margin: 2px 0; }
+.verify-record-meta > button { margin-left: auto; }
+.verify-record-body { display: grid; gap: 5px; margin-top: 5px; min-width: 0; }
+.verify-record-body code, .verify-record-body p { overflow-wrap: anywhere; font-size: 11px; }
+.verify-result-list { gap: 4px; }
+.verify-result-list li { padding-left: 7px; border-left: 2px solid var(--border); min-width: 0; font-size: 11px; }
+.verify-result-list li > div { gap: 5px; }
+.verify-result-list li p { white-space: pre-wrap; color: var(--text-secondary); }
+.verify-log { max-height: 230px; overflow: auto; margin: 0; padding: 7px; border: 1px solid var(--border-subtle); background: var(--surface); border-radius: 5px; font: 11px/1.5 "Cascadia Code",Consolas,monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.verify-thumbnail { display: block; width: fit-content; max-width: 100%; margin-top: 4px; cursor: zoom-in; }
+.verify-thumbnail img { display: block; max-width: 100%; max-height: 210px; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; }
+.verify-hash { display: block; margin-top: 3px; color: var(--text-muted); }
+.verify-image-dialog { max-width: calc(100vw - 30px); max-height: calc(100vh - 30px); padding: 8px; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: var(--raised); }
+.verify-image-dialog::backdrop { background: var(--scrim); }
+.verify-image-dialog > div { padding: 0 3px 5px; font-size: 13px; }
+.verify-image-dialog > img { max-width: calc(100vw - 52px); max-height: calc(100vh - 80px); display: block; object-fit: contain; }
+@media (min-width:1001px) {
+  .app-layout.with-inspector:has(.project-panel.project-verification:not(.project-expanded)) { grid-template-columns:var(--project-nav) minmax(0,1fr) clamp(345px,34vw,620px); }
+}
+@media (max-width:1000px) {
+  .project-panel.project-verification:not(.project-expanded) { width: min(520px,92vw); }
+}
+@container (max-width: 300px) {
+  .verify-script-row { flex-wrap: wrap; }
+  .verify-script-row > label { flex-basis: 100%; }
+}
+@container (max-width: 285px) {
+  .project-panel > .project-panel-bar { padding-inline: 6px; gap: 3px; }
+  .project-panel .project-panel-bar .project-tabs button { padding-inline: 3px; font-size: 11px; }
+  .project-panel .project-panel-bar .project-panel-actions .icon-btn { width: 21px; }
+}

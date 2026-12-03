@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "protocol": "agentdeck-cli-v1",
+  "id": "local-demo",
+  "name": "本地回显示例",
+  "description": "在本机校验适配器接口，不连接在线模型。",
+  "executable": "C:\\Program Files\\nodejs\\node.exe",
+  "args": ["C:\\AgentDeck\\adapter.cjs"],
+  "access": ["read"]
+}

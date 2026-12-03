@@ -1,0 +1,29 @@
+.parallel-conflict-row { display: grid; justify-items: start; align-items: start; gap: 3px; margin-block: 9px; min-width: 0; }
+.parallel-conflict-row .field { width: 100%; }
+.parallel-edit-conflict, .conflict-file, .conflict-copy, .conflict-format, .conflict-format label, .conflict-decision { display: flex; align-items: center; gap: 6px; }
+.parallel-edit-conflict { min-height: 24px; }
+.plugin-dialog[data-testid='parallel-conflict-editor'] { width: min(900px,calc(100vw - 28px)); max-height: min(88vh,860px); }
+.conflict-file { margin-block-end: 13px; color: var(--text-secondary); }
+.conflict-file code { min-width: 0; overflow-wrap: anywhere; }
+.conflict-file svg { flex: none; }
+.conflict-workbench { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.12fr); gap: 15px; }
+.conflict-source, .conflict-result { display: grid; grid-template-rows: auto minmax(130px,1fr) auto; align-content: start; min-width: 0; gap: 7px; }
+.conflict-source .field { min-width: 0; gap: 5px; }
+.conflict-source select { min-width: 0; max-width: 100%; }
+.conflict-result-label { align-self: end; font-size: 13px; font-weight: 570; }
+.conflict-workbench textarea { box-sizing: border-box; width: 100%; min-width: 0; height: clamp(175px,39vh,435px); margin: 0; padding: 9px 10px; resize: vertical; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--raised); color: var(--text); font: 12px/1.58 Consolas,'Microsoft YaHei UI',monospace; tab-size: 4; white-space: pre; }
+.conflict-source textarea { background: var(--code-bg); color: var(--text-secondary); }
+.conflict-copy, .conflict-format { flex-wrap: wrap; gap: 7px 10px; }
+.conflict-format label { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.conflict-format select { width: auto; min-height: 27px; padding: 2px 5px; }
+.conflict-format input { margin: 0; accent-color: var(--accent); }
+.conflict-decision { flex-wrap: wrap; justify-content: flex-end; width: 100%; }
+.conflict-decision > span { margin-right: auto; font-size: 13px; }
+@media (min-width: 651px) {
+  .conflict-workbench { grid-template-rows: auto minmax(130px,1fr) auto; row-gap: 7px; }
+  .conflict-source, .conflict-result { grid-row: span 3; grid-template-rows: subgrid; }
+}
+@media (max-width: 650px) {
+  .conflict-workbench { grid-template-columns: minmax(0,1fr); gap: 13px; }
+  .conflict-workbench textarea { height: 155px; }
+}

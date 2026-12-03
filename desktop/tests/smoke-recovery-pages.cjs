@@ -1,0 +1,105 @@
+'use strict';
+
+// Released Electron + IPC, seeded history in a fresh %TEMP%/agentdeck-recovery-pages-<32 hex>/profile.
+const {app,BrowserWindow,ipcMain}=require('electron');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {setTimeout:delay}=require('node:timers/promises');
+const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
+if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-recovery-pages-[a-f\d]{32}$/.test(path.basename(root)) ||
+  path.basename(profile)!=='profile' || fs.existsSync(path.join(profile,'workspace.sqlite'))) {
+  console.error('需要新的隔离测试目录。');app.exit(1);return;
+}
+const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..'));
+const first=path.join(root,'近期项目'),older=path.join(root,'较早项目');
+for(const dir of [first,older,profile]) fs.mkdirSync(dir,{recursive:true});
+process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
+const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
+const store=new Store(path.join(profile,'workspace.sqlite')),at=Date.now();
+const yesterday=new Date(at);yesterday.setDate(yesterday.getDate()-1);yesterday.setHours(9,0,0,0);
+function run(id,time,state) {
+  const error=state==='failed'?'本轮交付需要处理。':'';
+  return {id,createdAt:time,finishedAt:time,updatedAt:time,state,prompt:'本地回归 '+id,error,
+    source:{kind:'automation',id:'removed',name:'已删除的规则',occurrence:'manual:'+id},
+    steps:[{id:'s-'+id,roleId:'reviewer',roleName:'审查员',provider:'codex',access:'read',kind:'review',state,goal:'只读核对',error,output:'核对完成。'}]};
+}
+try {
+  store.set('project',first);
+  store.set('tools',{codex:path.join(root,'unavailable-codex.exe'),antigravity:path.join(root,'unavailable-agy.exe')});
+  const recent=Array.from({length:145},(_,i)=>run('recent-'+i,Math.max(new Date(at).setHours(0,0,0,0),at-i),i===140?'failed':'completed'));
+  const previous=[run('older-skipped',+yesterday,'cancelled'),run('older-attention',+yesterday-1,'failed')];
+  for(const [id,project,runs,updatedAt] of [['recent',first,recent,at],['older',older,previous,+yesterday],['landing',first,[],at+1000]]) {
+    store.save({id,project,runs,title:id,createdAt:updatedAt,updatedAt});
+  }
+} finally {store.close();}
+
+const original=ipcMain.handle.bind(ipcMain);
+let holdNextDelivered=false,releaseOlderRequest=null;
+const requests=[];
+ipcMain.handle=(channel,listener)=>{
+  if(channel!=='deck:automationOverview') return original(channel,listener);
+  original(channel,async(event,query)=>{
+    const result=await listener(event,query);
+    requests.push({...query});
+    if(holdNextDelivered && query.category==='delivered'){
+      holdNextDelivered=false;await new Promise(resolve=>{releaseOlderRequest=resolve;});
+    }
+    return result;
+  });
+};
+app.on('browser-window-created',(_event,win)=>{win.show=()=>{};win.focus=()=>{};});
+require(path.join(bundle,'desktop/main.cjs'));
+async function wait(name,read) {
+  const end=Date.now()+11000;
+  while(Date.now()<end) {const result=await read();if(result)return result;await delay(40);}
+  throw new Error('等待超时：'+name);
+}
+async function verify() {
+  await app.whenReady();
+  const win=await wait('真实窗口',()=>BrowserWindow.getAllWindows().find(item=>item.webContents.getURL().endsWith('/compiled/index.html')));
+  const web=win.webContents;web.setBackgroundThrottling(false);
+  const dom=(fn,...args)=>web.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const click=id=>dom(id=>document.querySelector('[data-testid="'+id+'"]').click(),id);
+  const read=(id,prop='textContent')=>dom((id,prop)=>document.querySelector('[data-testid="'+id+'"]')?.[prop],id,prop);
+  const select=(id,value)=>dom((id,value)=>{
+    const field=document.querySelector('[data-testid="'+id+'"]');field.value=value;field.dispatchEvent(new Event('change',{bubbles:true}));
+  },id,value);
+  const summary=await wait('已截断的快照',()=>dom(async()=>{const snapshot=await window.agentDeck.snapshot();return snapshot.automations?.overview?.truncated?snapshot.automations.overview:false;}));
+  assert.equal(summary.entries.length,120);assert.equal(summary.total,147);
+  await click('nav-automations');
+  await wait('待处理快捷入口',()=>read('automation-attention-shortcut'));
+  await click('automation-overview-tab');
+  await wait('第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
+  await click('automation-overview-more');
+  await wait('第二页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
+  await click('automation-overview-more');
+  await wait('第三页',async()=>(await read('automation-overview-page'))==='121–145 / 145');
+  assert.ok(await read('automation-entry-recent-140'));
+  await click('automation-overview-prev');
+  await wait('返回上页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
+  await select('automation-overview-range','week');
+  await wait('近七日的全部项目',()=>dom(path=>Array.from(document.querySelector('[data-testid="automation-overview-project"]').options).some(opt=>opt.value===path),older));
+  await select('automation-overview-project',older);
+  await wait('前 120 条外的旧项目',()=>read('automation-entry-older-attention'));
+  await click('automation-overview-skipped');
+  await wait('已停止归类为跳过',()=>read('automation-entry-older-skipped'));
+  assert.equal(await read('automation-entry-older-attention'),undefined);
+  assert.equal(await read('automation-entry-rule-older-skipped','disabled'),true);
+  await select('automation-overview-project',first);
+  holdNextDelivered=true;
+  await click('automation-overview-delivered');
+  await wait('正在途中的旧查询',()=>releaseOlderRequest);
+  await click('automation-overview-attention');
+  await wait('新查询先返回',()=>read('automation-entry-recent-140'));
+  releaseOlderRequest();await delay(130);
+  assert.ok(await read('automation-entry-recent-140'));
+  assert.equal(await read('automation-entry-recent-1'),undefined);
+  assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),1);
+  win.setContentSize(790,570);
+  await wait('窄窗的筛选控件无横向溢出',()=>dom(()=>{const pane=document.querySelector('.automation-page');return pane.scrollWidth<=pane.clientWidth+1;}));
+  await click('automation-entry-task-recent-140');
+  await wait('跳到对应任务轮次',()=>read('run-recent-140'));
+  assert.ok(requests.some(query=>query.offset===120) && requests.some(query=>query.project===older && query.category==='skipped'));
+  console.log('PASS · 147 条实际格式历史、120 条快照、逐页 60 条、跨项目七日筛选、已跳过和已删规则、自造乱序 IPC 响应、790px 窄窗与历史跳转。');
+}
+verify().then(()=>app.exit(0),error=>{releaseOlderRequest?.();console.error(error);app.exit(1);});

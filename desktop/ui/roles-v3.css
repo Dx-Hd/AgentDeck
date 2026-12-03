@@ -1,0 +1,47 @@
+.role-intro .primary {
+  flex: none;
+  gap: 5px;
+}
+.role-page .role-card-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.role-page .role-card-head .icon-btn {
+  flex: none;
+}
+.role-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  margin-top: 12px;
+}
+.role-card-actions button {
+  padding: 3px 0;
+  color: var(--accent);
+  font-size: 12px;
+}
+.role-card-actions button:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.role-card-actions button:disabled {
+  color: var(--text-muted);
+}
+.role-inactive {
+  background: var(--sidebar);
+}
+.inactive-label {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: var(--selected);
+  font-size: 10.5px;
+}
+.role-source {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

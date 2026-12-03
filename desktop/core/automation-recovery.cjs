@@ -1,0 +1,126 @@
+'use strict';
+
+const {modelSettings} = require('./store.cjs');
+const {createHash} = require('node:crypto');
+const retiredKey = 'automationRetiredHistory.v1';
+
+function normalizeRecoveryPolicy(input, hasProvider) {
+  if (input == null) return null;
+  if (typeof input !== 'object' || Array.isArray(input) ||
+      !Number.isInteger(input.maxRetries) || input.maxRetries < 0 || input.maxRetries > 3) {
+    throw new Error('每次运行的自动重试次数应为 0 至 3 的整数。');
+  }
+  if (!input.maxRetries) return null;
+  if (input.fallback == null) return {maxRetries:input.maxRetries};
+  const choice=input.fallback;
+  if (typeof choice !== 'object' || Array.isArray(choice) || typeof choice.provider !== 'string' ||
+      !hasProvider(choice.provider) || Object.keys(choice).some(key=>!['provider','model','effort'].includes(key))) {
+    throw new Error('请选择已注册的备用 CLI 和模型。');
+  }
+  const fallback=modelSettings({provider:choice.provider,model:'',effort:''},choice,hasProvider);
+  return {maxRetries:input.maxRetries,fallback};
+}
+
+function startOfWeekWindow(now) {
+  const start=new Date(now);
+  start.setHours(0,0,0,0);
+  start.setDate(start.getDate()-6);
+  return start.getTime();
+}
+
+function category(state,automatic) {
+  if (state==='completed') return automatic?'recovered':'delivered';
+  if (state==='running' || state==='queued' || state==='dispatching') return 'running';
+  if (state==='skipped' || state==='cancelled') return 'skipped';
+  return 'attention';
+}
+
+function fromRule(rule,entry) {
+  return {key:rule.id+'/'+entry.occurrence,ruleId:rule.id,ruleName:rule.name,project:rule.project,
+    at:entry.at,trigger:entry.trigger,state:entry.state,error:entry.error || '',roleId:rule.roleId || '',
+    threadId:entry.threadId || '',runId:entry.runId || ''};
+}
+
+// A rejected dispatch or a skipped timer may have no chat to reconstruct it from.
+function preserveUnlinked(store,rule,now,entries=rule.history) {
+  const since=startOfWeekWindow(now);
+  const newlyArchived=entries.filter(entry=>entry.at>=since && !entry.runId);
+  if (!newlyArchived.length) return;
+  const records=new Map((store.settings.get(retiredKey) || []).filter(item=>item.at>=since).map(item=>[item.key,item]));
+  for (const entry of newlyArchived) {
+    const record=fromRule(rule,entry);
+    records.set(record.key,record);
+  }
+  store.set(retiredKey,[...records.values()]);
+}
+
+function overview(store,rules,now) {
+  const since=startOfWeekWindow(now), byId=new Map(rules.map(rule=>[rule.id,rule]));
+  const entries=new Map();
+  for (const stale of store.settings.get(retiredKey) || []) if(stale.at>=since) entries.set(stale.key,{...stale,ruleAvailable:byId.has(stale.ruleId)});
+  for (const rule of rules) {
+    for (const entry of rule.history) {
+      if (entry.at<since) continue;
+      const record=fromRule(rule,entry);
+      entries.set(record.key,{...record,ruleAvailable:true});
+    }
+  }
+  for (const thread of store.threads?.values() || []) {
+    if (Number.isFinite(thread.updatedAt) && thread.updatedAt<since) continue;
+    for (const run of thread.runs) {
+      const src=run.source;
+      if(src?.kind!=='automation' || !src.occurrence) continue;
+      const key=src.id+'/'+src.occurrence, saved=entries.get(key);
+      const scheduled=src.occurrence.startsWith('schedule:');
+      const scheduledFor=scheduled?Number(src.occurrence.slice(9)):NaN;
+      const at=saved?.at ?? src.at ?? (Number.isFinite(scheduledFor)?scheduledFor:run.createdAt);
+      if(!Number.isFinite(at) || at<since) continue;
+      const rule=byId.get(src.id),step=run.steps?.find(s=>s.error) || run.steps?.at(-1);
+      entries.set(key,{key,ruleId:src.id,ruleName:src.name || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
+        project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
+        error:run.error || (run.state==='failed'?step?.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
+        roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
+        manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
+    }
+  }
+  const counts={delivered:0,recovered:0,attention:0,running:0,skipped:0};
+  const digest=createHash('sha256');
+  for (const record of entries.values()) {
+    record.recovery=record.recovery || {used:0,events:[]};
+    const automatic=!record.recovery.manualContinuationAt && !record.manuallyVerified &&
+      record.recovery.events?.some(event=>event.status==='completed');
+    record.category=category(record.state,automatic);
+    counts[record.category]++;
+    const event=record.recovery.events?.at(-1);
+    digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
+      record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
+      record.recovery.lastStop?.at,record.recovery.manualContinuationAt].join('\0')+'\n');
+  }
+  return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
+}
+
+function queryOverview(report,{range='week',project='',category:filter='all',offset=0,limit=60}={}) {
+  if (!['today','week'].includes(range) || typeof project!=='string' || project.length>4096 ||
+      (filter!=='all' && !Object.hasOwn(report.counts,filter)) || !Number.isSafeInteger(offset) || offset<0 ||
+      !Number.isInteger(limit) || limit<1 || limit>120) throw new Error('总览筛选条件或页码无效。');
+  const since=range==='today'?new Date(report.generatedAt).setHours(0,0,0,0):report.since;
+  const dayEnd=new Date(report.generatedAt).setHours(24,0,0,0);
+  const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+  const selected=projectKey(project);
+  const projects=new Map(), counts={delivered:0,recovered:0,attention:0,running:0,skipped:0};
+  const entries=[];
+  let total=0;
+  for (const entry of report.entries) {
+    if (entry.at<since || entry.at>=dayEnd) continue;
+    const key=projectKey(entry.project);
+    if (key && !projects.has(key)) projects.set(key,entry.project);
+    if (selected && key!==selected) continue;
+    counts[entry.category]++;
+    if (filter!=='all' && entry.category!==filter) continue;
+    if (total>=offset && entries.length<limit) entries.push(entry);
+    total++;
+  }
+  return {entries,total,counts,projects:[...projects.values()].sort(),since,generatedAt:report.generatedAt};
+}
+
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview};

@@ -1,0 +1,18 @@
+.git-delivery { display: grid; gap: 12px; padding: 13px 14px; min-width: 0; }
+.git-delivery h3 { margin: 0; font-size: 13px; }
+.git-delivery p { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.git-delivery-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; }
+.git-delivery-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: 6px 10px; margin: 0; font-size: 12px; }
+.git-delivery-facts dt, .git-delivery-choices span, .git-delivery-choices small { color: var(--text-secondary); }
+.git-delivery-facts dd { margin: 0; overflow-wrap: anywhere; }
+.git-delivery-choices { display: grid; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.git-delivery-choices label { display: grid; grid-template-columns: auto minmax(0, 1fr) max-content; gap: 3px 8px; align-items: baseline; padding: 7px 8px; font-size: 12px; }
+.git-delivery-choices label + label { border-top: 1px solid var(--border); }
+.git-delivery-choices input { align-self: center; }
+.git-delivery-choices code, .git-delivery-pr code, .git-delivery-files code { overflow-wrap: anywhere; }
+.git-delivery-choices small { grid-column: 2 / -1; }
+.git-delivery-evidence, .git-delivery-pr, .git-delivery-remote { display: grid; gap: 7px; min-width: 0; }
+.git-delivery-evidence ul, .git-delivery-pr ul, .git-delivery-files { display: grid; gap: 4px; list-style: none; padding: 0; margin: 0; font-size: 12px; }
+.git-delivery-evidence li, .git-delivery-pr li { display: flex; justify-content: space-between; gap: 7px; }
+.git-delivery .project-patch { margin: 0; max-height: 320px; }
+.git-delivery .small-button { justify-self: start; }

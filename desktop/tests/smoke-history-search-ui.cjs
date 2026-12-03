@@ -1,0 +1,106 @@
+'use strict';
+
+// Real release UI and search worker with an owned temporary profile; delay replies to exercise races.
+// Electron --user-data-dir=%TEMP%/agentdeck-search-ui-<32 hex>/profile
+const {app,BrowserWindow,ipcMain}=require('electron');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
+const {setTimeout:delay}=require('node:timers/promises');
+const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
+if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-search-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
+  path.basename(profile)!=='profile' || [root,profile].some(dir=>fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) ||
+  fs.existsSync(path.join(profile,'workspace.sqlite')) || fs.existsSync(path.join(root,'project'))) {console.error('需要未使用的隔离临时目录。');app.exit(1);return;}
+const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..')),project=path.join(root,'project');
+process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
+fs.mkdirSync(profile,{recursive:true});fs.mkdirSync(project);
+const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
+const store=new Store(path.join(profile,'workspace.sqlite')),now=Date.now();
+const threadId='source-chat',runId='source-run',stepId='source-step',exact='  🔎 精确间隔 🧭  ',calls=[];
+const step={id:stepId,roleId:'developer',roleName:'开发工程师',kind:'work',access:'write',provider:'codex',goal:'核对',state:'completed',attempt:2,
+  output:'历史\n'.repeat(1700)+exact+'\n旧结果关键字',dependsOn:[],diff:'',files:['docs/source-original.md'],
+  attemptHistory:[{attempt:1,state:'failed',output:'第一轮答复，复查旧尝试。',provider:'codex'}]};
+const parallel={state:'applied',prepared:true,checks:[{id:'project-check',state:'passed',phase:'project',type:'test',command:'npm test',
+  startedAt:now-500,finishedAt:now-50,log:'真实归档\n'.repeat(180)+'并行项目日志末尾'}],choices:{},
+  branches:[{id:stepId,roleId:step.roleId,roleName:step.roleName,goal:step.goal}],review:{reviewKey:'review-archived',files:['docs/merge.md'],
+    diff:'合并差异\n'.repeat(260)+'+合并版本末尾',conflicts:[],allConflicts:[],branches:[{id:stepId,files:['docs/left.md'],diff:'职位改动\n'.repeat(270)+'+职位版本末尾'}]}};
+const run={id:runId,createdAt:now-5000,finishedAt:now-50,state:'completed',prompt:'归档任务',steps:[step],parallel};
+try {
+  store.save({id:threadId,title:'来源会话',project,createdAt:now,updatedAt:now,runs:[run]});
+  for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
+  store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
+} finally {store.close();}
+let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='';
+const handle=ipcMain.handle.bind(ipcMain);
+ipcMain.handle=(channel,original)=>{
+  if(channel==='deck:threadDetail' || channel==='deck:selectedDetail')return handle(channel,async(...args)=>{
+    const data=structuredClone(await original(...args));
+    if(data.thread?.id===threadId) {
+      // Searching captured index 0. The same ID is now at index 1 in both arrays.
+      const target=data.thread.runs[0],current=target.steps[0];
+      if(changeAttempt)current.attempt=3;
+      if(replacePath)current.files=['docs/source-replacement.md'];
+      target.steps.unshift({...current,id:'inserted-step',output:'另一位职位的正文',files:[],attemptHistory:[]});
+      data.thread.runs.unshift({...target,id:'inserted-run',parallel:null,prompt:'另一轮',steps:[]});
+    }
+    return data;
+  });
+  if(channel==='deck:searchHistory')return handle(channel,async(...args)=>{
+    const input=args[1];calls.push(input);
+    if(failNext){failNext=false;throw new Error('临时索引不可读。');}
+    const page=await original(...args);
+    if(hold && input.query===hold){hold='';await new Promise(resolve=>{releaseSearch=resolve;});returnedKey=input.query;}
+    return page;
+  });
+  if(channel==='deck:listModels')return handle(channel,()=>({models:[]}));
+  return handle(channel,original);
+};
+app.on('browser-window-created',(_event,win)=>{win.show=()=>{};win.focus=()=>{};});
+require(path.join(bundle,'desktop/main.cjs'));
+async function wait(label,read) {
+  const end=Date.now()+12000;while(Date.now()<end){const value=await read();if(value)return value;await delay(28);}
+  throw new Error('等待超时：'+label);
+}
+async function verify() {
+  await app.whenReady();
+  const win=await wait('发布窗口',()=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/compiled/index.html')));
+  win.setContentSize(1160,760);const web=win.webContents;web.setBackgroundThrottling(false);
+  const dom=(fn,...args)=>web.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const read=(id,key='textContent')=>dom((id,key)=>document.querySelector('[data-testid="'+id+'"]')?.[key],id,key);
+  const click=id=>dom(id=>document.querySelector('[data-testid="'+id+'"]').click(),id);
+  const present=id=>wait(id,()=>read(id,'tagName'));
+  const type=(id,value)=>dom((id,value)=>{const el=document.querySelector('[data-testid="'+id+'"]');
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,value);el.dispatchEvent(new Event(el.tagName==='SELECT'?'change':'input',{bubbles:true}));},id,value);
+  const key=(id,key)=>dom((id,key)=>document.querySelector('[data-testid="'+id+'"]').dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true})),id,key);
+  const shortcut=()=>dom(()=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true,cancelable:true})));
+  const input='history-search-input',kind='history-search-kind',result='history-search-result-0',match='history-search-match';
+  async function query(value,field='all') {
+    await type(kind,field);await type(input,value);
+    await wait(value,async()=>String(await read(result)).includes(value));
+  }
+  await present('nav-search');await shortcut();await present(input);
+  hold='旧结果关键字';await type(input,hold);await wait('旧读取已扣留',()=>releaseSearch);
+  await query(exact,'reply');releaseSearch();await wait('旧读取已返回',()=>returnedKey==='旧结果关键字');await delay(55);
+  assert.ok(calls.some(call=>call.query===exact));assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-result-0"] mark').textContent),exact);
+  await click(result);await present(match);assert.equal(await read(match),exact);
+  assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.step-response')?.dataset.testid),'reply-'+stepId);
+  await shortcut();await present(input);assert.equal(await read(input,'value'),exact);
+  await query('分页资料','title');await present('history-search-next');await key(input,'PageDown');await wait('第二页',async()=>String(await read('history-search-count')).includes('31–37'));
+  await key(input,'PageUp');await wait('第一页',async()=>String(await read('history-search-count')).includes('1–30'));
+  await key(input,'ArrowDown');const expect=await dom(()=>document.querySelector('[data-testid="history-search-result-1"]').dataset.threadId);
+  await key(input,'Enter');await present(match);assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').dataset.threadId),expect);
+  await shortcut();await present(input);failNext=true;await type(input,'错误重试随访');await present('history-search-retry');
+  await click('history-search-retry');await present('history-search-empty');
+  hold='旧结果关键字';releaseSearch=null;returnedKey='';await type(kind,'reply');await type(input,hold);await wait('离开时请求尚未返回',()=>releaseSearch);
+  await click('nav-roles');releaseSearch();await wait('离开后的请求已返回',()=>returnedKey==='旧结果关键字');
+  assert.equal(await read('history-search-page','tagName'),undefined);await shortcut();await present(input);
+  await query('复查旧尝试','reply');await click(result);await present(match);assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').dataset.attempt),'1');
+  for(const [term,field,scope] of [['合并版本末尾','diff','parallel-review'],['职位版本末尾','diff','parallel-branch'],['并行项目日志末尾','verification','parallel-check']]) {
+    await shortcut();await present(input);await query(term,field);await click(result);await present(match);
+    assert.equal(await read(match),term);assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').dataset.scope),scope);
+  }
+  changeAttempt=true;await shortcut();await present(input);await query(exact,'reply');await click(result);
+  await wait('旧执行拒绝定位',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
+  changeAttempt=false;replacePath=true;await shortcut();await present(input);await query('docs/source','file');await click(result);
+  await wait('原文邻近内容已变',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
+  console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
+}
+verify().then(()=>app.exit(0),error=>{console.error(error.stack || error);app.exit(1);});

@@ -1,0 +1,266 @@
+'use strict';
+
+const fs=require('node:fs');
+const path=require('node:path');
+const net=require('node:net');
+const {spawn,execFile}=require('node:child_process');
+const {stripVTControlCharacters}=require('node:util');
+const {directory,within}=require('./workspace.cjs');
+
+const windows=process.platform==='win32';
+const testName=/^(?:test|check|lint|typecheck|type-check|verify|validate)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
+const serverName=/^(?:dev|start|preview|serve)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
+const nodeTest=/\.test\.(?:cjs|mjs|js)$/i;
+const maxLog=64*1024;
+const keyOf=value=>windows?value.toLowerCase():value;
+const view=({id,label,command})=>({id,label,command});
+
+async function scriptList(root) {
+  const manifest=path.join(root,'package.json');
+  let stat;
+  try {stat=await fs.promises.lstat(manifest);} catch(error) {if(error.code!=='ENOENT') throw error;}
+  if(stat) {
+    if(!within(root,await fs.promises.realpath(manifest))) throw new Error('项目的 package.json 指向文件夹外部。');
+    const actual=await fs.promises.stat(manifest);
+    if(!actual.isFile() || actual.size>2*1024*1024) throw new Error('项目的 package.json 无法读取或超过 2 MiB。');
+    let body;
+    try {body=JSON.parse((await fs.promises.readFile(manifest,'utf8')).replace(/^\uFEFF/,''));}
+    catch {throw new Error('项目的 package.json 不是有效 JSON。');}
+    const items=Object.entries(body?.scripts ?? {}).filter(([name,cmd])=>name.length<=120 && typeof cmd==='string' && cmd.trim());
+    const group=pattern=>items.filter(([name])=>pattern.test(name)).map(([name])=>({
+      id:'npm:'+name,label:name,command:['test','start'].includes(name)?'npm '+name:'npm run '+name,
+      kind:'npm',args:['run',name],
+    }));
+    return {tests:group(testName),servers:group(serverName)};
+  }
+  const files=[];
+  for(const prefix of ['','test','tests']) {
+    const folder=path.join(root,prefix);
+    if(prefix) {
+      try {if(!(await fs.promises.lstat(folder)).isDirectory()) continue;}
+      catch(error) {if(error.code==='ENOENT') continue;throw error;}
+    }
+    for(const entry of await fs.promises.readdir(folder,{withFileTypes:true})) {
+      if(entry.isFile() && nodeTest.test(entry.name)) files.push(prefix?prefix+'/'+entry.name:entry.name);
+    }
+  }
+  if(!files.length) return {tests:[],servers:[]};
+  files.sort();
+  if(files.length>250 || files.join(' ').length>16000) throw new Error('自动发现的测试文件过多，请在项目 package.json 声明测试脚本。');
+  const command='node --test '+files.map(name=>/[\s"']/u.test(name)?JSON.stringify(name):name).join(' ');
+  return {tests:[{id:'node:test',label:'Node 测试',command,kind:'node',args:['--test','--',...files.map(name=>'./'+name)]}],servers:[]};
+}
+
+function file(value) {
+  if(!value || !path.isAbsolute(value)) return null;
+  try {const real=fs.realpathSync(value);return fs.statSync(real).isFile()?real:null;} catch {return null;}
+}
+
+function findRuntime(candidates,root,match=()=>true) {
+  for(const candidate of candidates) {
+    const real=file(candidate);
+    if(real && match(real) && !within(root,real)) return real;
+  }
+  return null;
+}
+
+function runtime(root,entry) {
+  const dirs=[...new Set((process.env.PATH || '').split(path.delimiter).map(item=>item.trim().replace(/^"|"$/g,'')).filter(value=>path.isAbsolute(value)))];
+  const name=windows?'node.exe':'node';
+  const native=findRuntime([!process.versions.electron && process.execPath,process.env.npm_node_execpath,...dirs.map(dir=>path.join(dir,name))],root);
+  const binary=native || process.execPath;
+  const env={...process.env};
+  delete env.NODE_TEST_CONTEXT;
+  if(!native && process.versions.electron) env.ELECTRON_RUN_AS_NODE='1';
+  if(entry.kind==='node') return {binary,args:entry.args,env};
+  const search=[path.dirname(binary),...dirs];
+  const installs=[process.env.npm_execpath,...search.flatMap(dir=>[path.join(dir,'node_modules','npm','bin','npm-cli.js'),
+    path.resolve(dir,'../lib/node_modules/npm/bin/npm-cli.js'),...(!windows?[path.join(dir,'npm')]:[])])];
+  const npm=findRuntime(installs,root,value=>path.basename(value).toLowerCase()==='npm-cli.js');
+  if(!npm) throw new Error('未找到本机 npm，请安装含 npm 的 Node.js 后重新运行。');
+  env.npm_config_update_notifier='false';
+  return {binary,args:[npm,...entry.args],env};
+}
+
+function loopbackURLs(log) {
+  const urls=new Set();
+  for(const match of log.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    try {
+      const url=new URL(match[0].replace(/[),;，。；）]+$/u,''));
+      if(url.username || url.password || !['http:','https:'].includes(url.protocol)) continue;
+      if(url.hostname==='0.0.0.0') url.hostname='127.0.0.1';
+      if(url.hostname==='[::]') url.hostname='[::1]';
+      if(url.hostname!=='localhost' && url.hostname!=='[::1]' && !/^127(?:\.\d{1,3}){3}$/.test(url.hostname)) continue;
+      urls.add(url.href);
+    } catch { /* Partial URL or unrelated terminal output. */ }
+  }
+  return [...urls].slice(-8);
+}
+
+function listening(value) {
+  const url=new URL(value);
+  return new Promise(resolve=>{
+    const socket=net.createConnection({host:url.hostname.replace(/^\[|\]$/g,''),port:Number(url.port || (url.protocol==='https:'?443:80))});
+    const finish=ok=>{socket.destroy();resolve(ok);};
+    socket.setTimeout(500);socket.once('connect',()=>finish(true));socket.once('timeout',()=>finish(false));socket.once('error',()=>finish(false));
+  });
+}
+
+function terminate(child) {
+  if(!child.pid || child.exitCode!==null || child.signalCode!==null) return Promise.resolve();
+  if(!windows) {
+    try {process.kill(-child.pid,'SIGKILL');} catch {try {child.kill('SIGKILL');} catch {}}
+    return Promise.resolve();
+  }
+  const killer=path.join(process.env.SystemRoot || 'C:\\Windows','System32','taskkill.exe');
+  return new Promise(resolve=>execFile(killer,['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000},error=>{
+    if(error && child.exitCode===null && child.signalCode===null) {try {child.kill();} catch {}}
+    resolve();
+  }));
+}
+
+function commandProcess(binary,args,root,env) {
+  if(!windows) return spawn(binary,args,{cwd:root,env,shell:false,detached:true,stdio:['ignore','pipe','pipe']});
+  // main.cjs is bundled in desktop/; direct core imports use desktop/core/.
+  const name='AgentDeck.ProjectJob.exe';
+  const guard=file(path.join(__dirname,'windows-job',name)) || file(path.join(__dirname,'core','windows-job',name));
+  if(!guard) throw new Error('安装包中缺少 Windows 项目进程管理组件。');
+  const child=spawn(guard,[String(process.pid),binary,...args],{cwd:root,env,windowsHide:true,shell:false,stdio:['pipe','pipe','pipe']});
+  child.stdin.on('error',()=>{}); // The guard may have already completed when shutdown closes the pipe.
+  return child;
+}
+
+class ProjectCommands {
+  constructor({onChange=()=>{},testTimeoutMs=5*60*1000}={}) {
+    this.onChange=onChange;this.testTimeoutMs=testTimeoutMs;
+    this.servers=new Map();this.active=new Set();this.aliases=new Map();this.closed=false;
+  }
+  async root(project) {
+    const root=await directory(project);
+    this.aliases.set(keyOf(path.resolve(project)),keyOf(root));
+    return root;
+  }
+  async catalog(project) {
+    const items=await scriptList(await this.root(project));
+    return {tests:items.tests.map(view),servers:items.servers.map(view)};
+  }
+  async entry(root,id,group) {
+    if(typeof id!=='string' || id.length>256) throw new Error('请选择本项目声明的命令。');
+    const entry=(await scriptList(root))[group].find(item=>item.id===id);
+    if(!entry) throw new Error(group==='tests'?'所选测试不在当前项目的测试清单中。':'所选服务不在当前项目的服务清单中。');
+    return entry;
+  }
+  serverState(project) {
+    if(typeof project!=='string' || !path.isAbsolute(project)) return {state:'stopped'};
+    const key=keyOf(path.resolve(project)),job=this.servers.get(this.aliases.get(key) || key);
+    return job?{...job.state}:{project,state:'stopped'};
+  }
+  publish(job) {
+    clearTimeout(job.notification);job.notification=null;
+    if(job.server && this.servers.get(keyOf(job.root))===job) this.onChange(job.root,{...job.state});
+  }
+  scheduleURL(job) {
+    if(job.probeTimer || job.probing || job.state.url || job.ending || job.done || this.closed) return;
+    job.probeTimer=setTimeout(async()=>{
+      job.probeTimer=null;job.probing=true;
+      const candidates=loopbackURLs(job.state.log);
+      try {
+        for(const value of candidates) {
+          if(await listening(value) && !job.ending && !job.done && !this.closed) {job.state.url=value;this.publish(job);break;}
+        }
+      } finally {job.probing=false;}
+      if(candidates.length && !job.state.url && ++job.probes<25) this.scheduleURL(job);
+    },job.probes?400:100);
+    job.probeTimer.unref?.();
+  }
+  launch(root,entry,server,signal) {
+    if(this.closed) throw new Error('验证服务正在关闭。');
+    const {binary,args,env}=runtime(root,entry);
+    const child=commandProcess(binary,args,root,env);
+    const state={project:root,scriptId:entry.id,command:entry.command,state:'running',log:'',startedAt:Date.now(),pid:child.pid};
+    const job={root,child,state,server,done:false,ending:'',probes:0};
+    this.active.add(job);
+    let started,ended,spawnError;
+    job.started=new Promise(resolve=>{started=resolve;});
+    job.finished=new Promise(resolve=>{ended=resolve;});
+    const append=value=>{
+      const chunk=stripVTControlCharacters(value).replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+      const log=state.log+chunk;
+      const prefix='… 已截去较早的输出 …\n';
+      state.log=log.length>maxLog?prefix+log.slice(-(maxLog-prefix.length)):log;
+      if(server) {
+        if(!job.notification) job.notification=setTimeout(()=>this.publish(job),100);
+        if(!state.url) this.scheduleURL(job);
+      }
+    };
+    child.stdout.setEncoding('utf8').on('data',append);
+    child.stderr.setEncoding('utf8').on('data',append);
+    child.once('spawn',()=>{started();if(server)this.publish(job);});
+    child.once('error',error=>{spawnError=error;started();});
+    const abort=()=>{void this.stop(job,'cancel');};
+    if(!server) {
+      job.timer=setTimeout(()=>{void this.stop(job,'timeout');},this.testTimeoutMs);
+      signal?.addEventListener('abort',abort,{once:true});
+    }
+    child.once('close',(code,exitSignal)=>{
+      job.done=true;this.active.delete(job);
+      clearTimeout(job.timer);clearTimeout(job.probeTimer);clearTimeout(job.notification);clearTimeout(job.stopTimer);
+      signal?.removeEventListener('abort',abort);
+      state.exitCode=Number.isInteger(code)?code:null;state.finishedAt=Date.now();
+      if(job.ending==='timeout') {state.state='failed';state.error='测试已超时并停止。';}
+      else if(job.ending) {state.state=server?'stopped':'interrupted';if(!server) state.error='测试已停止。';}
+      else if(spawnError || code!==0) {
+        state.state='failed';state.error=spawnError?.message || (exitSignal?'进程被信号 '+exitSignal+' 终止。':'进程退出码为 '+code+'。');
+      } else state.state=server?'stopped':'passed';
+      delete state.pid;
+      if(server) {delete state.url;this.publish(job);}
+      started();ended({...state});
+    });
+    if(signal?.aborted) abort();
+    return job;
+  }
+  stop(job,reason) {
+    if(!job.done && !job.ending) {
+      job.ending=reason;
+      clearTimeout(job.probeTimer);
+      if(job.server) delete job.state.url;
+      if(windows) {
+        // Keep the guard alive until it has assigned the suspended program and retired the entire job.
+        job.child.stdin.end();
+        job.stopTimer=setTimeout(()=>{if(!job.done) void terminate(job.child);},3500);
+        job.stopTimer.unref?.();
+      } else void terminate(job.child);
+    }
+    return job.finished;
+  }
+  async runTest(project,scriptId,{signal}={}) {
+    const root=await this.root(project),entry=await this.entry(root,scriptId,'tests');
+    if(signal?.aborted) {
+      const stamp=Date.now();
+      return {state:'interrupted',command:entry.command,log:'',exitCode:null,startedAt:stamp,finishedAt:stamp,error:'测试已停止。'};
+    }
+    return this.launch(root,entry,false,signal).finished;
+  }
+  async startServer(project,scriptId) {
+    const root=await this.root(project),entry=await this.entry(root,scriptId,'servers'),key=keyOf(root);
+    const prior=this.servers.get(key);
+    if(prior && !prior.done) {
+      if(prior.state.scriptId!==scriptId || prior.ending) throw new Error('本项目已有服务，请先停止后再启动其他服务。');
+      await prior.started;return {...prior.state};
+    }
+    const job=this.launch(root,entry,true);
+    this.servers.set(key,job);
+    await job.started;return {...job.state};
+  }
+  async stopServer(project) {
+    if(typeof project!=='string' || !path.isAbsolute(project)) return {state:'stopped'};
+    const key=keyOf(path.resolve(project)),job=this.servers.get(this.aliases.get(key) || key);
+    return job?this.stop(job,'user'):this.serverState(project);
+  }
+  async close() {
+    this.closed=true;
+    await Promise.allSettled([...this.active].map(job=>this.stop(job,'close')));
+  }
+}
+
+module.exports={ProjectCommands};

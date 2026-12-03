@@ -1,0 +1,4 @@
+/node_modules/
+/desktop/compiled/
+/desktop/main.cjs
+/release/

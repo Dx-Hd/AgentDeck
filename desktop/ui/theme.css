@@ -1,0 +1,67 @@
+/* Host colors follow the operating system until an appearance is selected. */
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #1e1e1e);
+  --sidebar: light-dark(#f6f6f5, #191919);
+  --raised: light-dark(#ffffff, #282828);
+  --hover: light-dark(#ededeb, #303030);
+  --selected: light-dark(#e5e5e2, #393939);
+  --border: light-dark(#ddddd9, #3e3e3d);
+  --border-subtle: light-dark(#e9e9e6, #323231);
+  --border-strong: light-dark(#c6c6c2, #585856);
+  --text: light-dark(#242423, #f1f1ef);
+  --text-secondary: light-dark(#535451, #c4c4c0);
+  --text-muted: light-dark(#676864, #a5a5a1);
+  --disabled-bg: light-dark(#e4e4e1, #373736);
+  --disabled-text: light-dark(#73736f, #a1a19d);
+  --message-bg: light-dark(#f1f1ef, #2b2b2b);
+  --code-bg: light-dark(#f5f5f3, #252525);
+  --scroll-thumb: light-dark(#c7c7c3, #50504e);
+
+  --accent-graphite: light-dark(#292929, #eeeef0);
+  --accent-blue: light-dark(#245db5, #9dc2ff);
+  --accent-teal: light-dark(#146958, #8dd9bd);
+  --accent-violet: light-dark(#714ba4, #cbaef4);
+  --accent: var(--accent-graphite);
+  --on-accent: light-dark(#ffffff, #181818);
+  --accent-bg: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  --accent-line: color-mix(in srgb, var(--accent) 42%, var(--border));
+  --accent-hover: color-mix(in srgb, var(--accent) 84%, light-dark(black, white));
+  --focus: var(--accent);
+  --focus-glow: color-mix(in srgb, var(--accent) 15%, transparent);
+  accent-color: var(--accent);
+
+  --success: light-dark(#28633e, #92d6a6);
+  --success-bg: light-dark(#e7f3e9, #23332a);
+  --success-line: light-dark(#8bbb95, #4a7e59);
+  --warning: light-dark(#7b521e, #e6bd79);
+  --warning-bg: light-dark(#faf0de, #362f22);
+  --warning-line: light-dark(#d7b57c, #735f38);
+  --danger: light-dark(#9c4138, #f3a69c);
+  --danger-bg: light-dark(#fbece9, #3b2826);
+  --danger-line: light-dark(#d7a29c, #86514c);
+  --info: light-dark(#355f91, #a2c4f4);
+  --info-bg: light-dark(#e8eff8, #253142);
+  --role-violet: light-dark(#72518d, #d0afe6);
+  --role-violet-bg: light-dark(#f1eaf6, #352a40);
+
+  --shadow-small: light-dark(#17171714, #0000002b);
+  --shadow-menu: light-dark(#17171724, #00000061);
+  --shadow-dialog: light-dark(#17171730, #00000073);
+  --scrim: light-dark(#14141433, #00000069);
+  --chat-font-size: 15px;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-accent="blue"] { --accent: var(--accent-blue); }
+:root[data-accent="teal"] { --accent: var(--accent-teal); }
+:root[data-accent="violet"] { --accent: var(--accent-violet); }
+:root[data-font-size="small"] { --chat-font-size: 13px; }
+:root[data-font-size="large"] { --chat-font-size: 17px; }
+
+select option, select optgroup { color: var(--text); background-color: var(--raised); }
+
+/* A project's own styles should see its native system preference. */
+.project-frame { color-scheme: light dark; }
+:root[data-system-theme="light"] .project-frame { color-scheme: light; }
+:root[data-system-theme="dark"] .project-frame { color-scheme: dark; }

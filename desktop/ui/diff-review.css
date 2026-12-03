@@ -1,0 +1,10 @@
+.diff-review-open { display: block; margin-bottom: 4px; }
+.project-patch.project-patch-review .diff-review-line { display: grid; grid-template-columns: 3.3em 3.3em minmax(0,1fr); padding: 0; align-items: stretch; }
+.project-patch-review .diff-review-gutter { padding: 0 3px; color: inherit; font: inherit; text-align: right; border-radius: 0; font-variant-numeric: tabular-nums; user-select: none; }
+.project-patch-review .diff-review-gutter:hover { background: var(--hover); text-decoration: underline; }
+.project-patch-review .diff-review-line-text { padding-left: 8px; }
+.plugin-dialog[data-testid="diff-review-dialog"] { width: min(560px, calc(100vw - 28px)); }
+.diff-review-form { display: grid; gap: 10px; }
+.diff-review-file { min-width: 0; overflow-wrap: anywhere; color: var(--text-secondary); }
+.diff-review-range { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.diff-review-form .diff-review-quote { padding: 8px; margin: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }

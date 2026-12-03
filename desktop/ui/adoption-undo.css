@@ -1,0 +1,7 @@
+.plugin-dialog[data-testid="adoption-undo-dialog"] { width: min(870px, calc(100vw - 28px)); }
+.undo-conflict { padding: 10px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.undo-versions { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 8px; margin-block: 8px; }
+.undo-versions pre { padding: 8px; background: var(--hover); max-height: 165px; white-space: pre-wrap; overflow: auto; }
+.undo-versions span { color: var(--text-secondary); font-size: 12px; }
+.undo-file { display: block; overflow-wrap: anywhere; }
+.undo-manual { display: grid; gap: 6px; margin-block: 8px; }

@@ -1,0 +1,49 @@
+.workflow-capture, .workflow-origin, .workflow-actions button, .workflow-conditions strong, .workflow-insert > div, .workflow-actions {
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.workflow-capture, .workflow-origin { color: var(--text-secondary); font-size: 12px; border-radius: 4px; }
+.workflow-capture:hover, .workflow-origin:hover { color: var(--accent); text-decoration: underline; }
+.run-foot .workflow-capture { margin-left: auto; }
+.run-foot .workflow-capture + .run-inspect { margin-left: 2px; }
+.workflow-editor { width: min(560px,calc(100% - 28px)); }
+.workflow-insert > span, .workflow-step-fields legend, .workflow-condition-fields > label:first-child { font-size: 12px; color: var(--text-secondary); }
+.workflow-insert { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.workflow-insert button { min-height: 25px; padding: 1px 7px; font-size: 11px; }
+.workflow-step-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+.workflow-step-fields legend { margin-bottom: 6px; }
+.workflow-suggestions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; border: 0; padding: 0; font-size: 12px; color: var(--text-secondary); }
+.workflow-suggestions legend { margin-bottom: 5px; }
+.workflow-suggestions label { display: inline-flex; align-items: center; gap: 5px; }
+.workflow-suggestions input { accent-color: var(--accent); }
+.workflow-suggestions small { font-size: 11px; color: var(--text-muted); }
+.workflow-step-fields .field + .field { margin-top: 9px; }
+.workflow-step-fields label small, .workflow-plan li small { margin-left: 8px; font-size: 11px; font-weight: 400; color: var(--text-muted); }
+.workflow-condition-fields { display: grid; gap: 9px; border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.workflow-run-fields, .workflow-values { display: grid; gap: 10px; }
+.workflow-run-fields { margin: 17px 0 12px; }
+.workflow-run-fields .automation-project-field { gap: 6px; }
+.workflow-values output { overflow-wrap: anywhere; color: var(--text-muted); font-size: 12px; }
+.workflow-actions { flex-wrap: wrap; gap: 8px; }
+.workflow-actions button { justify-content: center; }
+.workflow-preview { margin-top: 19px; padding-top: 12px; border-top: 1px solid var(--border); }
+.workflow-preview h4, .workflow-empty h3 { font-size: 14px; font-weight: 600; }
+.workflow-prompt, .workflow-plan li p, .workflow-conditions > span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.workflow-prompt { margin: 8px 0 11px; font-size: 13px; color: var(--text-secondary); line-height: 1.5; }
+.workflow-plan ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.workflow-plan li { display: flex; align-items: flex-start; gap: 8px; }
+.workflow-plan li > div { min-width: 0; }
+.workflow-plan li strong { font-size: 12px; }
+.workflow-plan li p, .workflow-conditions > span { font-size: 12px; line-height: 1.55; color: var(--text-secondary); }
+.workflow-position { display: inline-grid; flex: none; place-items: center; width: 21px; height: 21px; margin-top: 1px; border: 1px solid var(--border); border-radius: 50%; font-size: 10px; color: var(--text-secondary); }
+.workflow-conditions { display: grid; gap: 3px; margin-top: 13px; }
+.workflow-conditions strong { font-size: 12px; color: var(--text); }
+.workflow-detail .workflow-remove { margin-top: 17px; }
+.workflow-empty { border-top: 1px solid var(--border); padding-top: 23px; color: var(--text-secondary); }
+.workflow-empty > .icon { margin-bottom: 7px; }
+.workflow-empty p { max-width: 48ch; margin-top: 5px; color: var(--text-muted); font-size: 13px; line-height: 1.6; }
+.automation-workflow { min-width: 0; border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+.automation-workflow > strong { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.automation-workflow .workflow-values { margin-top: 8px; }
+.workflow-rule-preview { margin: 12px 0 5px; }
+.workflow-rule-preview > summary { color: var(--text-secondary); font-size: 12px; cursor: pointer; }
+@media (max-width: 750px) { .run-foot { flex-wrap: wrap; } }

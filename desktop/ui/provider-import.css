@@ -1,0 +1,10 @@
+.provider-import { margin: 0 0 20px; padding: 16px 0; border-block: 1px solid var(--border); }
+.provider-import-head, .provider-import-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.provider-import-head { justify-content: space-between; gap: 12px; }
+.bundled-provider-actions { margin-top: 12px; }
+.provider-import h2 { margin: 0; font-size: 15px; color: var(--text); }
+.provider-import-head p, .provider-import-result { font-size: 12px; margin-top: 4px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.provider-confirm small, .provider-confirm .dialog-body p { color: var(--text-secondary); }
+.provider-import-details { display: grid; grid-template-columns: max-content 1fr; gap: 7px 14px; margin: 0; font-size: 13px; }
+.provider-import-details dt { color: var(--text-secondary); }
+.provider-import-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }

@@ -1,0 +1,17 @@
+.plugin-dialog[data-testid="project-team-editor"] { width: min(660px, calc(100vw - 28px)); }
+.team-path { overflow-wrap: anywhere; color: var(--text-muted); font-size: 12px; }
+.team-roles { display: grid; gap: 8px; }
+.team-role { border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; }
+.team-role-head { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.team-role-head label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.team-role-head span { flex: 1; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.team-role-head button { margin-left: auto; }
+.team-role-model { margin-top: 8px; display: grid; grid-template-columns: repeat(auto-fit, minmax(134px, 1fr)); gap: 8px; align-items: start; }
+.team-role-model .field { margin: 0; }
+.team-test { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.team-test .field { margin-bottom: 6px; }
+.team-test p, .team-test code { font-size: 12px; overflow-wrap: anywhere; }
+.team-test p:not(.inline-error), .team-test code { color: var(--text-muted); }
+.team-test code { display: block; margin-bottom: 5px; }
+.team-reset { margin-right: auto; }
+.role-page-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }

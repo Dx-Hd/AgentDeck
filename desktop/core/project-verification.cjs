@@ -1,0 +1,171 @@
+'use strict';
+
+const {randomUUID,createHash}=require('node:crypto');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {checkedBrowser}=require('./local-browser.cjs');
+const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {isRequiredTestId}=require('./project-team.cjs');
+
+function requiredTestError(run) {
+  if(!run.requiredTest) return '';
+  const result=run.verifications?.findLast(record=>record.kind==='test' && record.required && record.scriptId===run.requiredTest);
+  if(result?.state==='passed') return '';
+  if(!result || result.state==='running') return '项目必跑测试尚待完成。';
+  if(result.state==='interrupted') return '项目必跑测试已中断。';
+  return '项目必跑测试未通过。'+(result.error || '');
+}
+
+function settleRequiredTest(run) {
+  const receipt=run.deliveryChecks?.at(-1);
+  const deliveryError=acceptanceFor(run) && receipt?.state!=='passed'
+    ? receipt?'交付验收未通过。'+(receipt.detail || ''):'交付验收仍待核对。'
+    : '';
+  run.error=deliveryError || requiredTestError(run);
+  run.state=run.error?'failed':'completed';
+}
+
+async function awaitExisting(job,signal) {
+  const finished=job.catch(()=>{});
+  if(!signal) return finished;
+  if(signal.aborted) return;
+  let abort;
+  const cancelled=new Promise(resolve=>{
+    abort=resolve;
+    signal.addEventListener('abort',abort,{once:true});
+  });
+  try {await Promise.race([finished,cancelled]);} finally {signal.removeEventListener('abort',abort);}
+}
+
+class ProjectVerification {
+  constructor({engine,commands,browser,dataDir}) {
+    this.engine=engine;
+    this.commands=commands;
+    this.browser=browser;
+    this.images=path.join(dataDir,'verification-images');
+    this.active=new Map();
+    this.closing=false;
+  }
+  recover() {
+    for(const thread of this.engine.store.threads.values()) {
+      let changed=false;
+      for(const run of thread.runs) {
+        for(const record of run.verifications || []) {
+          if(record.state!=='running') continue;
+          Object.assign(record,{state:'interrupted',finishedAt:Date.now(),error:'上次验证在取得结果前中断。'});
+          changed=true;
+        }
+        if(run.state==='completed' && run.steps.length && run.steps.every(step=>step.state==='completed') && requiredTestError(run)) {
+          settleRequiredTest(run);
+          changed=true;
+        }
+      }
+      if(changed) this.engine.save(thread);
+    }
+  }
+  async info(project,reference) {
+    const records=reference?.runId?this.engine.resolve(reference).run.verifications || []:[];
+    let available={tests:[],servers:[]},error='';
+    if(project) try {available=await this.commands.catalog(project);} catch(e){error=e.message;}
+    const defaultTest=project?this.engine.store.projectTeam?.(project)?.requiredTest:'';
+    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},records,error};
+  }
+  run(input) {
+    const {thread,run}=this.engine.resolve(input);
+    const kind=input.kind;
+    let spec;
+    if(kind==='browser') spec=checkedBrowser(input);
+    else if(kind==='test' && isRequiredTestId(input.scriptId)) spec={scriptId:input.scriptId};
+    else throw new Error('请选择项目已有的测试或浏览器操作。');
+    return this.begin(thread,run,{kind,...spec});
+  }
+  async validateRequiredTest(project,scriptId) {
+    if(scriptId==null || scriptId==='') return;
+    if(!isRequiredTestId(scriptId)) throw new Error('请选择本项目清单中的必跑测试。');
+    const {tests}=await this.commands.catalog(project);
+    if(!tests.some(item=>item.id===scriptId)) throw new Error('所选必跑测试已不在项目测试清单中。');
+  }
+  async runRequired(thread,run,project,signal) {
+    if(!run.requiredTest) return null;
+    if(project!==thread.project || run.proposalId || run.parallel) throw new Error('必跑测试对应的项目或任务类型无效。');
+    const active=this.active.get(run.id);
+    if(active) await awaitExisting(active.job,signal);
+    if(signal?.aborted) return null;
+    return this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true},signal);
+  }
+  async recheckRequired(reference) {
+    const {thread,run}=this.engine.resolve(reference);
+    if(!run.requiredTest || run.proposalId || run.parallel || !run.steps.length || run.steps.some(step=>step.state!=='completed') ||
+      ['queued','running'].includes(run.state) || this.engine.active.has(run.id)) throw new Error('请等本轮职位完成后，再复测必跑测试。');
+    if(reference.id && !run.verifications?.some(record=>record.id===reference.id && record.required && record.scriptId===run.requiredTest)) {
+      throw new Error('找不到本轮的必跑测试记录。');
+    }
+    if(this.closing || this.engine.closing || this.engine.busyProjects.has(thread.project.toLowerCase())) throw new Error('项目正在执行，请稍后复测。');
+    this.engine.setProjectBusy(thread,true);
+    try {
+      return await this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true},undefined,()=>settleRequiredTest(run));
+    } finally {
+      this.engine.setProjectBusy(thread,false);
+      this.engine.pump();
+    }
+  }
+  begin(thread,run,spec,signal,onComplete) {
+    if(this.closing) throw new Error('工作台正在关闭。');
+    if(this.active.has(run.id)) throw new Error('这轮任务正在验证。');
+    const record={id:randomUUID(),state:'running',startedAt:Date.now(),...spec};
+    if(!run.verifications) run.verifications=[];
+    run.verifications.push(record);
+    const controller=new AbortController();
+    const active={controller,id:record.id};
+    this.active.set(run.id,active);
+    try {this.engine.save(thread);} catch(error) {
+      this.active.delete(run.id);run.verifications.pop();throw error;
+    }
+    const effective=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
+    active.job=this.complete(thread,record,effective,onComplete).finally(()=>this.active.delete(run.id));
+    return active.job;
+  }
+  async complete(thread,record,signal,onComplete) {
+    try {
+      const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal}):await this.browser.run(record,signal);
+      const {image,url,...outcome}=result;
+      if(url) record.finalUrl=url;
+      if(image?.length) {
+        try {
+          await fs.mkdir(this.images,{recursive:true});
+          await fs.writeFile(path.join(this.images,record.id+'.jpg'),image,{flag:'wx'});
+          record.hasImage=true;
+          record.imageSHA256=createHash('sha256').update(image).digest('hex');
+        } catch(e) {record.evidenceError='截图未能保存。'+e.message;}
+      }
+      Object.assign(record,outcome);
+    } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',error:String(e.message || e).slice(0,1600)});}
+    record.finishedAt=record.finishedAt || Date.now();
+    onComplete?.(record);
+    this.engine.save(thread);
+    return record;
+  }
+  cancel(reference) {
+    const {run}=this.engine.resolve(reference),active=this.active.get(run.id);
+    if(!active || active.id!==reference.id) return false;
+    active.controller.abort();
+    return true;
+  }
+  async image(reference) {
+    const {run}=this.engine.resolve(reference);
+    const item=run.verifications?.find(record=>record.id===reference.id && record.hasImage);
+    if(!item || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.id)) throw new Error('找不到这次验证的截图。');
+    const data=await fs.readFile(path.join(this.images,item.id+'.jpg'));
+    if(createHash('sha256').update(data).digest('hex')!==item.imageSHA256) throw new Error('保存的截图已发生变化。');
+    return 'data:image/jpeg;base64,'+data.toString('base64');
+  }
+  async close() {
+    this.closing=true;
+    const jobs=[...this.active.values()];
+    for(const {controller} of jobs) controller.abort();
+    this.browser.close();
+    await Promise.allSettled([this.commands.close(),...jobs.map(item=>item.job)]);
+  }
+}
+
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest};

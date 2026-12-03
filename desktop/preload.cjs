@@ -1,0 +1,81 @@
+'use strict';
+const {contextBridge,ipcRenderer} = require('electron');
+const api={};
+if (process.isMainFrame) {
+  let current=ipcRenderer.sendSync('deck:initialAppearance');
+  api.initialAppearance=current;
+  const apply=()=>{
+    const root=document.documentElement;
+    if (!root || !current) return;
+    root.dataset.theme=current.resolvedTheme;
+    root.dataset.systemTheme=current.systemTheme;
+    root.dataset.accent=current.accent;
+    root.dataset.fontSize=current.fontSize;
+  };
+  if (document.documentElement) apply();
+  else {
+    const firstElement=new MutationObserver(()=>{
+      if (!document.documentElement) return;
+      firstElement.disconnect();
+      apply();
+    });
+    firstElement.observe(document,{childList:true});
+  }
+  function updateAppearance(next) {
+    if (!next) return;
+    if (current && next.resolvedTheme===current.resolvedTheme && next.systemTheme===current.systemTheme &&
+        next.accent===current.accent && next.fontSize===current.fontSize) return;
+    current=next;
+    apply();
+  }
+  ipcRenderer.on('deck:workspace',(_event,frame)=>updateAppearance(frame?.globals?.appearance));
+  ipcRenderer.on('deck:snapshot',(_event,state)=>updateAppearance(state?.appearance));
+}
+for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','visualDiff','visualDiscard','cancel','retry',
+  'chooseDirectory','taskBoard','saveProjectTeam','projectTeamVerification','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
+  'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','transferRunStep','recheckRequiredTest',
+  'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus',
+  'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
+  'automationOverview',
+  'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage',
+  'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
+  'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',
+  'previewPlugin','installPlugin','togglePlugin','removePlugin','resolvePluginCommand','exportPluginExample',
+  'previewProvider','previewBundledProvider','installProvider','removeProvider','exportProviderExample']){
+  api[method]=(...args)=>ipcRenderer.invoke('deck:'+method,...args);
+}
+api.subscribeWorkspace=callback=>{
+  if(typeof callback!=='function') return ()=>{};
+  const listener=(_event,frame)=>callback(frame);
+  ipcRenderer.on('deck:workspace',listener);
+  return ()=>ipcRenderer.removeListener('deck:workspace',listener);
+};
+api.subscribe=callback=>{
+  if(typeof callback!=='function') return ()=>{};
+  let watching=true,loading=false,dirty=false;
+  async function read() {
+    dirty=true;
+    if(loading) return;
+    loading=true;
+    try {
+      while(watching && dirty) {
+        dirty=false;
+        const state=await api.snapshot();
+        if(watching && !dirty) callback(state);
+      }
+    } catch { /* The window can be closed while the compatibility snapshot is in flight. */ }
+    finally {loading=false;}
+  }
+  const unsubscribe=api.subscribeWorkspace(read);
+  const listener=(_event,state)=>callback(state);
+  ipcRenderer.on('deck:snapshot',listener);
+  return ()=>{watching=false;unsubscribe();ipcRenderer.removeListener('deck:snapshot',listener);};
+};
+api.subscribeNavigation=callback=>{
+  if(typeof callback!=='function') return ()=>{};
+  const listener=(_event,page)=>{if(page==='automations') callback(page);};
+  ipcRenderer.on('deck:navigate',listener);
+  return ()=>ipcRenderer.removeListener('deck:navigate',listener);
+};
+contextBridge.exposeInMainWorld('agentDeck',api);
+

@@ -1,0 +1,350 @@
+'use strict';
+
+const path = require('node:path');
+const { openRpc, deferred, printable } = require('./rpc.cjs');
+const { within } = require('./workspace.cjs');
+const { version } = require('../../package.json');
+
+const windowsRuntimeError = /app runtime provisioning service is unavailable|registered core process has no package identity|windows sandbox: setup refresh failed/i;
+
+function clientEnvironment() {
+  if (process.platform !== 'win32') return undefined;
+  // A process launched by this independent client does not have the MSIX core
+  // identity of a parent Codex Desktop window. Other settings and login carry over.
+  const env = { ...process.env };
+  delete env.CODEX_WINDOWS_REGISTERED_CORE;
+  delete env.CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY;
+  return env;
+}
+
+function openCodex(binary, project, signal, handlers = {}) {
+  return openRpc({
+    binary, args: ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'features.hooks=false'],
+    cwd: project, env: clientEnvironment(), signal, ...handlers,
+  });
+}
+
+async function initializeCodex(rpc) {
+  await rpc.request('initialize', { clientInfo: { name: 'agentdeck', title: 'AgentDeck', version }, capabilities: {} });
+  rpc.notify('initialized');
+}
+
+function sessionOptions(role, project) {
+  const config = { sandbox_workspace_write: {
+    writable_roots: [project], network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
+  } };
+  if (role.effort) config.model_reasoning_effort = role.effort;
+  return { cwd: project, sandbox: role.access === 'write' ? 'workspace-write' : 'read-only', approvalPolicy: 'never',
+    config, ...(role.model ? { model: role.model } : {}) };
+}
+
+function verifySession(response, role, project, sessionId) {
+  const { thread, model, reasoningEffort, sandbox } = response;
+  if (!thread?.id || (sessionId && thread.id !== sessionId)) throw new Error('Codex 未返回所请求的会话。');
+  if ((role.model && model !== role.model) || (role.effort && reasoningEffort !== role.effort)) throw new Error('Codex 未采用职位指定的模型或推理档位。');
+  const cwd = response.cwd || thread.cwd;
+  const writable = role.access === 'write';
+  const extraRoot = writable && (sandbox?.writableRoots || []).some(root => !within(project, root));
+  if (!cwd || path.relative(project, cwd) || sandbox?.type !== (writable ? 'workspaceWrite' : 'readOnly') || sandbox.networkAccess || extraRoot ||
+      (writable && (!sandbox.excludeTmpdirEnvVar || !sandbox.excludeSlashTmp))) {
+    throw new Error('Codex 未采用选定的项目目录和职位沙箱，任务已停止。');
+  }
+}
+
+function declineApproval(method) {
+  if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') return { decision: 'decline' };
+  if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' };
+  if (method === 'applyPatchApproval' || method === 'execCommandApproval') return { decision: 'abort' };
+  if (method === 'item/tool/requestUserInput') return { answers: {} };
+  return undefined;
+}
+
+function contextUsageOf(tokenUsage) {
+  // 'total' accumulates every inference, including repeated input. 'last'
+  // also carries the CLI's new context size after native compaction.
+  const used = tokenUsage?.last?.totalTokens;
+  if (!Number.isSafeInteger(used) || used < 0) return undefined;
+  const capacity = tokenUsage.modelContextWindow;
+  return { used, capacity: Number.isSafeInteger(capacity) && capacity > 0 ? capacity : null };
+}
+
+async function listCodexModels({ binary, project, signal }) {
+  const rpc = openCodex(binary, project, signal);
+  try {
+    await initializeCodex(rpc);
+    const models = new Map(), cursors = new Set();
+    let cursor, recommended;
+    do {
+      const page = await rpc.request('model/list', { limit: 100, ...(cursor ? { cursor } : {}) });
+      if (!Array.isArray(page.data)) throw new Error('Codex 未返回有效的模型目录。');
+      for (const option of page.data) {
+        const id = option.model || option.id;
+        if (!id || option.hidden) continue;
+        const efforts = (option.supportedReasoningEfforts || []).map(item => typeof item === 'string' ? item : item.reasoningEffort).filter(Boolean);
+        const entry = { id, label: option.displayName || id, efforts: [...new Set(efforts)] };
+        if (option.defaultReasoningEffort) entry.defaultEffort = option.defaultReasoningEffort;
+        models.set(id, entry);
+        if (option.isDefault) recommended = entry;
+      }
+      cursor = page.nextCursor;
+      if (cursor && cursors.has(cursor)) throw new Error('Codex 模型目录返回了重复的分页标记。');
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    // An ephemeral thread resolves the effective project defaults without
+    // exposing the user's global config or sending a turn to a model.
+    const thread = await rpc.request('thread/start', { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true });
+    const defaultModel = thread.model || recommended?.id || '';
+    const defaultEffort = thread.reasoningEffort || models.get(defaultModel)?.defaultEffort || '';
+    if (defaultModel && !models.has(defaultModel)) models.set(defaultModel, { id: defaultModel, label: defaultModel, efforts: defaultEffort ? [defaultEffort] : [], ...(defaultEffort ? { defaultEffort } : {}) });
+    if (!models.size) throw new Error('Codex 当前账户未返回可选模型。');
+    return { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+  } finally { await rpc.close(); }
+}
+
+async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady }) {
+  const writable = role.access === 'write';
+  const turnSandbox = writable
+    ? { type: 'workspaceWrite', writableRoots: [project], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
+    : { type: 'readOnly', networkAccess: false };
+  const completed = deferred();
+  const messages = new Map();
+  const files = new Set();
+  const seenTools = new Set();
+  const runtimeErrorsByItem = new Map();
+  let sandboxFailure = '', successfulTool = false;
+  let threadId, turnId, model, effort, contextUsage, diff = '', lastError = '', awaitingTurn = false;
+  let turnFinished=false;
+
+  function recordItem(item) {
+    if (item && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall'].includes(item.type) && !seenTools.has(item.id)) {
+      seenTools.add(item.id);
+      const rawParts = item.result?.content || item.contentItems;
+      const resultText = Array.isArray(rawParts) ? rawParts.map(part => part?.text || '').join(' ') : '';
+      const diagnostic = [item.aggregatedOutput, item.error?.message, resultText, runtimeErrorsByItem.get(item.id)].filter(Boolean).join(' ');
+      const successful = item.status === 'completed' && (item.exitCode == null || item.exitCode === 0) && item.success !== false && !item.error && !item.result?.isError;
+      if (!successful && windowsRuntimeError.test(diagnostic)) {
+        sandboxFailure = diagnostic.match(windowsRuntimeError)[0];
+        successfulTool = false;
+      } else if (successful) successfulTool = true;
+    }
+    if (item?.type === 'agentMessage' && typeof item.text === 'string') {
+      messages.set(item.id, { text: item.text, phase: item.phase });
+      if (item.text) onUpdate({ text: item.text });
+    } else if (item?.type === 'fileChange' && item.status === 'completed') {
+      for (const change of item.changes || []) {
+        if (typeof change.path !== 'string') continue;
+        const dest = path.resolve(project, change.path);
+        if (within(project, dest)) files.add(path.relative(project, dest).split(path.sep).join('/'));
+      }
+      if (files.size) onUpdate({ files: [...files] });
+    }
+  }
+
+  function onNotify(method, params) {
+    if (!awaitingTurn || params.threadId !== threadId) return;
+    const eventTurn = params.turnId || params.turn?.id;
+    if (turnId && eventTurn && eventTurn !== turnId) return;
+    if (method === 'turn/started') { turnId = params.turn?.id; return; }
+    if (method === 'thread/tokenUsage/updated') {
+      // Resuming a thread replays usage from the previous turn, sometimes
+      // after turn/start has been requested but before its turn actually starts.
+      if (!turnId || params.turnId !== turnId) return;
+      const usage = contextUsageOf(params.tokenUsage);
+      if (usage) { contextUsage = usage; onUpdate({ contextUsage }); }
+      return;
+    }
+    if (method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel) {
+      model = params.toModel;
+      effort = params.reasoningEffort || '';
+      onUpdate({ model, effort, detail: `Codex 已将本次请求转交给 ${model}。` });
+      return;
+    }
+    if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+      const part = messages.get(params.itemId) || { text: '' };
+      part.text += params.delta;
+      messages.set(params.itemId, part);
+      onUpdate({ text: part.text });
+    } else if (method === 'item/started' && params.item?.type === 'agentMessage') {
+      messages.set(params.item.id, { text: params.item.text || '', phase: params.item.phase });
+    } else if (method === 'item/started' && params.item?.type === 'commandExecution') {
+      onUpdate({ detail: 'Codex 正在项目沙箱中运行命令。' });
+    } else if (method === 'item/commandExecution/outputDelta' && windowsRuntimeError.test(params.delta || '')) {
+      runtimeErrorsByItem.set(params.itemId, params.delta.match(windowsRuntimeError)[0]);
+    } else if (method === 'item/completed') {
+      recordItem(params.item);
+    } else if (method === 'turn/diff/updated' && typeof params.diff === 'string') {
+      diff = params.diff;
+      onUpdate({ diff });
+    } else if (method === 'error') {
+      lastError = printable(params.error?.message);
+      if (windowsRuntimeError.test(lastError)) { sandboxFailure = lastError.match(windowsRuntimeError)[0]; successfulTool = false; }
+      if (lastError) onUpdate({ detail: lastError });
+    } else if (method === 'turn/completed') {
+      turnFinished=true;
+      const current = params.turn;
+      if (current?.status !== 'completed') {
+        completed.reject(new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`));
+        return;
+      }
+      for (const item of current.items || []) recordItem(item);
+      const ordered = [...messages.values()].filter(entry => entry.text.trim());
+      const answer = ordered.filter(entry => entry.phase === 'final_answer').at(-1) || ordered.filter(entry => !entry.phase).at(-1);
+      const issue = sandboxFailure || answer?.text.match(windowsRuntimeError)?.[0];
+      if (issue && !successfulTool && !files.size) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
+      else if (!answer) completed.reject(new Error('Codex 已结束，但未返回最终答复。'));
+      else completed.resolve({ text: answer.text, sessionId: threadId, model, effort, files: [...files], diff,
+        ...(contextUsage ? { contextUsage } : {}) });
+    }
+  }
+
+  const rpc = openCodex(binary, project, signal, {
+    onNotify, onRequest: declineApproval, onLifecycle,
+    onCancel(client) { if (threadId && turnId) client.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); },
+  });
+
+  let deadline;
+  try {
+    await initializeCodex(rpc);
+    const options = sessionOptions(role, project);
+    let requestedSession = sessionId;
+    let thread;
+    if (requestedSession) {
+      try {
+        thread = await rpc.request('thread/resume', { ...options, threadId: requestedSession });
+      } catch (error) {
+        // A disconnected reader can leave the old session unavailable. This
+        // step already carries the original task and its upstream deliveries.
+        if (writable || !/already has an active writer|thread (?:not found|.* does not exist)|no rollout found/i.test(error.message)) throw error;
+        requestedSession = undefined;
+        onUpdate({ detail: '原会话不可用，正在用新的只读会话接收已有交付。' });
+      }
+    }
+    if (!thread) thread = await rpc.request('thread/start', options);
+    threadId = thread.thread?.id;
+    model = thread.model;
+    effort = thread.reasoningEffort || '';
+    verifySession(thread, role, project, requestedSession);
+    onUpdate({ sessionId: threadId, model, effort, detail: 'Codex 已连接。' });
+    awaitingTurn = true;
+    const turn = await rpc.request('turn/start', {
+      threadId, input: [{ type: 'text', text: prompt }], cwd: project, sandboxPolicy: turnSandbox, approvalPolicy: 'never',
+      ...(role.model ? { model } : {}), ...(role.effort ? { effort } : {}), ...(schema ? { outputSchema: schema } : {}),
+    }, 90_000);
+    if (!turn.turn?.id || (turnId && turnId !== turn.turn.id)) throw new Error('Codex 返回了不匹配的任务编号。');
+    turnId = turn.turn.id;
+    if(!turnFinished && !signal?.aborted) onSteerReady?.(async text=>{
+      if(turnFinished || signal?.aborted) throw new Error('当前 Codex 回合已结束。');
+      const expectedTurnId=turnId;
+      let result;
+      try { result=await rpc.request('turn/steer',{threadId,expectedTurnId,input:[{type:'text',text}]},12000); }
+      catch(error) {
+        if(error.code===-32601) {onSteerReady?.(null);throw new Error('当前 Codex CLI 版本未提供即时补充。');}
+        throw error;
+      }
+      if(result?.turnId!==expectedTurnId) throw new Error('Codex 未确认当前回合收到补充。');
+    });
+    deadline = setTimeout(() => completed.reject(new Error('等待 Codex 完成超过 30 分钟。')), 30 * 60_000);
+    return await Promise.race([completed.promise, rpc.stopped]);
+  } finally {
+    onSteerReady?.(null);
+    clearTimeout(deadline);
+    if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => {});
+    await rpc.close();
+  }
+}
+
+// Open the specific stored thread only. Unlike an ordinary read-only job,
+// context operations cannot substitute a new session when one is unavailable.
+async function withExistingSession({ binary, project, sessionId, role, signal }, { replayUsage, timeoutMs, ...handlers }, perform) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('这个步骤尚无 Codex 会话。');
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const rpc = openCodex(binary, project, bounded, { onRequest: declineApproval, ...handlers });
+  let attached = false;
+  try {
+    await initializeCodex(rpc);
+    // Check the existing project before resume, since resume accepts a new cwd.
+    const { thread } = await rpc.request('thread/read', { threadId: sessionId, includeTurns: false });
+    if (thread?.id !== sessionId || !thread.cwd || path.relative(project, thread.cwd)) throw new Error('Codex 会话与该步骤的工作目录不匹配。');
+    if (thread.status?.type === 'active') throw new Error('这个 Codex 会话仍在执行，请稍后再试。');
+    // Codex emits the persisted usage snapshot only when it hydrates history.
+    const response = await rpc.request('thread/resume', { ...sessionOptions(role, project), threadId: sessionId, excludeTurns: !replayUsage });
+    attached = response.thread?.id === sessionId;
+    verifySession(response, role, project, sessionId);
+    if (response.thread.status?.type === 'active') throw new Error('这个 Codex 会话仍在执行，请稍后再试。');
+    return await perform(rpc);
+  } catch (error) {
+    if (deadline.aborted && !signal?.aborted) throw new Error('等待 Codex 处理上下文超时，请重新读取会话确认状态。');
+    throw error;
+  } finally {
+    if (attached && !bounded.aborted) await rpc.request('thread/unsubscribe', { threadId: sessionId }, 1500).catch(() => {});
+    await rpc.close();
+  }
+}
+
+async function readCodexContext(options) {
+  const received = deferred();
+  let contextUsage;
+  function onNotify(method, params) {
+    if (method !== 'thread/tokenUsage/updated' || params.threadId !== options.sessionId) return;
+    const usage = contextUsageOf(params.tokenUsage);
+    if (usage) { contextUsage = usage; received.resolve(); }
+  }
+  // Reading usage should not change a historical session's model or effort.
+  const readOptions = { ...options, role: { access: options.role.access } };
+  return withExistingSession(readOptions, { onNotify, replayUsage: true, timeoutMs: 30_000 }, async rpc => {
+    if (!contextUsage) {
+      let timer;
+      try {
+        const empty = new Promise(resolve => { timer = setTimeout(resolve, 1800); });
+        await Promise.race([received.promise, rpc.stopped, empty]);
+      } finally { clearTimeout(timer); }
+    }
+    return { canCompact: true, ...(contextUsage ? { contextUsage } : {}) };
+  });
+}
+
+async function compactCodex(options) {
+  const { sessionId, onUpdate } = options;
+  const completed = deferred();
+  let listening = false, turnId, contextUsage, compacted = false;
+  function onNotify(method, params) {
+    if (!listening || params.threadId !== sessionId) return;
+    const eventTurn = params.turnId || params.turn?.id;
+    if (!eventTurn || (turnId && eventTurn !== turnId)) return;
+    const compactionItem = params.item?.type === 'contextCompaction';
+    const completedWithItem = method === 'turn/completed' && params.turn?.items?.some(item => item.type === 'contextCompaction');
+    if (!turnId) {
+      if (method === 'turn/started' || ((method === 'item/started' || method === 'item/completed') && compactionItem) ||
+          method === 'thread/compacted' || completedWithItem) turnId = eventTurn;
+      else return; // Ignore old usage replayed by thread/resume.
+    }
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = contextUsageOf(params.tokenUsage);
+      if (usage) contextUsage = usage;
+    } else if ((method === 'item/completed' && compactionItem) || method === 'thread/compacted') {
+      compacted = true;
+    } else if (method === 'error' && params.willRetry === false) {
+      completed.reject(new Error(printable(params.error?.message) || 'Codex 压缩失败。'));
+    } else if (method === 'turn/completed') {
+      if (params.turn?.status !== 'completed') completed.reject(new Error(printable(params.turn?.error?.message) || 'Codex 压缩回合未完成。'));
+      else if (!compacted && !completedWithItem) completed.reject(new Error('Codex 已结束回合，但没有确认完成上下文压缩。'));
+      else completed.resolve();
+    }
+  }
+  function onCancel(client) {
+    if (turnId) client.request('turn/interrupt', { threadId: sessionId, turnId }, 3000).catch(() => {});
+  }
+  return withExistingSession(options, { onNotify, onCancel, timeoutMs: 180_000 }, async rpc => {
+    listening = true;
+    await rpc.request('thread/compact/start', { threadId: sessionId });
+    await Promise.race([completed.promise, rpc.stopped]);
+    if (contextUsage) onUpdate?.({ contextUsage });
+    return contextUsage ? { contextUsage } : {};
+  }).catch(error => {
+    if (listening) error.contextUncertain = true;
+    throw error;
+  });
+}
+
+module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex };
