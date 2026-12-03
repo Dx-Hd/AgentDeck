@@ -83,15 +83,27 @@ export function EmptyNote({icon,title,children}) {
   return <div className="empty-note"><span className="note-icon"><Icon name={icon}/></span><div><strong>{title}</strong>{children && <p>{children}</p>}</div></div>;
 }
 
+const windowsTarget = character => {
+  const segment = String.raw`${character}+(?<! )`;
+  const prefix = String.raw`(?:[a-z]:[\\/]|\\\\${segment}[\\/]${segment}[\\/])`;
+  return String.raw`${prefix}(?:${segment}[\\/])*${segment}(?::[0-9]+)?`;
+};
+const windowsAngleTarget = windowsTarget(String.raw`[^\\/:<>"|?*\x00-\x1f]`);
+const windowsBareTarget = windowsTarget(String.raw`[^\\/:<>"|?*\s()]`);
+const fileTarget = String.raw`<file:\/\/[^>\n]+>|file:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+?|<${windowsAngleTarget}>|${windowsBareTarget}`;
+const inlinePieces = new RegExp(String.raw`(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:${fileTarget})\))`, 'gi');
+
 function Inline({text}) {
   // Small display-only subset. File paths and text returned by CLIs stay inert.
-  const pieces = String(text).split(/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:<file:\/\/[^>\n]+>|file:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+?)\))/gi);
+  const pieces = String(text).split(inlinePieces);
   return pieces.map((s,i)=>{
     if (s.charCodeAt(0)===96 && s.charCodeAt(s.length-1)===96) return <code key={i}>{s.slice(1,-1)}</code>;
     if (s.startsWith('**') && s.endsWith('**')) return <strong key={i}><Inline text={s.slice(2,-2)}/></strong>;
     if (i%2===1 && s.startsWith('[')) {
-      const match=/^\[([^\]\n]+)\]\(<?(file:\/\/.+?)>?\)$/i.exec(s);
-      if (match) return <span key={i} className="inline-file" title={match[2]}><Icon name="file" size={13}/>{match[1]}</span>;
+      const labelEnd = s.indexOf('](');
+      const target = s.slice(labelEnd + 2, -1);
+      const title = target.startsWith('<') ? target.slice(1, -1) : target;
+      return <span key={i} className="inline-file" title={title}><Icon name="file" size={13}/>{s.slice(1,labelEnd)}</span>;
     }
     return s;
   });
