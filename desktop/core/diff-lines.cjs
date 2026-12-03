@@ -3,6 +3,7 @@
 const maxReviewLines=50;
 const maxReviewQuote=6500;
 const maxReviewNote=3000;
+const unlabeledDiffFile='未标注文件的差异';
 
 function hunkHeader(line,index) {
   const git=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/.exec(line);
@@ -69,7 +70,7 @@ function stepChanges(step,project) {
   let block=[],name='',hadPair=false;
   const flush=()=>{
     if(block.some(line=>line.trim())) {
-      const label=name || (files.size===1?[...files.keys()][0]:'未标注文件的差异');
+      const label=name || (files.size===1?[...files.keys()][0]:unlabeledDiffFile);
       // Preserve trailing spaces on changed lines for an exact selection.
       while(block.at(-1)==='') block.pop();
       remember(label).push(block.join('\n'));
@@ -123,4 +124,4 @@ function linesInRange(rows,{hunk,side,startLine,endLine}) {
   return selected.length===endLine-startLine+1?selected:null;
 }
 
-module.exports={diffRows,stepChanges,validReviewFile,linesInRange,maxReviewNote,maxReviewLines};
+module.exports={diffRows,stepChanges,unlabeledDiffFile,validReviewFile,linesInRange,maxReviewNote,maxReviewLines};

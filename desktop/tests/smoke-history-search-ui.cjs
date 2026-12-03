@@ -67,6 +67,25 @@ try {
     member('browser-work','开发工程师','已完成商城改动'),
     member('browser-close','项目经理','网页预览尚未实测',{kind:'summary'}),
   ]);
+  const filePatch=(file,before,after)=>['--- a/'+file,'+++ b/'+file,'@@ -1 +1 @@','-'+before,'+'+after].join('\n');
+  const notes='docs/search-notes.md';
+  store.save({id:'team-diffs',title:'team-diffs',project,createdAt:now-100,updatedAt:now-2,runs:[
+    {id:'team-diffs-early',prompt:'首轮商城改动',state:'completed',createdAt:now-100,finishedAt:now-50,steps:[
+      member('diff-first','开发工程师','首次开发',{kind:'work',access:'write',finishedAt:now-70,
+        diff:filePatch('search.js','原版搜索','首轮初稿')}),
+      member('diff-revision','开发工程师','完成首轮修订',{kind:'work',access:'write',finishedAt:now-60,
+        files:['search.js',notes,'docs/example.md','docs/extra.md','logo.png','path-only.txt'],
+        diff:[filePatch('search.js','首轮初稿','首轮定稿'),filePatch(notes,'原版说明','首轮说明'),
+          filePatch('docs/example.md','原版示例','首轮示例'),filePatch('docs/extra.md','原版补充','首轮补充'),
+          'diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ'].join('\n')}),
+      member('diff-close-early','项目经理','首轮交付',{kind:'summary',access:'read'}),
+    ],verifications:[{id:'diff-early-test',kind:'test',state:'passed',command:'npm test',startedAt:now-59,finishedAt:now-55,log:'首轮测试记录'}]},
+    {id:'team-diffs-late',prompt:'第二轮商城改动',state:'completed',createdAt:now-30,finishedAt:now-2,steps:[
+      member('diff-work-late','开发工程师','完成第二轮',{kind:'work',access:'write',finishedAt:now-10,
+        diff:filePatch('search.js','首轮定稿','第二轮定稿')}),
+      member('diff-close-late','项目经理','第二轮交付',{kind:'summary',access:'read'}),
+    ]},
+  ]});
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
@@ -182,6 +201,39 @@ async function verify() {
   assert.match(await read('view-proposal-team-visual'),/待你采纳/);
   assert.equal(await read('final-result-team-visual','tagName'),undefined);
   assert.equal(await read('collaboration-process-team-visual','tagName'),undefined);
+  const earlyDiff='team-diffs-early',lateDiff='team-diffs-late',diffLink=(run,file)=>'open-file-diff-'+run+'-'+file;
+  await click('thread-team-diffs');
+  await present('final-result-'+lateDiff);
+  await present(diffLink(lateDiff,'search.js'));
+  assert.equal(await dom(id=>document.querySelector('[data-testid="final-result-'+id+'"] .run-result-changes details').open,earlyDiff),false);
+  for(const file of ['logo.png','path-only.txt']) assert.equal(await read(diffLink(earlyDiff,file),'tagName'),undefined);
+  const earlySearch=diffLink(earlyDiff,'search.js');
+  await click(earlySearch);
+  await present('diff-content');
+  assert.equal(await read('diff-run','value'),earlyDiff);
+  assert.equal(await read('diff-step','value'),'diff-revision');
+  assert.equal(await read('diff-file','value'),'search.js');
+  assert.match(await read('diff-content'),/\+首轮定稿/);
+  assert.doesNotMatch(await read('diff-content'),/\+首轮初稿|第二轮定稿/);
+  await click(diffLink(earlyDiff,'docs/search-notes.md'));
+  await wait('同一步骤切换到另一文件',async()=>(await read('diff-file','value'))==='docs/search-notes.md');
+  assert.equal(await read('diff-run','value'),earlyDiff);
+  assert.equal(await read('diff-step','value'),'diff-revision');
+  assert.match(await read('diff-content'),/\+首轮说明/);
+  await dom(id=>document.querySelector('[data-testid="final-result-'+id+'"] .run-result-changes summary').click(),earlyDiff);
+  await click(diffLink(earlyDiff,'docs/extra.md'));
+  await wait('折叠内的文件可定位',async()=>(await read('diff-file','value'))==='docs/extra.md');
+  await click(earlySearch);
+  await wait('回到首轮搜索文件',async()=>(await read('diff-file','value'))==='search.js');
+  await type('diff-step','diff-first');
+  await wait('仍可查看首轮先前步骤',async()=>/\+首轮初稿/.test(await read('diff-content')));
+  await click(earlySearch);
+  await wait('再次点击同一入口恢复指定步骤',async()=>(await read('diff-step','value'))==='diff-revision');
+  await click('open-verification-'+earlyDiff);
+  await wait('打开首轮验证记录',()=>dom(()=>
+    document.querySelector('[data-testid="verification-details-diff-early-test"]')?.getAttribute('aria-expanded')==='true'));
+  assert.equal(await read('verification-run','value'),earlyDiff);
+  assert.match(await read('verification-record-diff-early-test'),/首轮测试记录/);
   const browserRun='team-browser',browserLink='open-verification-'+browserRun;
   const originalReply='reply-browser-close';
   await switchTo(browserRun);
@@ -273,6 +325,7 @@ async function verify() {
   } finally {server.close();}
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
   console.log('PASS 后续 Chromium 验证出现在最终交付旁，保留模型原话，并直达最新验证记录。');
+  console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
 }

@@ -521,6 +521,12 @@ function App() {
     document.getElementById('task-prompt')?.focus();
   }
   function inspect(run,step) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step,panel:'run'});setRailOpen(true);}
+  function showFileDiff(run,step,file) {
+    setSearchFocus(null);
+    setVisualFocus(null);
+    setInspected(previous=>({run,step,file,panel:'diff',diffRevision:(previous.diffRevision || 0)+1}));
+    setRailOpen(true);
+  }
   function showVerification(run,recordId) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId});setRailOpen(true);}
   function showGitDelivery(run) {setVisualFocus(null);setInspected({run,step:null,panel:'git'});setRailOpen(true);}
   function showParallel(run,step=null,recordId) {setVisualFocus(null);setInspected({run,step,panel:'parallel',recordId});setRailOpen(true);}
@@ -659,7 +665,7 @@ function App() {
           {(historyError || historyView.missing) && <button type="button" className="subtle small-button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button>}
         </div>:onChat?<div className={'chat-workspace'+(emptyChat?' is-empty':'')}>
         {historyError && <div className="notice error" role="alert"><span>{historyError}</span><button type="button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button></div>}
-        <Transcript thread={thread} visible={!settingsOpen} onInspect={inspect} onVisual={openVisual} onSource={openSource} onCapture={captureWorkflow} onArtifact={openArtifact} onRecheck={recheckDelivery} onRemediate={remediateDelivery} onVerification={showVerification} onParallel={showParallel} onRetry={retry} onReuseSupplement={reuseSupplement}
+        <Transcript thread={thread} visible={!settingsOpen} onInspect={inspect} onVisual={openVisual} onSource={openSource} onCapture={captureWorkflow} onArtifact={openArtifact} onRecheck={recheckDelivery} onRemediate={remediateDelivery} onVerification={showVerification} onFileDiff={showFileDiff} onParallel={showParallel} onRetry={retry} onReuseSupplement={reuseSupplement}
           onReviseSupplement={api?.reviseRunSupplement?reviseSupplement:undefined} onSendQueuedSupplement={api?.sendQueuedSupplement?sendQueuedSupplement:undefined}
           canTransfer={Boolean(api?.transferRunStep)} onGitDelivery={api?.gitDeliveryPreview?showGitDelivery:undefined} pending={pending.size>0 || contextBusy}/>
         {draft.pluginCommands?.length>0 && <div className="draft-command-refs" aria-label="草稿引用的插件">{draft.pluginCommands.map(ref=><button key={ref.pluginId+'/'+ref.commandId} type="button" title={'移除来源标记，保留草稿文字 · '+ref.name} onClick={()=>updateDraft(old=>({...old,pluginCommands:old.pluginCommands.filter(item=>item!==ref)}))}><Icon name="stack" size={13}/>{ref.name}<Icon name="close" size={12}/></button>)}</div>}

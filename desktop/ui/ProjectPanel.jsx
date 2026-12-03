@@ -39,7 +39,7 @@ function RunChanges({run,project,initialStep,initialFile,showSteps=true,onReview
   </>;
 }
 
-function DiffPane({thread,project,runId,stepId,onReview}) {
+function DiffPane({thread,project,runId,stepId,file,onReview}) {
   const runs=thread?.runs || [];
   const [choice,setChoice]=useState(runId || '');
   const run=runs.find(r=>r.id===choice) || runs.at(-1);
@@ -48,7 +48,8 @@ function DiffPane({thread,project,runId,stepId,onReview}) {
     {runs.length>1 && <label className="project-select project-run-choice"><span>任务</span><select data-testid="diff-run" value={run.id} onChange={e=>setChoice(e.target.value)}>
       {runs.map((item,i)=><option key={item.id} value={item.id}>{i+1} · {item.prompt || '任务'}</option>)}
     </select></label>}
-    <RunChanges key={run.id+'|'+(stepId || '')} run={run} project={project} initialStep={run.id===runId?stepId:null} onReview={onReview}/>
+    <RunChanges key={run.id+'|'+(stepId || '')} run={run} project={project} initialStep={run.id===runId?stepId:null}
+      initialFile={run.id===runId?file:null} onReview={onReview}/>
   </div>;
 }
 
@@ -126,7 +127,8 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
       {(verificationOpened || tab==='verification') && <div className="project-verification-slot" hidden={tab!=='verification'}><VerificationPane key={scope} project={project} thread={thread} runId={runId} request={inspectRequest} visible={tab==='verification'}/></div>}
       {previewOpened && <div className="project-preview-slot" hidden={tab!=='preview'}><VisualPreview key={scope} project={project} thread={thread} roles={roles} visible={tab==='preview'} visualFocus={visualFocus} onVisualSubmit={onVisualSubmit} onVisualAccept={onVisualAccept} onVisualDiscard={onVisualDiscard} onRetry={onRetry} onDiff={(id,file)=>{setVisualDiff({id,file});setTab('diff');}}/></div>}
       {tab==='diff' && (visualDiff?<VisualChanges key={scope+'|'+visualDiff.id} thread={thread} choice={visualDiff} project={project} onBack={()=>selectTab('preview')} onReview={onReview}/>:
-        <DiffPane key={scope+'|'+runId} project={project} thread={thread} runId={runId} stepId={stepId} onReview={onReview}/>)}
+        <DiffPane key={scope+'|'+runId+'|'+(inspectRequest?.diffRevision || 0)} project={project} thread={thread}
+          runId={runId} stepId={stepId} file={inspectRequest?.file} onReview={onReview}/>)}
       {tab==='git' && <GitDelivery key={scope+'|'+deliveryRun?.id} thread={thread} threadId={thread?.id} runId={deliveryRun?.id} run={deliveryRun} onOpenVerification={onOpenVerification}/>}
     </div>
   </section>;

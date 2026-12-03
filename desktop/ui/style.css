@@ -158,6 +158,12 @@ h1, h2, h3, h4, p { margin: 0; }
 .run-priority > h3, .run-result-heading > h3 { font-size: 12px; color: var(--text-secondary); }
 .run-result-heading { display: flex; align-items: center; gap: 12px; }
 .run-result-heading > h3 { margin: 0; }
+.run-result-changes { margin: 4px 0 0 34px; }
+.run-result-files { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.run-result-files button { min-width: 0; max-width: min(180px, 100%); }
+.run-result-files svg { flex-shrink: 0; }
+.run-result-files span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-result-changes .text-fold { padding-top: 2px; }
 .run-priority > .workflow-capture { margin: 8px 0 8px 34px; }
 .collaboration-process > summary { margin-left: 34px; }
 .user-message { display: flex; align-items: flex-end; flex-direction: column; margin: 0 0 22px; }

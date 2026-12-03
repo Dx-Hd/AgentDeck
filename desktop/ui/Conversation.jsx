@@ -1,4 +1,4 @@
-import React, {useContext,useLayoutEffect, useRef, useState} from 'react';
+import React, {useContext,useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Avatar, EmptyNote, Icon, Mark, RichText, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
 import {effortName} from './ModelChoices.jsx';
 import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
@@ -7,6 +7,7 @@ import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
+import {diffRows,stepChanges,unlabeledDiffFile} from '../core/diff-lines.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -198,7 +199,36 @@ function collaborationView(run,steps) {
   return {result};
 }
 
-export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,pending,visible=true}) {
+function FinalChanges({run,project,onOpen}) {
+  const files=useMemo(()=>{
+    const latest=new Map();
+    for(const step of run.steps) {
+      if(step.access!=='write' || !step.id || !step.diff) continue;
+      for(const [file,patches] of stepChanges(step,project)) {
+        if(file===unlabeledDiffFile || !patches.some(patch=>diffRows(patch).some(row=>
+          row.hunk!==undefined && /^[+-]/.test(row.line)))) continue;
+        const previousFinish=latest.get(file)?.finishedAt;
+        if(Number.isFinite(previousFinish) && Number.isFinite(step.finishedAt) && previousFinish>step.finishedAt) continue;
+        latest.set(file,step);
+      }
+    }
+    return [...latest];
+  },[run.steps,project]);
+  if(!files.length) return null;
+  const limit=3;
+  const button=([file,step])=><button key={file} type="button" className="workflow-capture"
+    title={file} aria-label={'查看 '+file+' 的差异'} data-testid={'open-file-diff-'+run.id+'-'+file}
+    onClick={()=>onOpen(run.id,step.id,file)}><Icon name="file" size={13}/><span>{file.split('/').at(-1)}</span></button>;
+  return <div className="run-result-changes" role="group" aria-label="本轮文件改动">
+    <div className="run-result-files">{files.slice(0,limit).map(button)}</div>
+    {files.length>limit && <details className="text-fold">
+      <summary>查看全部改动（{files.length}）</summary>
+      <div className="run-result-files">{files.slice(limit).map(button)}</div>
+    </details>}
+  </div>;
+}
+
+export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
@@ -287,6 +317,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             <h3>最终交付</h3>
             {finalVerification && verificationLink(verification,verification.id,verificationKind)}
           </div>
+          <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
           {reply(result)}
         </div>}
         {issues && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
