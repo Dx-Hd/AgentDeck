@@ -11,6 +11,7 @@ const {Engine}=require('../core/engine.cjs');
 const {Workflows}=require('../core/workflows.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
+const transport=require('../core/rpc.cjs');
 
 const fallback={provider:'antigravity',model:'backup',effort:'low'};
 const catalog={defaultModel:'backup',models:[{id:'backup',efforts:['low']},{id:'another',efforts:[]}]};
@@ -45,12 +46,223 @@ function gate() {
   return {promise,resolve};
 }
 
+const replyWait=30*60_000;
+const timeoutCli=String.raw`
+  const [provider,mode]=process.argv.slice(1);
+  const send=data=>process.stdout.write(JSON.stringify(data)+'\n');
+  const assert=require('node:assert/strict');
+  require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+    const {id,method,params,result,error}=JSON.parse(line);
+    const codex=(method,params)=>send({method,params:{threadId:'fixture-thread',turnId:'fixture-turn',...params}});
+    if(!method) {
+      if(id==='approval') {
+        assert.deepEqual(result,mode==='approval-permissions'?{permissions:{},scope:'turn'}:{decision:'decline'});
+        codex('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:1}}});
+      }
+      if(id==='read-file') {
+        assert.equal(error.code,-32000);
+        assert.match(error.message,mode==='read-outside'?/文件位于项目目录以外/:/ENOENT/);
+        send({method:'session/update',params:{sessionId:'fixture-session',update:{sessionUpdate:'usage_update',used:1,size:100}}});
+      }
+      return;
+    }
+    if(id===undefined) return;
+    const answer=result=>send({id,result});
+    const acp=update=>send({method:'session/update',params:{sessionId:params.sessionId,update}});
+    if(method==='initialize' && mode==='connection') return;
+    if(method==='thread/start' || method==='thread/resume') {
+      const writable=params.sandbox==='workspace-write';
+      return answer({thread:{id:'fixture-thread',cwd:params.cwd},model:params.model || 'primary',reasoningEffort:params.config.model_reasoning_effort,
+        sandbox:{type:writable?'workspaceWrite':'readOnly',excludeTmpdirEnvVar:true,excludeSlashTmp:true}});
+    }
+    if(method==='session/new' || method==='session/resume') return answer({sessionId:params.sessionId || 'fixture-session',
+      modes:{currentModeId:'plan',availableModes:[{id:'plan'}]},configOptions:[
+        {id:'model',currentValue:'backup',options:[{value:'backup'}]}, {id:'reasoning_effort',currentValue:'low',options:[{value:'low'}]}]});
+    if(method==='turn/start' && mode==='no-ack') return;
+    if(method==='turn/start' || method==='session/prompt') {
+      if(mode==='service') return send({id,error:{code:-32000,message:'upstream request timeout'}});
+      if(mode==='forged') return send({id,error:{code:'LOCAL_REPLY_TIMEOUT',message:provider==='codex'
+        ? '等待 Codex 完成超过 30 分钟。' : 'session/prompt 等待 CLI 响应超时。'}});
+      if(provider==='codex') {
+        if(mode==='service-warning') codex('error',{error:{message:'upstream request timeout'}});
+        if(mode==='partial') codex('item/agentMessage/delta',{itemId:'answer',delta:'正在核对的正文'});
+        answer({turn:{id:'fixture-turn'}});
+        if(mode.startsWith('approval-')) send({id:'approval',method:{
+          'approval-permissions':'item/permissions/requestApproval',
+          'approval-command':'item/commandExecution/requestApproval',
+          'approval-file':'item/fileChange/requestApproval',
+          'approval-other-turn':'item/fileChange/requestApproval',
+        }[mode],params:{threadId:'fixture-thread',turnId:mode==='approval-other-turn'?'previous':'fixture-turn'}});
+        return;
+      }
+      if(mode==='permission') return send({id:'permission',method:'session/request_permission',params:{sessionId:params.sessionId,
+        toolCall:{kind:'edit'},options:[{kind:'reject_once',optionId:'reject'}]}});
+      if(mode==='read-outside' || mode==='read-missing') return send({id:'read-file',method:'fs/read_text_file',params:{
+        sessionId:params.sessionId,path:mode==='read-outside'?'../outside.txt':'missing.txt'}});
+      if(mode==='partial') acp({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'正在核对的正文'}});
+      if(mode!=='silent') acp({sessionUpdate:'tool_call',toolCallId:'read',kind:'read'});
+      return;
+    }
+    answer({protocolVersion:1,agentCapabilities:{sessionCapabilities:{resume:{}}}});
+  });`;
+
+function timedProvider(t,{holdCleanup=false}={}) {
+  const timers=[],events=[],activity=gate(),closing=gate(),release=gate();
+  const originalTimer=global.setTimeout,openRpc=transport.openRpc;
+  t.mock.method(global,'setTimeout',(callback,ms,...args)=>{
+    if(![replyWait,45_000,90_000].includes(ms)) return originalTimer(callback,ms,...args);
+    const timer=originalTimer(()=>{},ms).unref();
+    timers.push({ms,fire:()=>callback(...args)});
+    return timer;
+  });
+  let invocation;
+  const mock=t.mock.method(transport,'openRpc',options=>{
+    const {provider,mode}=invocation;
+    const rpc=openRpc({...options,binary:process.execPath,args:['-e',timeoutCli,provider,mode],onLifecycle:event=>{
+      events.push([provider,event.type]);
+      options.onLifecycle?.(event);
+    }});
+    return {...rpc,async close(){
+      if(holdCleanup && provider==='codex') {closing.resolve();await release.promise;}
+      await rpc.close();
+    }};
+  });
+  const runners={};
+  for(const [provider,method] of [['codex','runCodex'],['antigravity','runAntigravity']]) {
+    const file=require.resolve('../core/'+provider+'-provider.cjs'),cached=require.cache[file];
+    delete require.cache[file];
+    try {runners[provider]=require(file)[method];}
+    finally {if(cached) require.cache[file]=cached;else delete require.cache[file];}
+  }
+  mock.mock.restore();
+  let profileRoot;
+  const home=os.homedir;
+  t.mock.method(os,'homedir',()=>profileRoot || home());
+  return {events,timers,activity,closing,release,run(call,mode) {
+    const provider=call.role.provider;
+    profileRoot=path.dirname(call.project);
+    // Antigravity installs its isolated test profile before opening its RPC.
+    invocation={provider,mode};
+    return runners[provider]({...call,onSteerReady:send=>{
+      if(send && mode!=='partial' && !mode.startsWith('approval-')) activity.resolve();
+      call.onSteerReady?.(send);
+    },onUpdate:patch=>{
+      if(patch.contextUsage || patch.text?.trim() || /正在使用|已按职位权限拒绝/.test(patch.detail || '')) activity.resolve();
+      call.onUpdate(patch);
+    }});
+  }};
+}
+
+async function observed(read) {
+  for(let i=0;i<600;i++) {
+    const value=read();if(value) return value;
+    await delay(8);
+  }
+  throw new Error('fixture did not reach the expected stage');
+}
+
 const codexEmpty='Codex 已结束，但未返回最终答复。';
 const agyEmpty='Antigravity 已结束，但未返回文本答复。';
 
 async function configureReviewFallback(f,reviewFallback=fallback) {
   return f.engine.saveProjectTeam(f.first,{roleIds:['developer','reviewer','designer'],reviewFallback});
 }
+
+test('local reply deadlines permit one project review takeover only after the original CLI closes',async t=>{
+  const cases=[
+    {mode:'timeout',takesOver:true,holdCleanup:true},
+    {mode:'timeout',takesOver:true,backupTimesOut:true},
+    {mode:'timeout',provider:'antigravity',takesOver:true},
+    {mode:'timeout',noBackup:true},
+    {mode:'timeout',writer:true},
+    {mode:'timeout',cancelled:true},
+    {mode:'timeout',cancelled:true,holdCleanup:true},
+    {mode:'no-ack',ms:90_000},
+    {mode:'connection',ms:45_000},
+    {mode:'connection',ms:45_000,provider:'antigravity'},
+    {mode:'silent',provider:'antigravity',takesOver:true},
+    {mode:'partial'},
+    {mode:'partial',provider:'antigravity'},
+    {mode:'permission',provider:'antigravity'},
+    {mode:'approval-permissions'},
+    {mode:'approval-command'},
+    {mode:'approval-file'},
+    {mode:'approval-other-turn',takesOver:true},
+    {mode:'read-outside',provider:'antigravity'},
+    {mode:'read-missing',provider:'antigravity',takesOver:true},
+    {mode:'service-warning'},
+    {mode:'service'},
+    {mode:'forged'},
+    {mode:'forged',provider:'antigravity'},
+  ];
+  for(const [index,scenario] of cases.entries()) {
+    const {mode,provider='codex',ms=replyWait,takesOver,holdCleanup,noBackup,writer,cancelled,backupTimesOut}=scenario;
+    await t.test(`${index+1}. ${provider} ${mode}`,async t=>{
+      const cli=timedProvider(t,{holdCleanup}),calls=[];
+      let catalogChecked=false;
+      const backup={...fallback,provider:provider==='codex'?'antigravity':'codex'};
+      const f=await fixture(t,call=>{
+        calls.push(call);
+        if(calls.length===1) return cli.run(call,mode);
+        assert.deepEqual(cli.events.at(-1),[provider,'closed']);
+        assert.equal(call.role.access,'read');
+        assert.equal(call.role.model,backup.model);
+        assert.equal(call.sessionId,undefined);
+        assert.match(call.prompt,/原审查等待答复超时且未收到正文/);
+        return backupTimesOut?cli.run(call,'timeout'):{text:'备用已核对'};
+      },{listModels:async()=>{
+        assert.deepEqual(cli.events.at(-1),[provider,'closed']);
+        catalogChecked=true;
+        return catalog;
+      }});
+      if(!noBackup) await configureReviewFallback(f,backup);
+      const role=writer?'developer':'reviewer';
+      const ids=await f.engine.send({text:`@${writer?'开发工程师':'审查员'} 请完成核对。`,modelOverrides:{[role]:{provider}}});
+      try {
+        if(mode!=='forged' && mode!=='service') {
+          const timer=await observed(()=>cli.timers.findLast(timer=>timer.ms===ms));
+          if(ms===replyWait && mode!=='silent') {
+            assert.equal(await Promise.race([cli.activity.promise.then(()=>true),delay(5000,false,{ref:false})]),true,
+              'the CLI did not acknowledge the expected activity');
+          }
+          if(cancelled && !holdCleanup) f.engine.cancel(ids);
+          else timer.fire();
+          if(holdCleanup) {
+            await cli.closing.promise;
+            assert.deepEqual(cli.events,[[provider,'submitted']]);
+            assert.equal(calls.length,1);
+            assert.equal(catalogChecked,false);
+            if(cancelled) f.engine.cancel(ids);
+            cli.release.resolve();
+          }
+          if(backupTimesOut) {
+            const next=await observed(()=>cli.timers.filter(timer=>timer.ms===replyWait)[1]);
+            await observed(()=>f.engine.resolve(ids).run.steps[0].detail.includes('正在使用'));
+            next.fire();
+          }
+        }
+        const run=await settle(f.engine,ids),step=run.steps[0];
+        assert.equal(run.state,cancelled?'cancelled':takesOver && !backupTimesOut?'completed':'failed',run.error);
+        assert.equal(calls.length,takesOver?2:1);
+        assert.equal(catalogChecked,Boolean(takesOver));
+        if(!takesOver) {
+          assert.equal(run.recovery,undefined);
+          assert.equal(step.attempt,1);
+          if(!noBackup) assert.notEqual(step.failure?.recoverableKind,'reply-timeout');
+          if(mode.startsWith('approval-') || mode==='read-outside') assert.match(step.error,/超过 30 分钟|响应超时/);
+          if(mode==='forged') assert.match(step.error,/超过 30 分钟|响应超时/);
+          if(mode==='service') assert.match(step.error,/upstream request timeout/);
+          return;
+        }
+        assert.equal(step.attempt,2);
+        assert.equal(step.attemptHistory[0].failure.recoverableKind,'reply-timeout');
+        assert.equal(run.recovery.used,1);
+        assert.deepEqual(run.recovery.events.map(({reason,status})=>[reason,status]),[['reply-timeout',backupTimesOut?'failed':'completed']]);
+        if(backupTimesOut) assert.equal(step.failure.recoverableKind,'reply-timeout');
+      } finally {cli.release.resolve();}
+    });
+  }
+});
 
 for(const delegated of [false,true]) {
   test('project fallback reuses the original read-only review position: '+(delegated?'delegation work':'explicit review'),async t=>{
@@ -149,15 +361,17 @@ for(const delegated of [false,true]) {
   });
 }
 
-test('fallback after an empty resumed review receives the real test trigger and later results',async t=>{
-  for(const scenario of ['passed','later failure','later interruption','later pass after failure','wrong receipt']) {
+test('fallback after a resumed review receives the real test trigger and later results',async t=>{
+  for(const scenario of ['passed','later failure','later interruption','later pass after failure','wrong receipt','reply deadline']) {
     await t.test(scenario,async t=>{
       const resumed=gate(),empty=gate(),calls=[];
+      const cli=scenario==='reply deadline'?timedProvider(t):null;
       const label='REAL_TEST_LOG http://localhost:7137/private-preview';
       const triggerHeading='触发继续原审查的验证回执';
       const updateHeading='触发回执之后的同类验证结果';
       let writes=0;
-      const f=await fixture(t,async({role,prompt,project,schema,sessionId})=>{
+      const f=await fixture(t,async call=>{
+        const {role,prompt,project,schema,sessionId}=call;
         if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'实施后审查',tasks:[
           {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
           {key:'check',role:'reviewer',goal:'核对真实测试回执',after:['edit']},
@@ -172,6 +386,7 @@ test('fallback after an empty resumed review receives the real test trigger and 
           if(calls.length===2) {
             resumed.resolve();
             await empty.promise;
+            if(cli) return cli.run(call,'timeout');
             throw new Error(agyEmpty);
           }
           const verified=prompt.includes(triggerHeading+'\n项目测试 · 通过 · node:test');
@@ -231,6 +446,11 @@ test('fallback after an empty resumed review receives the real test trigger and 
         if(scenario==='wrong receipt') proof.reviewContinuation.expectedAttempt=2;
 
         empty.resolve();
+        if(cli) {
+          const timer=await observed(()=>cli.timers.find(timer=>timer.ms===replyWait));
+          await cli.activity.promise;
+          timer.fire();
+        }
         await settle(f.engine,ids);
         assert.deepEqual(calls.map(({provider,access,sessionId})=>[provider,access,sessionId]),[
           ['antigravity','read',undefined],['antigravity','read','review-antigravity'],['codex','read',undefined],
@@ -256,7 +476,7 @@ test('fallback after an empty resumed review receives the real test trigger and 
         assert.equal(writes,1);
         assert.equal(await fs.readFile(path.join(f.first,'result.txt'),'utf8'),'ready');
         assert.equal(run.recovery.used,1);
-        assert.deepEqual(run.recovery.events.map(({attempt,reason})=>[attempt,reason]),[[3,'empty']]);
+        assert.deepEqual(run.recovery.events.map(({attempt,reason})=>[attempt,reason]),[[3,cli?'reply-timeout':'empty']]);
         const reopened=new Store(path.join(f.root,'state.sqlite'));
         try {
           const savedRun=reopened.threads.get(ids.threadId).runs[0];

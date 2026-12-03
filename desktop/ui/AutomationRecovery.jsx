@@ -70,7 +70,7 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
       const original=testedName(event.from,providerName),target=testedName(event.to,providerName),actual=testedName(event.effective,providerName);
       return <li key={[event.at,event.stepId,index].join('-')}><div><strong>{event.roleName || '原职位'} · {recoveryStatuses[event.status] || event.status}</strong>
         <time title={new Date(event.at).toLocaleString('zh-CN',{hour12:false})}>{stamp(event.at)}</time></div>
-        <p>{recoveryReasons[event.reason] || event.reason || '步骤执行失败'}{before?.error?' · '+before.error:''}</p>
+        <p>{recoveryReasons[event.reason] || event.reason || '步骤执行失败'}{before?.error && event.reason!=='reply-timeout'?' · '+before.error:''}</p>
         {(original || target) && <p className="recovery-transition">{original && <span>原尝试 <b>{original}</b></span>}{target && <span>重试 <b>{target}</b></span>}</p>}
         {actual && actual!==target && <p>CLI 实际使用 {actual}</p>}
       </li>;

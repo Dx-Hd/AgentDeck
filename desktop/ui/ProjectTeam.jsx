@@ -118,7 +118,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
         <EffortField entry={fallbackCatalog} model={reviewFallback.model} value={reviewFallback.effort}
           onChange={effort=>setReviewFallback({...reviewFallback,effort})} testId="project-team-review-fallback-effort"/>
       </div>}
-      <p>只读审查结束却没有答复时，备用模型在原步骤接手，每轮最多一次。</p>
+      <p>只读审查始终没有正文，且工具已结束或本机确认等待答复超时时，备用模型在原步骤接手，每轮最多一次。</p>
     </section>
     {fetchVerification && <section className="team-test">
       <label className="field">结项前必跑测试

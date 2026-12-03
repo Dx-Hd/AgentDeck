@@ -13,6 +13,7 @@ const V = require('./visual-edits.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {ConnectionChecks}=require('./connection-checks.cjs');
 const {providerFailure}=require('./provider-errors.cjs');
+const {LocalReplyTimeout}=require('./rpc.cjs');
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {sessionRecord,contextView,observeContext,measuredUsage}=require('./session-context.cjs');
 const {gitEnvironment}=require('./git-environment.cjs');
@@ -942,7 +943,7 @@ class Engine {
         seen.add(s.roleId);return true;
       }).slice(0,3);
       await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project)));
-      if(run.recovery || group.some(step=>step.failure?.recoverableKind==='empty')) {
+      if(run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind))) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
@@ -1088,6 +1089,7 @@ class Engine {
         onUpdate:patch=>{
           if(signal.aborted || step.state!=='running') return;
           if(patch.text!==undefined) {
+            if(typeof patch.text==='string' && patch.text.trim()) control.sawReplyText=true;
             if(!schema) step.output=P.bounded(patch.text,160000);
             else control.partialText=P.bounded(patch.text,4000);
           }
@@ -1159,6 +1161,8 @@ class Engine {
         } else if(inProviderCall && run.recovery && run.recovery.scope!=='project-review') {
           const kind=recovery.recoverableFailure(err,step.failure.kind);
           if(kind) step.failure.recoverableKind=kind;
+        } else if(inProviderCall && err instanceof LocalReplyTimeout && !control.sawReplyText && recovery.isProjectReviewStep(step)) {
+          step.failure.recoverableKind='reply-timeout';
         }
       }
       step.detail=signal.aborted?'已停止':'步骤未完成';

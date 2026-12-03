@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { openRpc, abortError, deferred } = require('./rpc.cjs');
+const { openRpc, abortError, deferred, LocalReplyTimeout } = require('./rpc.cjs');
 const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
 const { version } = require('../../package.json');
@@ -43,13 +43,17 @@ async function installProfile(writable) {
   return name;
 }
 
+function fileAccessDenied(message) {
+  return Object.assign(new Error(message), { code: 'EACCES' });
+}
+
 async function safeFile(root, filename, writing) {
   if (typeof filename !== 'string' || !filename || /[\0\r\n]/.test(filename)) throw new Error('文件请求缺少有效路径。');
   const resolved = path.resolve(root, filename);
   const relative = path.relative(root, resolved);
-  if (!relative || !within(root, resolved)) throw new Error('文件位于项目目录以外。');
+  if (!relative || !within(root, resolved)) throw fileAccessDenied('文件位于项目目录以外。');
   if (process.platform === 'win32' && (relative.includes(':') || relative.split(/[\\/]/).some(part => /[. ]$|^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))) {
-    throw new Error('文件不是常规 Windows 路径。');
+    throw fileAccessDenied('文件不是常规 Windows 路径。');
   }
   // Check every existing component. Neither a junction outside the project nor
   // a dangling symlink may be used to redirect a later write.
@@ -59,7 +63,7 @@ async function safeFile(root, filename, writing) {
     let stat;
     try { stat = await fs.lstat(current); }
     catch (error) { if (error.code === 'ENOENT' && writing) break; throw error; }
-    if (stat.isSymbolicLink() || !within(root, await fs.realpath(current))) throw new Error('项目中的链接不能用于此文件请求。');
+    if (stat.isSymbolicLink() || !within(root, await fs.realpath(current))) throw fileAccessDenied('项目中的链接不能用于此文件请求。');
   }
   return resolved;
 }
@@ -223,6 +227,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
   const calls = new Map();
   const context = {}, earlyContext = new Map();
   let activeSession, model, effort, streaming = false, text = '';
+  let permissionDenied = false;
 
   async function onRequest(method, params) {
     if (params.sessionId !== activeSession || !activeSession) throw new Error('当前会话无权执行这项操作。');
@@ -237,21 +242,33 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
         catch { permitted = false; }
       }
       const option = options.find(choice => choice.kind === (permitted ? 'allow_once' : 'reject_once'));
-      if (!permitted || !option) onUpdate({ detail: '已按职位权限拒绝 Antigravity 的工具请求。' });
+      if (!permitted || !option) {
+        permissionDenied = true;
+        onUpdate({ detail: '已按职位权限拒绝 Antigravity 的工具请求。' });
+      }
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
     }
     if (method === 'fs/read_text_file') {
-      const file = await safeFile(project, params.path, false);
-      const stat = await fs.stat(file);
-      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error('仅支持读取项目内小于 4 MiB 的文本文件。');
-      const content = await fs.readFile(file, 'utf8');
-      if (content.includes('\0')) throw new Error('无法把二进制文件作为文本读取。');
-      if (!params.line && !params.limit) return { content };
-      const start = Math.max(0, (params.line || 1) - 1);
-      return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
+      const duringPrompt = streaming;
+      try {
+        const file = await safeFile(project, params.path, false);
+        const stat = await fs.stat(file);
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error('仅支持读取项目内小于 4 MiB 的文本文件。');
+        const content = await fs.readFile(file, 'utf8');
+        if (content.includes('\0')) throw new Error('无法把二进制文件作为文本读取。');
+        if (!params.line && !params.limit) return { content };
+        const start = Math.max(0, (params.line || 1) - 1);
+        return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
+      } catch (error) {
+        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) permissionDenied = true;
+        throw error;
+      }
     }
     if (method === 'fs/write_text_file') {
-      if (!writable || !streaming) throw new Error('这个职位无权写入文件。');
+      if (!writable || !streaming) {
+        permissionDenied = true;
+        throw new Error('这个职位无权写入文件。');
+      }
       if (typeof params.content !== 'string') throw new Error('无效的文件内容。');
       const file = await safeFile(project, params.path, true);
       await fs.mkdir(path.dirname(file), { recursive: true });
@@ -318,6 +335,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     onRequest, onNotify, onLifecycle,
     onCancel(client) { if (activeSession) client.notify('session/cancel', { sessionId: activeSession }); },
   });
+  let replyTimeout;
   try {
     const hello = await initializeAntigravity(rpc, true);
     const sessionParams = { cwd: project, mcpServers: [] };
@@ -338,16 +356,25 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     onUpdate({ sessionId: activeSession, model, effort, detail: 'Antigravity 已连接。', ...context });
     streaming = true;
     const requestText = schema ? `${prompt}\n\n请只返回符合以下 JSON Schema 的 JSON 对象。\n${JSON.stringify(schema)}` : prompt;
-    const result = await rpc.request('session/prompt', { sessionId: activeSession, prompt: [{ type: 'text', text: requestText }] }, 30 * 60_000);
+    // The ready session is established above. ACP sends no separate prompt
+    // acknowledgment, so require a successful local write of this request.
+    const result = await rpc.request('session/prompt', { sessionId: activeSession, prompt: [{ type: 'text', text: requestText }] }, 30 * 60_000,
+      (message, written) => written && !signal?.aborted && !text.trim()
+        ? new LocalReplyTimeout(message) : undefined);
     if (result.stopReason !== 'end_turn') throw new Error(`Antigravity 提前结束，结束原因为 ${result.stopReason || '未知'}。`);
     if (!text.trim()) throw new Error('Antigravity 已结束，但未返回文本答复。');
     const failure=antigravityFailure(text);
     if(failure) throw Object.assign(new Error(failure),{providerOutput:text});
     return { text, sessionId: activeSession, model, effort, files: [...files], ...context };
+  } catch (error) {
+    if (!(error instanceof LocalReplyTimeout)) throw error;
+    replyTimeout = error;
   } finally {
     streaming = false;
     await rpc.close();
   }
+  // A read already in progress can be denied while close drains RPC handlers.
+  throw permissionDenied ? new Error(replyTimeout.message) : replyTimeout;
 }
 
 module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, readAntigravityContext, compactAntigravity };

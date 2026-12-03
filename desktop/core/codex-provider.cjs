@@ -1,7 +1,7 @@
 'use strict';
 
 const path = require('node:path');
-const { openRpc, deferred, printable } = require('./rpc.cjs');
+const { openRpc, deferred, printable, LocalReplyTimeout } = require('./rpc.cjs');
 const { within } = require('./workspace.cjs');
 const { version } = require('../../package.json');
 
@@ -110,10 +110,16 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   const messages = new Map();
   const files = new Set();
   const seenTools = new Set();
+  const deniedApprovalTurns = new Set();
   const runtimeErrorsByItem = new Map();
   let sandboxFailure = '', successfulTool = false;
   let threadId, turnId, model, effort, contextUsage, diff = '', lastError = '', awaitingTurn = false;
-  let turnFinished=false;
+  let turnFinished=false, sawReplyText=false, sawTurnError=false;
+
+  function recordMessage(id, text, phase) {
+    sawReplyText ||= Boolean(text.trim());
+    messages.set(id, { text, phase });
+  }
 
   function recordItem(item) {
     if (item && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall'].includes(item.type) && !seenTools.has(item.id)) {
@@ -128,7 +134,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       } else if (successful) successfulTool = true;
     }
     if (item?.type === 'agentMessage' && typeof item.text === 'string') {
-      messages.set(item.id, { text: item.text, phase: item.phase });
+      recordMessage(item.id, item.text, item.phase);
       if (item.text) onUpdate({ text: item.text });
     } else if (item?.type === 'fileChange' && item.status === 'completed') {
       for (const change of item.changes || []) {
@@ -161,11 +167,11 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     }
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
       const part = messages.get(params.itemId) || { text: '' };
-      part.text += params.delta;
-      messages.set(params.itemId, part);
-      onUpdate({ text: part.text });
+      const text = part.text + params.delta;
+      recordMessage(params.itemId, text, part.phase);
+      onUpdate({ text });
     } else if (method === 'item/started' && params.item?.type === 'agentMessage') {
-      messages.set(params.item.id, { text: params.item.text || '', phase: params.item.phase });
+      recordMessage(params.item.id, typeof params.item.text === 'string' ? params.item.text : '', params.item.phase);
     } else if (method === 'item/started' && params.item?.type === 'commandExecution') {
       onUpdate({ detail: 'Codex 正在项目沙箱中运行命令。' });
     } else if (method === 'item/commandExecution/outputDelta' && windowsRuntimeError.test(params.delta || '')) {
@@ -176,6 +182,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       diff = params.diff;
       onUpdate({ diff });
     } else if (method === 'error') {
+      sawTurnError = true;
       lastError = printable(params.error?.message);
       if (windowsRuntimeError.test(lastError)) { sandboxFailure = lastError.match(windowsRuntimeError)[0]; successfulTool = false; }
       if (lastError) onUpdate({ detail: lastError });
@@ -198,7 +205,16 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   }
 
   const rpc = openCodex(binary, project, signal, {
-    onNotify, onRequest: declineApproval, onLifecycle,
+    onNotify, onLifecycle,
+    onRequest(method, params) {
+      const response = declineApproval(method);
+      const requestThread = params.threadId ?? params.conversationId;
+      if (awaitingTurn && !turnFinished && (!requestThread || requestThread === threadId) &&
+          (response?.decision === 'decline' || response?.decision === 'abort' || response?.permissions)) {
+        deniedApprovalTurns.add(params.turnId || undefined);
+      }
+      return response;
+    },
     onCancel(client) { if (threadId && turnId) client.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); },
   });
 
@@ -243,7 +259,12 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       }
       if(result?.turnId!==expectedTurnId) throw new Error('Codex 未确认当前回合收到补充。');
     });
-    deadline = setTimeout(() => completed.reject(new Error('等待 Codex 完成超过 30 分钟。')), 30 * 60_000);
+    deadline = setTimeout(() => {
+      const message = '等待 Codex 完成超过 30 分钟。';
+      const approvalDenied = deniedApprovalTurns.has(turnId) || deniedApprovalTurns.has(undefined);
+      completed.reject(!signal?.aborted && !sawReplyText && !sawTurnError && !sandboxFailure && !approvalDenied
+        ? new LocalReplyTimeout(message) : new Error(message));
+    }, 30 * 60_000);
     return await Promise.race([completed.promise, rpc.stopped]);
   } finally {
     onSteerReady?.(null);

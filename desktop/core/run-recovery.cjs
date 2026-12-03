@@ -96,14 +96,22 @@ async function reserveRetry(engine,thread,run,step,signal) {
   return reserve(engine,thread,run,step,replacement,reason);
 }
 
+function isProjectReviewFailure(reason) {
+  return reason==='empty' || reason==='reply-timeout';
+}
+
+function isProjectReviewStep(step) {
+  return step.access==='read' && (step.kind==='review' || step.roleId==='reviewer');
+}
+
 function projectReviewChoice(engine,thread,step) {
-  if(step.access!=='read' || (step.kind!=='review' && step.roleId!=='reviewer')) return null;
+  if(!isProjectReviewStep(step)) return null;
   const team=engine.store.projectTeam(thread.project);
   return team?.roleIds.includes(step.roleId) && rolePermitted(engine,step)?team.reviewFallback:null;
 }
 
 async function reserveProjectReview(engine,thread,run,step,reason,signal) {
-  if(reason!=='empty' || run.parallel || paused(engine,run)) return false;
+  if(!isProjectReviewFailure(reason) || run.parallel || paused(engine,run)) return false;
   const input=projectReviewChoice(engine,thread,step);
   const replacement=await fallbackFor(engine,thread,step,input,signal);
   if(!replacement || signal.aborted || engine.closing || paused(engine,run) || run.recovery ||
@@ -198,4 +206,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};
+module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};

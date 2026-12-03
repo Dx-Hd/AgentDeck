@@ -3,6 +3,7 @@ import {Avatar, EmptyNote, Icon, Mark, RichText, StateLabel, canRetry, isActive,
 import {effortName} from './ModelChoices.jsx';
 import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
 import {RecoveryLog} from './AutomationRecovery.jsx';
+import {recoveryReasons} from './recovery-view.mjs';
 import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
@@ -58,10 +59,11 @@ function AttemptHistory({step,scope='',runId=''}) {
   return <details className="text-fold attempt-history" data-testid={scope+'attempt-history-'+step.id} open={hit?true:undefined}>
     <summary>尝试记录 · 第 {step.attempt} 次{step.state==='completed'?'已完成':''}</summary>
     <ol>{step.attemptHistory.map((item,index)=>{const number=item.attempt || index+1,target=hit?.attempt===number?hit:null,key=sourcePath(target,'attempt')?.[0];
+    const error=item.failure?.recoverableKind==='reply-timeout'?recoveryReasons['reply-timeout']:item.error;
     return <li key={number} data-attempt={number}>
       <strong>第 {number} 次 · {providerName(item.provider)} · {item.model || 'CLI 默认'}</strong>
       <span>{stateName(item.state)}{item.finishedAt?' · '+timeText(item.finishedAt):''}</span>
-      {item.error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:item.error}</p>}
+      {error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:error}</p>}
       {item.files?.length>0 && <p>当时已记录的文件：{key==='files'?<Origin hit={target} record={item} anchor="attempt"/>:item.files.join('、')}</p>}
       {item.output && <details open={key==='output'?true:undefined}><summary>当时的回复节选</summary><pre>{key==='output'?<Origin hit={target} record={item} anchor="attempt"/>:item.output}</pre></details>}
       {item.diff && <details open={key==='diff'?true:undefined}><summary>当时的改动节选</summary><pre>{key==='diff'?<Origin hit={target} record={item} anchor="attempt"/>:item.diff}</pre></details>}

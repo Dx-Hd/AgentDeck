@@ -148,7 +148,9 @@ function retryContext(step,run) {
   const recoveryEvent=run?.recovery?.events.find(event=>event.stepId===step.id && event.attempt===step.attempt);
   const projectFallback=recoveryEvent && run.recovery.scope==='project-review';
   if(recoveryEvent) {
-    const reason=projectFallback?'本次由项目的备用模型接手续做审查。':'这是自动化的限次重试。';
+    const reason=projectFallback
+      ? (recoveryEvent.reason==='reply-timeout'?'原审查等待答复超时且未收到正文，本次由项目的备用模型接手。':'本次由项目的备用模型接手续做审查。')
+      : '这是自动化的限次重试。';
     parts.push(reason+'上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
   }
   if(previous) {
