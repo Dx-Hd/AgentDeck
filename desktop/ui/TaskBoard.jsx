@@ -109,7 +109,7 @@ function TaskGroup({id,label,rows,heading,onOpen}) {
               <span title={row.project}><Icon name="folder" size={13}/>{projectName(row.project)}{row.detail && ' · '+row.detail}</span>
             </span>
             {stamp && <time dateTime={stamp.iso} title={stamp.full}>{stamp.short}</time>}
-            <span className="task-board-row-action">{action}<Icon name="chevron" size={13}/></span>
+            <span className="task-board-row-action">{row.reviewContinuation?'补做验证':action}<Icon name="chevron" size={13}/></span>
           </button></li>;
         })}</ul>
       </section>;

@@ -24,7 +24,7 @@ const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./wor
 const recovery=require('./run-recovery.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
-const {settleRequiredTest}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 
 const live = state => state === 'running' || state === 'queued';
@@ -810,13 +810,8 @@ class Engine {
   }
   reviewContinuation(ids, target=this.retryTarget(ids)) {
     const {run,step}=target;
-    if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
-        step.access!=='read' || step.state!=='failed' || step.verdict!=='unverified' ||
-        ids.expectedAttempt!==(step.attempt || 1)) throw new Error('原审查已不符合继续条件。');
-    if(run.steps.some(item=>item!==step && item.kind==='review' && item.state==='running'))
-      throw new Error('同轮已有其他审查正在执行。');
-    if(run.steps.some(item=>item.access==='write' && item.state!=='completed' && item.state!=='skipped'))
-      throw new Error('同轮还有未完成的写入步骤，请先处理。');
+    const error=reviewContinuationError(run,step,ids.expectedAttempt);
+    if(error) throw new Error(error);
     return JSON.stringify([run.state,run.finishedAt,run.steps.map(item=>
       [item.id,item.state,item.attempt,item.startedAt,item.finishedAt,item.verdict])]);
   }

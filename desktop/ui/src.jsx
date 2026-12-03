@@ -418,7 +418,7 @@ function App() {
     else if(row.kind==='visual' && row.proposalId) {
       setVisualFocus({id:row.proposalId,diff:row.panel!=='preview'});
       setRailOpen(true);
-    } else if(row.panel==='verification') showVerification(row.runId,row.recordId);
+    } else if(row.panel==='verification') showVerification(row.runId,row.recordId,row.reviewContinuation);
     else if(row.stepId || row.status==='attention') inspect(row.runId,row.stepId);
     else if(row.panel==='delivery') {
       jumpToRun.current={threadId:row.threadId,runId:row.runId,delivery:true};

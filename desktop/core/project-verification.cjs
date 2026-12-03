@@ -7,6 +7,17 @@ const {checkedBrowser}=require('./local-browser.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {isRequiredTestId}=require('./project-team.cjs');
 
+function reviewContinuationError(run,step,expectedAttempt) {
+  if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
+      step.access!=='read' || step.state!=='failed' || step.verdict!=='unverified' ||
+      expectedAttempt!==(step.attempt || 1)) return '原审查已不符合继续条件。';
+  if(run.steps.some(item=>item!==step && item.kind==='review' && item.state==='running'))
+    return '同轮已有其他审查正在执行。';
+  if(run.steps.some(item=>item.access==='write' && item.state!=='completed' && item.state!=='skipped'))
+    return '同轮还有未完成的写入步骤，请先处理。';
+  return '';
+}
+
 function resumedReviewVerification(run,step,resumedAttempt) {
   if(!step.reviewVerificationId || step.kind!=='review' || step.access!=='read' ||
       !Number.isSafeInteger(resumedAttempt) || resumedAttempt<2) return null;
@@ -206,4 +217,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError};

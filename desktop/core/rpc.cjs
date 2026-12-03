@@ -63,8 +63,16 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     }, timeout);
     pending.set(id, item);
     try {
-      send({id,method,params}, timeoutError ? error => { written = !error; } : undefined);
-      if(method==='turn/start' || method==='session/prompt') onLifecycle?.({type:'submitted',pid:child.pid,method});
+      const promptSubmission = method === 'session/prompt' && onLifecycle;
+      send({id,method,params}, timeoutError || promptSubmission ? error => {
+        if (error) return;
+        written = true;
+        if (promptSubmission) {
+          try { promptSubmission({type:'submitted',pid:child.pid,method}); }
+          catch (error) { item.reject(error); }
+        }
+      } : undefined);
+      if (method === 'turn/start') onLifecycle?.({type:'submitted',pid:child.pid,method});
     } catch (error) { item.reject(error); }
     return item.promise.finally(() => { pending.delete(id); clearTimeout(timer); });
   }

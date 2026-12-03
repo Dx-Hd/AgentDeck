@@ -115,6 +115,40 @@ test('a required test opens its validation record while running or after it fail
   assert.equal(getTaskBoard(records)[0].recordId,'gate1');
 });
 
+test('only the latest eligible ordinary review offers project verification with the original attempt',()=>{
+  const writer={id:'writer',access:'write',state:'completed'};
+  const review={id:'reviewer',kind:'review',access:'read',state:'failed',verdict:'unverified',attempt:3,finishedAt:210};
+  const pending=(id,step={},extra={})=>run(id,'failed',{steps:[writer,{...review,...step}],...extra});
+  const records=[
+    thread('shop',[pending('old'),pending('current')]),
+    thread('legacy',[pending('first-attempt',{attempt:undefined})]),
+    thread('failed',[pending('rejected',{verdict:'fail'})]),
+    thread('parallel',[pending('parallel',{}, {parallel:{state:'failed'}})]),
+    thread('visual',[pending('visual',{}, {proposalId:'draft'})],[edit('draft','visual',{state:'failed'})]),
+    thread('required',[pending('required',{state:'completed'}, {requiredTest:'npm:test',
+      verifications:[{id:'gate',kind:'test',required:true,scriptId:'npm:test',state:'failed'}]})]),
+    thread('delivery',[pending('delivery',{}, {deliveryChecks:[{state:'failed'}]})]),
+    thread('writer',[pending('unfinished',{}, {steps:[{...writer,state:'interrupted'},review]})]),
+    thread('other-review',[pending('ongoing',{}, {steps:[review,{...review,id:'other-review',state:'running',verdict:undefined}]})]),
+    thread('busy',[run('queued','queued'),pending('held')]),
+    thread('write-review',[pending('write-review',{access:'write'})]),
+  ];
+  const rows=getTaskBoard(records);
+  assert.equal(byRun(rows,'old'),undefined);
+  assert.deepEqual(rows.filter(row=>row.reviewContinuation).map(row=>[row.runId,row.reviewContinuation]),[
+    ['first-attempt',{stepId:'reviewer',expectedAttempt:1}],['current',{stepId:'reviewer',expectedAttempt:3}],
+  ]);
+  assert.equal(byRun(rows,'current').status,'review');
+  assert.equal(byRun(rows,'current').panel,'verification');
+  assert.equal(byRun(rows,'current').updatedAt,210);
+  assert.equal(byRun(rows,'rejected').panel,undefined);
+  assert.equal(byRun(rows,'rejected').stepId,'reviewer');
+  assert.equal(byRun(rows,'parallel').stepId,'reviewer');
+  assert.equal(byRun(rows,'visual').panel,'preview');
+  assert.equal(byRun(rows,'required').recordId,'gate');
+  assert.equal(byRun(rows,'delivery').panel,'delivery');
+});
+
 test('recent completions are limited after project filtering and use run finish time across threads',()=>{
   const archive=thread('archive',[
     run('early','completed',{finishedAt:140,prompt:'首轮实际交付',steps:[{get output(){throw new Error('do not read transcript');}}]}),

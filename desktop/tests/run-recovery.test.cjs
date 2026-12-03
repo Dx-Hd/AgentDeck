@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
+const {Socket}=require('node:net');
 const {setTimeout:delay}=require('node:timers/promises');
 const {Store}=require('../core/store.cjs');
 const {Engine}=require('../core/engine.cjs');
@@ -106,8 +107,20 @@ const timeoutCli=String.raw`
     answer({protocolVersion:1,agentCapabilities:{sessionCapabilities:{resume:{}}}});
   });`;
 
-function timedProvider(t,{holdCleanup=false}={}) {
+function timedProvider(t,{holdCleanup=false,blockPrompt=false}={}) {
   const timers=[],events=[],activity=gate(),closing=gate(),release=gate();
+  let promptBlocked=false;
+  if(blockPrompt) {
+    // Leave the live pipe open, but withhold the prompt before it reaches stdin.
+    const write=Socket.prototype.write;
+    t.mock.method(Socket.prototype,'write',function(chunk,...args) {
+      if(typeof chunk==='string' && /^\{"jsonrpc":"2\.0","id":\d+,"method":"session\/prompt",/.test(chunk)) {
+        promptBlocked=true;
+        return true;
+      }
+      return write.call(this,chunk,...args);
+    });
+  }
   const originalTimer=global.setTimeout,openRpc=transport.openRpc;
   t.mock.method(global,'setTimeout',(callback,ms,...args)=>{
     if(![replyWait,45_000,90_000].includes(ms)) return originalTimer(callback,ms,...args);
@@ -138,7 +151,7 @@ function timedProvider(t,{holdCleanup=false}={}) {
   let profileRoot;
   const home=os.homedir;
   t.mock.method(os,'homedir',()=>profileRoot || home());
-  return {events,timers,activity,closing,release,run(call,mode) {
+  return {events,timers,activity,closing,release,get promptBlocked(){return promptBlocked;},run(call,mode) {
     const provider=call.role.provider;
     profileRoot=path.dirname(call.project);
     // Antigravity installs its isolated test profile before opening its RPC.
@@ -181,6 +194,7 @@ test('local reply deadlines permit one project review takeover only after the or
     {mode:'connection',ms:45_000},
     {mode:'connection',ms:45_000,provider:'antigravity'},
     {mode:'silent',provider:'antigravity',takesOver:true},
+    {mode:'unwritten',provider:'antigravity'},
     {mode:'partial'},
     {mode:'partial',provider:'antigravity'},
     {mode:'permission',provider:'antigravity'},
@@ -198,7 +212,7 @@ test('local reply deadlines permit one project review takeover only after the or
   for(const [index,scenario] of cases.entries()) {
     const {mode,provider='codex',ms=replyWait,takesOver,holdCleanup,noBackup,writer,cancelled,backupTimesOut}=scenario;
     await t.test(`${index+1}. ${provider} ${mode}`,async t=>{
-      const cli=timedProvider(t,{holdCleanup}),calls=[];
+      const cli=timedProvider(t,{holdCleanup,blockPrompt:mode==='unwritten'}),calls=[];
       let catalogChecked=false;
       const backup={...fallback,provider:provider==='codex'?'antigravity':'codex'};
       const f=await fixture(t,call=>{
@@ -221,7 +235,11 @@ test('local reply deadlines permit one project review takeover only after the or
       try {
         if(mode!=='forged' && mode!=='service') {
           const timer=await observed(()=>cli.timers.findLast(timer=>timer.ms===ms));
-          if(ms===replyWait && mode!=='silent') {
+          if(mode==='unwritten') await observed(()=>cli.promptBlocked);
+          else if(ms===replyWait && provider==='antigravity') {
+            await observed(()=>cli.events.some(([tool,event])=>tool===provider && event==='submitted'));
+          }
+          if(ms===replyWait && !['silent','unwritten'].includes(mode)) {
             assert.equal(await Promise.race([cli.activity.promise.then(()=>true),delay(5000,false,{ref:false})]),true,
               'the CLI did not acknowledge the expected activity');
           }
@@ -252,6 +270,10 @@ test('local reply deadlines permit one project review takeover only after the or
           if(mode.startsWith('approval-') || mode==='read-outside') assert.match(step.error,/超过 30 分钟|响应超时/);
           if(mode==='forged') assert.match(step.error,/超过 30 分钟|响应超时/);
           if(mode==='service') assert.match(step.error,/upstream request timeout/);
+          if(mode==='unwritten') {
+            assert.match(step.error,/session\/prompt 等待 CLI 响应超时/);
+            assert.deepEqual(cli.events,[[provider,'closed']]);
+          }
           return;
         }
         assert.equal(step.attempt,2);

@@ -73,6 +73,10 @@ try {
     member('failed-close','项目经理','',{state:'queued',kind:'summary'}),
   ],{state:'failed',createdAt:now-10,error:'验收仍待验证',
     verifications:[{id:'old-review-test',kind:'test',state:'passed',finishedAt:now-5}]});
+  saveRun('team-rejected',[
+    member('rejected-work','开发工程师','已交付改动',{access:'write'}),
+    member('rejected-review','审查员','审查未通过',{state:'failed',kind:'review',access:'read',verdict:'fail'}),
+  ],{state:'failed'});
   saveRun('team-cancelled',[
     member('cancelled-work','开发工程师','已交付上游文件'),
     member('cancelled-review','审查员','',{state:'cancelled',error:'已停止审查'}),
@@ -124,7 +128,7 @@ try {
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
-let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='',retriedReview;
+let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='',retriedReview,staleBoard;
 const reviewDispatches=new Map(),writerDispatches=new Map();
 const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
 const createProviders=providers.createProviders;
@@ -175,6 +179,7 @@ ipcMain.handle=(channel,original)=>{
     return page;
   });
   if(channel==='deck:listModels')return handle(channel,()=>({models:[]}));
+  if(channel==='deck:taskBoard')return handle(channel,(event,options)=>staleBoard || original(event,options));
   if(channel==='deck:retry')return handle(channel,(event,input)=>{
     if(input.runId==='team-failed') {retriedReview=input;return;}
     return original(event,input);
@@ -231,7 +236,10 @@ async function verify() {
   await wait('旧执行拒绝定位',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
   changeAttempt=false;replacePath=true;await shortcut();await present(input);await query('docs/source','file');await click(result);
   await wait('原文邻近内容已变',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
-  const switchTo=async id=>{await click('thread-'+id);await present('run-'+id);};
+  const switchTo=async (threadId,runId=threadId)=>{
+    await click('thread-'+threadId);
+    await present('run-'+runId);
+  };
   const processId='collaboration-process-team-summary',final='final-result-team-summary';
   await switchTo('team-summary');
   assert.equal(await dom(()=>document.querySelector('[data-testid="final-result-team-summary"]').dataset.stepId),'team-close');
@@ -396,7 +404,19 @@ async function verify() {
     assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
       'verification-record-'+failedBrowser.id);
 
+    const boardAction=runId=>dom(id=>document.querySelector('[data-testid="task-board-row-'+id+'"] .task-board-row-action')?.textContent,runId);
+    async function clickBoardRow(runId,action,tab) {
+      const row='task-board-row-'+runId;
+      await click('nav-board');await present(row);
+      assert.equal(await boardAction(runId),action);
+      await click(row);
+      await wait('看板单击打开 '+tab,async()=>(await read('panel-tab-'+tab,'ariaSelected'))==='true');
+    }
     const requiredRun='team-verification',requiredLink='open-verification-'+requiredRun+'-test';
+    await clickBoardRow(requiredRun,'打开验收','verification');
+    await present('verification-record-verify-result');
+    assert.equal(await read('verification-run','value'),requiredRun);
+    assert.equal(await read('verification-continue-review','tagName'),undefined);
     await switchTo(requiredRun);
     await openRecord(requiredLink,{id:'verify-result'},requiredRun);
     await runTest(2,requiredRun);
@@ -421,6 +441,9 @@ async function verify() {
       assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
         'verification-record-index:2');
     }
+
+    await clickBoardRow('team-rejected','打开验收','run');
+    assert.equal(await read('verification-pane','tagName'),undefined);
 
     const failedRun='team-failed',reviewLink='open-verification-'+failedRun;
     await switchTo(failedRun);
@@ -533,13 +556,14 @@ async function verify() {
       });
       const review=run.steps.find(step=>step.kind==='review');
       assert.equal(review.verdict,'unverified');
-      await present('thread-'+refs.threadId);
-      await click('thread-'+refs.threadId);
-      const link='open-verification-'+refs.runId;
-      await present(link);
-      await click(link);
+      await switchTo('board-other','board-other-run');
+      await clickBoardRow(refs.runId,'补做验证','verification');
       await present(choice);
+      assert.equal(await read('verification-run','value'),refs.runId);
+      assert.equal(await dom(()=>document.querySelector('.verify-heading span')?.title),project);
+      assert.equal(await dom(id=>document.querySelector('[data-testid="thread-'+id+'"]')?.getAttribute('aria-current'),refs.threadId),'page');
       assert.equal(await read(choice,'checked'),false);
+      assert.deepEqual((await runDetail(refs)).verifications || [],[]);
       return {...refs,review};
     }
     async function submitBrowser(route,selector,optIn=true) {
@@ -598,6 +622,7 @@ async function verify() {
     assert.equal(fs.readFileSync(path.join(project,passMarker+'.txt'),'utf8'),'实际写入\n');
 
     const nextMarker='窗口接回审查-改轮',nextRef=await openReview(nextMarker);
+    const beforeNewRound=await dom(()=>window.agentDeck.taskBoard());
     await submitBrowser('/continue-new-round','#stock');
     await wait('真实浏览器已访问待释放地址',()=>pendingStock?.req.url==='/continue-new-round');
     const next=await send({threadId:nextRef.threadId,text:'请 @开发工程师 只读说明窗口改轮。'});
@@ -609,9 +634,18 @@ async function verify() {
     assert.equal((await runDetail(nextRef)).steps.find(step=>step.id===nextRef.review.id).attempt,1);
     assert.equal(reviewDispatches.get(nextMarker).length,1);
     assert.equal(writerDispatches.get(nextMarker),1);
+    assert.ok(!(await dom(()=>window.agentDeck.taskBoard())).some(row=>row.runId===nextRef.runId));
+    staleBoard=beforeNewRound;
+    try {
+      await clickBoardRow(nextRef.runId,'补做验证','verification');
+      await present('verification-record-'+staleReceipt.id);
+      assert.equal(await read('verification-run','value'),nextRef.runId);
+      assert.equal(await read(choice,'tagName'),undefined);
+    } finally {staleBoard=undefined;}
   } finally {server.close();}
   console.log('PASS 最近完成跨项目排序与筛选，交付回看后保留视图和项目筛选，主动返回看板后待办入口与计数正常。');
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
+  console.log('PASS Windows 看板从另一项目单击抵达待验证轮次，默认未勾选且没有自动验证。审查不通过、必跑测试及过期行保留原处理。');
   console.log('PASS 真实 Chromium 补测通过仅接回一次原审查，写入只执行一次。默认验证、失败、取消、在途改轮均未额外派发。');
   console.log('PASS 真实 Chromium 与项目测试在同一轮各自直达最新存档，保留原话和历史搜索。浏览器失败不会被后续项目测试覆盖，必跑测试保留独立状态。');
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');

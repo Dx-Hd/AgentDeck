@@ -1,7 +1,7 @@
 'use strict';
 
 const {acceptanceFor}=require('./delivery-remediation.cjs');
-const {requiredTestError}=require('./project-verification.cjs');
+const {requiredTestError,reviewContinuationError}=require('./project-verification.cjs');
 
 const recentLimit=40;
 const projectKey=path=>path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
@@ -105,7 +105,7 @@ function runEntry(run,edit,isLatest) {
     return {kind:'visual',status:'attention',panel:'preview',detail:'处理网页试改',at:edit.updatedAt};
   }
   const reviewStep=run.state==='failed' && run.steps?.findLast(step=>step.kind==='review' && ['fail','unverified'].includes(step.verdict));
-  if(reviewStep) return {kind:'run',status:'review',stepId:reviewStep.id,detail:'职位审查待复核',at:reviewStep.finishedAt};
+  if(reviewStep) return {kind:'run',status:'review',stepId:reviewStep.id,reviewStep,detail:'职位审查待复核',at:reviewStep.finishedAt};
 
   if(run.state==='failed' || run.state==='interrupted') {
     const step=run.steps?.find(item=>item.state===run.state) || run.steps?.find(item=>['failed','interrupted'].includes(item.state));
@@ -159,11 +159,17 @@ function getTaskBoard(threads,options) {
       const edit=candidate?.id===run.proposalId?candidate:null;
       const completedAt=recent?completionTime(run,edit):0;
       const entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed'}):runEntry(run,edit,run===latest);
-      const {at,kind,status,stepId,panel,detail,recordId}=entry || {};
+      const {at,kind,status,stepId,panel,detail,recordId,reviewStep}=entry || {};
       if(!status) continue;
+      const expectedAttempt=reviewStep?.attempt || 1;
+      const reviewContinuation=reviewStep?.id && thread.project && !run.needsVisualRevision &&
+        Number.isSafeInteger(expectedAttempt) && expectedAttempt>0 && !reviewContinuationError(run,reviewStep,expectedAttempt) &&
+        !thread.runs.some(item=>item!==run && ['queued','running'].includes(item.state))
+        ?{stepId,expectedAttempt}:undefined;
       rows.push({id:`${thread.id}/${run.id}`,threadId:thread.id,runId:run.id,kind,status,project:thread.project || '',
         title:titleText(run.prompt) || titleText(thread.title) || '任务对话',updatedAt:at || run.finishedAt || run.createdAt || thread.updatedAt || 0,
-        ...(kind==='visual'?{proposalId:edit.id}:{}),...(stepId?{stepId}:{}),...(panel?{panel}:{}),...(detail?{detail}:{}),...(recordId?{recordId}:{})});
+        ...(kind==='visual'?{proposalId:edit.id}:{}),...(stepId?{stepId}:{}),...(panel?{panel}:{}),...(detail?{detail}:{}),...(recordId?{recordId}:{}),
+        ...(reviewContinuation?{panel:'verification',reviewContinuation}:{})});
     }
   }
   rows.sort((a,b)=>b.updatedAt-a.updatedAt || a.id.localeCompare(b.id));
