@@ -378,7 +378,7 @@ test('transferring a running step continues on the selected tool with its real p
 test('inline rework validates the archived hunk and returns to the same writer with a traceable source',async t=>{
   const calls=[],file='copy.txt';
   const original='禁止修改段落数量';
-  const {dir,engine}=await fixture(t,async call=>{
+  const {dir,db,engine}=await fixture(t,async call=>{
     calls.push(call);
     await fs.writeFile(path.join(call.project,file),(calls.length===1?original:'返工完成')+'\n');
     return {text:'完成'};
@@ -393,10 +393,14 @@ test('inline rework validates the archived hunk and returns to the same writer w
   await assert.rejects(engine.reviewDiff({...ids,stepId:step.id,selection:{...selection,lines:['旧记录']}}),/选区/);
   const next=await engine.reviewDiff({...ids,stepId:step.id,selection});
   const review=engine.resolve(next).run;
-  await until(()=>review.state==='completed' || review.state==='failed');
+  await until(()=>!engine.active.size && (review.state==='completed' || review.state==='failed'));
   assert.equal(review.state,'completed',review.error);
-  assert.equal(review.source.stepId,step.id);
-  assert.equal(review.source.startLine,1);
+  const saved=new Store(db);
+  try {
+    const source=saved.threads.get(ids.threadId).runs.find(run=>run.id===next.runId).source;
+    const {lines,...location}=selection;
+    assert.deepEqual(source,{kind:'diff-review',runId:ids.runId,stepId:step.id,...location});
+  } finally {saved.close();}
   assert.equal(review.steps.length,1);
   assert.equal(review.steps[0].roleId,step.roleId);
   assert.equal(calls[1].role.access,'write');

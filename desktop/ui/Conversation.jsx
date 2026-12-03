@@ -313,7 +313,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         </article>;
       return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
         <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
-        {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" onClick={()=>onInspect(run.source.runId,run.source.stepId)}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine} 行返工</button></div>}
+        {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" data-testid={'diff-review-origin-'+run.id} onClick={()=>{
+          const source=run.source;
+          const origin=thread.runs.find(item=>item.id===source.runId);
+          if(!onFileDiff || run.proposalId || origin?.proposalId || origin?.parallel) onInspect(source.runId,source.stepId);
+          else onFileDiff(source.runId,source.stepId,source.file,source);
+        }}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine}{run.source.endLine>run.source.startLine?'–'+run.source.endLine:''} 行返工</button></div>}
         <div className="user-message">
           <div className="user-meta">{ciRepair?'GitHub 检查返工':run.source?.kind==='automation'?'规则派发':'你'}<span>{timeText(run.createdAt)}</span></div>
           <div className="user-bubble">{ciRepair?<details className="text-fold" open={promptHit?true:undefined}>

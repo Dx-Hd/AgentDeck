@@ -669,7 +669,7 @@ class Engine {
     if(owner?.access!=='write') throw new Error('请先启用原项目的负责职位和写入权限。');
     const entry=edit?await this.visualDiff({threadId:thread.id,proposalId:edit.id}):step;
     const review=resolveDiffReview({step:entry,project:thread.project,selection:ref.selection});
-    const {instruction,lines,...anchor}=review;
+    const {instruction,lines,block,hunk,patchKey,...anchor}=review;
     const source={kind:'diff-review',runId:run.id,stepId:step.id,...anchor};
     if(edit && edit.state!=='accepted') {
       return this.visualSubmit({threadId:thread.id,proposalId:edit.id,project:thread.project,instruction},source);
@@ -688,6 +688,7 @@ class Engine {
       return {threadId:thread.id,runId:run.id,stepId:step.id};
     }
     const result=await this.prepareThread(thread.id,instruction);
+    if(!edit && !run.parallel && !run.proposalId) Object.assign(source,{block,hunk,patchKey});
     return this.startRun(result,instruction+'\n\n请由原职位执行，禁止二次委派。',roles,[owner.id],null,source);
   }
   async gitDeliveryContext(ref) {

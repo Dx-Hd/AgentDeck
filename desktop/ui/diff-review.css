@@ -1,7 +1,9 @@
 .diff-review-open { display: block; margin-bottom: 4px; }
 .project-patch.project-patch-review .diff-review-line { display: grid; grid-template-columns: 3.3em 3.3em minmax(0,1fr); padding: 0; align-items: stretch; }
 .project-patch-review .diff-review-gutter { padding: 0 3px; color: inherit; font: inherit; text-align: right; border-radius: 0; font-variant-numeric: tabular-nums; user-select: none; }
-.project-patch-review .diff-review-gutter:hover { background: var(--hover); text-decoration: underline; }
+.project-patch-review button.diff-review-gutter:hover { background: var(--hover); text-decoration: underline; }
+.diff-review-located .diff-review-line-text { background: var(--accent-bg); box-shadow: inset 3px 0 var(--accent); }
+.project-patch-review .diff-review-gutter[data-review-located="true"] { background: var(--accent-bg); color: var(--accent); font-weight: 700; }
 .project-patch-review .diff-review-line-text { padding-left: 8px; }
 .plugin-dialog[data-testid="diff-review-dialog"] { width: min(560px, calc(100vw - 28px)); }
 .diff-review-form { display: grid; gap: 10px; }
