@@ -21,20 +21,50 @@ for(const folder of [project,exportsDir,unavailable]) fs.mkdirSync(folder);
 process.env.AGENTDECK_DATA_DIR=profile;
 process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 const fixture=path.join(root,'adapter.cjs'),journal=path.join(root,'invocations.jsonl');
+const codexPath=path.join(root,'no-codex.exe'),testMarker='Windows 后台 Node 证据';
 const reply='已按旧规则核对已有的登记表。';
 const scenario='ARCH-R24';
 fs.copyFileSync(path.join(__dirname,'fixtures/delivery-1-cli.cjs'),path.join(root,'receipt-fixture.cjs'));
 fs.writeFileSync(fixture,"setTimeout(()=>require('./receipt-fixture.cjs'),750);\n");
-fs.writeFileSync(path.join(root,'case.json'),JSON.stringify({project,cases:{legacy:scenario}}));
+fs.writeFileSync(path.join(root,'case.json'),JSON.stringify({project,file:'delivery.txt',
+  cases:{legacy:scenario,autoPass:'ARCH-R26-PASS',autoFail:'ARCH-R26-FAIL'}}));
+fs.writeFileSync(path.join(project,'delivery.test.cjs'),`
+const fs=require('node:fs');
+require('node:test')(${JSON.stringify(testMarker)},()=>{
+  fs.appendFileSync('test-count.txt','1');
+  require('node:assert/strict').equal(fs.readFileSync('delivery.txt','utf8'),'ready');
+});
+`);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const store=new Store(path.join(profile,'workspace.sqlite'));
 try {
   store.set('project',project);
-  store.set('tools',{codex:path.join(root,'no-codex.exe'),antigravity:path.join(root,'no-agy.exe')});
+  store.set('tools',{codex:codexPath,antigravity:path.join(root,'no-agy.exe')});
   store.set('cliAdaptersV1',[{schemaVersion:1,protocol:'agentdeck-cli-v1',id:'receipt-fixture',name:'本机验收 CLI',
     executable:process.execPath,args:[fixture],access:['read','write'],revision:randomUUID()}]);
-  store.updateRole({id:'reviewer',provider:'receipt-fixture',model:'receipt-local'});
+  for(const id of ['manager','developer','reviewer']) store.updateRole({id,provider:'receipt-fixture',model:'receipt-local'});
+  store.saveProjectTeam(project,{roleIds:['manager','developer','reviewer'],autoReviewTest:'node:test'});
 } finally {store.close();}
+
+// Supply deterministic account windows through the real Codex quota parser.
+let usedPercent=75,quotaReads=0;
+const rpc=require(path.join(bundle,'desktop/core/rpc.cjs'));
+rpc.openRpc=({binary,cwd})=>{
+  assert.equal(binary,codexPath);
+  assert.equal(cwd,profile);
+  return {async request(method) {
+    if(method==='initialize') return {};
+    assert.equal(method,'account/rateLimits/read');
+    quotaReads++;
+    return {rateLimits:{primary:{usedPercent}}};
+  },notify(){},async close(){}};
+};
+const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
+const createProviders=providers.createProviders;
+providers.createProviders=(...args)=>{
+  const adapters=createProviders(...args);
+  return {...adapters,findBinary:(id,override)=>id==='codex'?codexPath:adapters.findBinary(id,override)};
+};
 
 dialog.showErrorBox=(title,message)=>{console.error(title+'：'+message);app.exit(1);};
 require(path.join(bundle,'desktop/main.cjs'));
@@ -130,6 +160,80 @@ async function verify() {
   assert.equal(fs.readFileSync(journal,'utf8').trim().split('\n').length,2);
   assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
   console.log('PASS Electron 规则编辑、目录选择 IPC、托盘隐藏时真实写入 UTF-8 Markdown、运行记录显示文件名及目录失效原因。两轮 CLI 各执行一次。');
+
+  await click('automation-new');
+  await type('automation-name','后台补测交付');
+  await type('automation-role','manager');
+  await type('automation-text','ARCH-R26-PASS。请 @开发工程师 写入交付，再请 @审查员 核对。');
+  await type('automation-type','interval');
+  await click('automation-save-delivery-toggle');
+  await choose(exportsDir);
+  await click('automation-codex-reserve-toggle');
+  await type('automation-codex-reserve-percent','25');
+  await click('automation-save');
+  const autoRule=await wait('后台补测规则保存',async()=>{
+    const value=await readRule();
+    return value.name==='后台补测交付' && value;
+  });
+  const runButton='automation-run-'+autoRule.id;
+  const initialJournal=fs.readFileSync(journal,'utf8');
+  await click(runButton);
+  const skipped=await wait('额度相等时跳过',async()=> (await readRule()).history.find(entry=>entry.state==='skipped'));
+  assert.match(skipped.error,/最低剩余额度 25%，保留 25%/);
+  assert.equal(quotaReads,1);
+  assert.equal(skipped.runId,'');
+  assert.equal(fs.readFileSync(journal,'utf8'),initialJournal);
+  assert.deepEqual(fs.readdirSync(project),['delivery.test.cjs']);
+  assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
+
+  usedPercent=20;
+  await click(runButton);
+  win.close();
+  await wait('协作自动化收纳到托盘',()=>!win.isDestroyed() && !win.isVisible());
+  const completed=await wait('后台补测、复审和保存完成',async()=> (await readRule()).history.find(entry=>entry.deliveryRecord?.state==='saved'));
+  assert.equal(win.isVisible(),false);
+  assert.equal(completed.autoReview.state,'resumed');
+  assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'1');
+  const archive=completed.deliveryRecord.filename;
+  assert.deepEqual(fs.readdirSync(exportsDir).sort(),[filename,archive].sort());
+  assert.match(fs.readFileSync(path.join(exportsDir,archive),'utf8'),/自动补测（node:test） · 通过 · 退出码 0/);
+  win.showInactive();
+  await wait('重新显示后台补测回执',async()=>String(await read('automation-history-auto-review-'+completed.runId)).includes('已接回原审查'));
+  await click('automation-overview-tab');
+  await wait('运行总览显示补测与保存回执',async()=>
+    String(await read('overview-auto-review-'+completed.runId)).includes('已接回原审查') &&
+    (await read('overview-delivery-record-'+completed.runId))==='交付记录已保存 · '+archive);
+  await click('overview-auto-review-'+completed.runId+'-log');
+  await wait('从总览打开实际通过日志',async()=>String(await read('verification-log-'+completed.autoReview.recordId)).includes(testMarker));
+
+  await click('nav-automations');
+  await click('automation-rules-tab');
+  await click('automation-edit-'+autoRule.id);
+  await type('automation-text','ARCH-R26-FAIL。请 @开发工程师 写入交付，再请 @审查员 核对。');
+  await click('automation-save');
+  await wait('保存失败补测场景',async()=> (await readRule()).text.includes('ARCH-R26-FAIL'));
+  await click(runButton);
+  const unverified=await wait('后台补测失败且保留待验证状态',async()=> (await readRule()).history.find(entry=>
+    entry.state==='failed' && entry.autoReview?.state==='unverified'));
+  assert.match(unverified.error,/原审查仍待验证/);
+  assert.equal(unverified.deliveryRecord,undefined);
+  await wait('规则显示补测后仍待验证',async()=>String(await read('automation-history-auto-review-'+unverified.runId)).includes('仍待验证'));
+  await click('automation-history-auto-review-'+unverified.runId+'-log');
+  await wait('从规则打开实际失败日志',async()=>String(await read('verification-log-'+unverified.autoReview.recordId)).includes('rejected'));
+  await click('nav-automations');
+  await click('automation-overview-tab');
+  await wait('总览显示补测后仍待验证',async()=>String(await read('overview-auto-review-'+unverified.runId)).includes('仍待验证'));
+  await click('automation-entry-task-'+unverified.runId);
+  await wait('打开原待验证审查任务',()=>read('run-attention-'+unverified.runId,'tagName'));
+  assert.equal(quotaReads,3);
+  assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'11');
+  assert.deepEqual(fs.readdirSync(exportsDir).sort(),[filename,archive].sort());
+  const calls=fs.readFileSync(journal,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(calls.filter(call=>call.scenario==='autoPass').map(call=>[call.stage,call.access]),
+    [['plan','read'],['developer','write'],['reviewer','read'],['reviewer','read'],['summary','read']]);
+  assert.deepEqual(calls.filter(call=>call.scenario==='autoFail').map(call=>[call.stage,call.access]),
+    [['plan','read'],['developer','write'],['reviewer','read']]);
+  console.log('PASS Electron 额度阈值跳过整轮、托盘内实际 Node 补测和原位复审、保存单份交付、失败时保留原审查及可打开的日志。');
 }
 
 verify().then(()=>app.exit(0),error=>{console.error(error);app.exit(1);});

@@ -52,6 +52,27 @@ function run(request) {
     write(cfg.newFile,cfg.newText,true);text='已在项目内新建点收单。';
   } else if(scenario==='legacy' && role==='reviewer' && p.access==='read') {
     text='已按旧规则核对已有的登记表。';
+  } else if(scenario==='autoPass' || scenario==='autoFail') {
+    if(p.outputSchema?.properties?.tasks) {
+      stage='plan';
+      text=JSON.stringify({reply:'分派开发和独立审查',tasks:[
+        {key:'write',role:'developer',goal:'写入本轮交付',after:[]},
+        {key:'review',role:'reviewer',goal:'核对本轮交付',after:['write']},
+      ]});
+    } else if(role==='developer') {
+      write(cfg.file,scenario==='autoPass'?'ready':'rejected');
+      text='已写入本轮交付。';
+    } else if(role==='reviewer' && p.access==='read') {
+      if(invocation>2 || invocation===2 && (scenario!=='autoPass' ||
+        !p.prompt.includes('自动补测 · 通过 · node:test') || !p.prompt.includes('Windows 后台 Node 证据'))) {
+        throw Error('Unexpected review invocation or missing test evidence');
+      }
+      text=JSON.stringify({verdict:invocation===2?'pass':'unverified',
+        summary:invocation===2?'已复审真实测试日志':'原审查仍待验证',checks:[]});
+    } else if(role==='manager' && p.access==='read') {
+      stage='summary';
+      text='已汇总后台开发、补测和原位复审。';
+    }
   }
   if(!text) throw Error('Unexpected role '+role+' in '+scenario);
   const replyHash=crypto.createHash('sha256').update(text).digest('hex');

@@ -342,7 +342,7 @@ class Engine {
       createdAt:now(),state:'queued',error:'',steps:[]};
     const team=!edit && !parallel && this.store.projectTeam(thread.project);
     if(team?.requiredTest) run.requiredTest=team.requiredTest;
-    if(team?.autoReviewTest && !workflow && !run.reviewOnly && (!source || source.kind==='followup')) {
+    if(team?.autoReviewTest && !workflow && !run.reviewOnly && (!source || ['followup','automation'].includes(source.kind))) {
       run.autoReviewTest=team.autoReviewTest;
     }
     const spec=normalizeAcceptance(criteria);

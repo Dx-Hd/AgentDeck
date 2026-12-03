@@ -9,6 +9,8 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {Automations}=require('../core/automations.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord,saveDeliveryRecord}=require('../core/delivery-record.cjs');
 const {Engine}=require('../core/engine.cjs');
+const {ProjectCommands}=require('../core/project-commands.cjs');
+const {ProjectVerification}=require('../core/project-verification.cjs');
 const {writeUtf8File}=require('../core/manifest-intake.cjs');
 const {Store}=require('../core/store.cjs');
 
@@ -31,6 +33,162 @@ async function setup(t) {
 
 const reply='已核对交付 📄\r\n';
 const defaults={name:'CON <每轮/交付>',roleId:'reviewer',text:'给出本轮交付。',schedule:{type:'manual'}};
+
+test('ordinary automation gates the whole round and archives only after actual Node verification and review',async t=>{
+  for(const scenario of ['quota','scheduled','manual','failed','still unverified','newer failed','disabled','read only']) {
+    await t.test(scenario,async t=>{
+      const {project,destination,database}=await setup(t);
+      const store=new Store(database);
+      const started=Promise.withResolvers(),release=Promise.withResolvers(),calls=[];
+      let task;
+      const engine=new Engine(store,{runStep:async ({role,schema,prompt,sessionId})=>{
+        calls.push({role:role.id,access:role.access,sessionId});
+        if(schema?.properties.tasks) return {text:JSON.stringify({reply:'安排开发和审查',tasks:[
+          {key:'write',role:'developer',goal:'写入交付文件',after:[]},
+          {key:'review',role:'reviewer',goal:'独立核对',after:['write']},
+        ]})};
+        if(role.id==='developer' && role.access==='write') await fs.writeFile(path.join(project,'delivery.txt'),'ready',{flag:'wx'});
+        if(schema?.properties.verdict) {
+          if(!sessionId) {started.resolve();await release.promise;}
+          else {
+            assert.match(prompt,/自动补测 · 通过 · node:test[\s\S]*真实 Node 证据/);
+            if(scenario==='newer failed') {
+              const latest=await verification.run({...task,kind:'test',scriptId:'node:test'});
+              assert.deepEqual([latest.state,latest.exitCode],['failed',1]);
+            }
+          }
+          return {sessionId:'same-review',text:JSON.stringify({verdict:sessionId && scenario!=='still unverified'?'pass':'unverified',
+            summary:sessionId?'复审意见':'原始审查意见',checks:[]})};
+        }
+        return {text:'已核对交付'};
+      }});
+      const commands=new ProjectCommands();
+      const verification=new ProjectVerification({engine,commands,dataDir:project,browser:{close(){}}});
+      engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
+      engine.requiredValidation=(...args)=>verification.runRequired(...args);
+      const configure=autoReviewTest=>store.saveProjectTeam(project,{roleIds:store.roles.map(role=>role.id),autoReviewTest,
+        ...(['scheduled','newer failed'].includes(scenario)?{requiredTest:'node:test'}:{})});
+      try {
+        await fs.writeFile(path.join(project,'delivery.test.cjs'),`
+          const fs=require('node:fs');
+          require('node:test')('真实 Node 证据',()=>{
+            fs.appendFileSync('test-count.txt','1');
+            require('node:assert/strict').equal(fs.readFileSync('delivery.txt','utf8'),${JSON.stringify(scenario==='failed'?'reject':'ready')});
+            if(${scenario==='newer failed'}) require('node:assert/strict').equal(fs.readFileSync('test-count.txt','utf8'),'1');
+          });
+        `);
+        configure(scenario==='disabled'?'':'node:test');
+        let clock=Date.now(),quotaReads=0;
+        const automations=new Automations({store,now:()=>clock,dispatch:job=>engine.dispatchAutomation(job),
+          readCodexQuota:async (_signal,reserve)=>{
+            quotaReads++;
+            const remainingPercent=scenario==='quota'?25:80;
+            return {status:'ready',windows:[{remainingPercent}],aboveReserve:remainingPercent>reserve,
+              minimumRemainingPercentText:String(remainingPercent)};
+          }});
+        const rule=await automations.save({...defaults,project,roleId:scenario==='read only'?'reviewer':'manager',
+          text:scenario==='read only'?'只读检查，不要修改文件。':'请 @开发工程师 写入交付，再请 @审查员 独立核对。',
+          schedule:scenario==='scheduled'?{type:'interval',minutes:1}:defaults.schedule,
+          codexReservePercent:25,recoveryPolicy:{maxRetries:1},deliveryDirectory:destination,
+          ...(scenario==='read only'?{}:{acceptance:{path:'delivery.txt',freshness:'changed'}})});
+        const latest=()=>automations.snapshot().rules[0].history[0];
+        if(scenario==='scheduled') {clock=rule.nextAt;await automations.tick();}
+        else await automations.run(rule.id);
+        assert.equal(quotaReads,1);
+        if(scenario==='quota') {
+          assert.match(latest().error,/最低剩余额度 25%，保留 25%/);
+          assert.deepEqual([latest().state,calls.length,store.threads.size],['skipped',0,0]);
+          assert.deepEqual(await fs.readdir(project),['delivery.test.cjs']);
+          assert.deepEqual(await fs.readdir(destination),[]);
+          return;
+        }
+        task=latest();
+        const {run}=engine.resolve(task);
+        if(scenario!=='read only') {
+          await waitFor(()=>run.steps.some(step=>step.kind==='review' && step.state==='running'));
+          await started.promise;
+          // Editing the project during the round cannot change the selected script.
+          configure(scenario==='disabled'?'node:test':'npm:test:changed');
+          release.resolve();
+        }
+        await waitFor(()=>run.finishedAt);
+        const review=run.steps.find(step=>step.kind==='review');
+        const record=run.verifications?.[0];
+        const overview=()=>automations.readOverview({range:'week'}).entries.find(entry=>entry.runId===run.id);
+        if(scenario==='scheduled' || scenario==='manual') {
+          await waitFor(()=>run.deliveryRecord?.state==='saved');
+          assert.deepEqual([latest().trigger,run.state,run.autoReviewTest,run.verifications.length],
+            [scenario==='scheduled'?'schedule':'manual','completed','node:test',1]);
+          assert.deepEqual([record.state,record.exitCode,Boolean(record.required),review.attempt,review.verdict,review.attemptHistory[0].verdict],
+            ['passed',0,scenario==='scheduled',2,'pass','unverified']);
+          assert.deepEqual(record.reviewContinuation,{stepId:review.id,expectedAttempt:1,state:'resumed'});
+          assert.deepEqual(calls.map(({role,access})=>[role,access]),
+            [['manager','read'],['developer','write'],['reviewer','read'],['reviewer','read'],['manager','read']]);
+          assert.equal(calls[3].sessionId,'same-review');
+          const {filename}=run.deliveryRecord;
+          assert.deepEqual(await fs.readdir(destination),[filename]);
+          assert.match(await fs.readFile(path.join(destination,filename),'utf8'),/自动补测（node:test） · 通过 · 退出码 0/);
+          assert.deepEqual(latest().deliveryRecord,overview().deliveryRecord);
+          assert.equal(latest().autoReview.state,'resumed');
+        } else if(scenario==='failed' || scenario==='still unverified') {
+          assert.equal(run.state,'failed');
+          assert.deepEqual([run.verifications.length,review.verdict,run.recovery.used],[1,'unverified',0]);
+          assert.equal(latest().autoReview.state,'unverified');
+          if(scenario==='failed') {
+            assert.deepEqual([record.state,record.exitCode,record.reviewContinuation.state,review.attempt || 1],
+              ['failed',1,'skipped',1]);
+            assert.match(review.output,/原始审查意见/);
+            assert.deepEqual(calls.map(call=>call.role),['manager','developer','reviewer']);
+          } else {
+            assert.deepEqual([record.state,record.reviewContinuation.state,review.attempt],['passed','resumed',2]);
+          }
+          assert.equal(run.deliveryRecord,undefined);
+          assert.deepEqual(await fs.readdir(destination),[]);
+        } else if(scenario==='newer failed') {
+          assert.deepEqual(run.verifications.map(item=>[item.state,item.exitCode,Boolean(item.required)]),
+            [['passed',0,false],['failed',1,false],['failed',1,true]]);
+          assert.equal(run.state,'failed');
+          assert.match(run.error,/项目必跑测试未通过/);
+          assert.equal(run.deliveryRecord,undefined);
+          assert.deepEqual(await fs.readdir(destination),[]);
+        } else {
+          assert.equal(run.verifications,undefined);
+          assert.equal(latest().autoReview,undefined);
+          assert.equal(run.state,scenario==='read only'?'completed':'failed');
+          await assert.rejects(fs.stat(path.join(project,'test-count.txt')),{code:'ENOENT'});
+        }
+        assert.deepEqual(overview().autoReview,latest().autoReview);
+        if(record) {
+          assert.match(record.log,/真实 Node 证据/);
+          assert.equal(await fs.readFile(path.join(project,'test-count.txt'),'utf8'),scenario==='newer failed'?'111':'1');
+        }
+      } finally {
+        release.resolve();
+        await engine.stop();
+        await verification.close();
+        store.close();
+      }
+    });
+  }
+});
+
+test('required test reuse ignores other scripts and expires after another writer finishes',async ()=>{
+  const thread={project:process.cwd()};
+  const tested=[];
+  const verification=new ProjectVerification({engine:{save(){}},dataDir:thread.project,commands:{
+    async runTest(_project,scriptId) {tested.push(scriptId);return {state:'passed',exitCode:0};},
+  }});
+  const automatic={kind:'test',scriptId:'npm:test:required',automaticReview:true,state:'passed',exitCode:0,startedAt:20,finishedAt:30};
+  const laterOther={kind:'test',scriptId:'npm:test:other',state:'failed',exitCode:1,startedAt:31,finishedAt:40};
+  const run={source:{kind:'automation'},requiredTest:automatic.scriptId,steps:[{access:'write',finishedAt:10}],
+    verifications:[automatic,laterOther]};
+  assert.equal(await verification.runRequired(thread,run,thread.project),automatic);
+  assert.deepEqual(tested,[]);
+  run.steps.push({access:'write',finishedAt:50});
+  const fresh=await verification.runRequired(thread,run,thread.project);
+  assert.notEqual(fresh,automatic);
+  assert.deepEqual([fresh.required,fresh.state,tested],[true,'passed',[automatic.scriptId]]);
+});
 
 test('manual rule snapshots its folder, waits for validation and saves once across notifications and restart without hard links',async t=>{
   const {project,destination,other,database}=await setup(t);

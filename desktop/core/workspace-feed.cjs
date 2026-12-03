@@ -2,6 +2,7 @@
 
 const {randomUUID}=require('node:crypto');
 const {StreamDetail}=require('./stream-detail.cjs');
+const {automaticReviewStatus}=require('./automation-recovery.cjs');
 
 function requireThreadId(id) {
   if(typeof id!=='string' || !id || id.length>256) throw new Error('请选择要打开的任务对话。');
@@ -17,7 +18,7 @@ function automationStatus(thread) {
     if(run.source?.kind!=='automation') continue;
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
-      run.recovery,run.deliveryRecord,Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))]);
+      run.recovery,run.deliveryRecord,automaticReviewStatus(run),Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))]);
   }
   return rows.length?JSON.stringify(rows):'';
 }

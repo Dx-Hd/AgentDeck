@@ -35,6 +35,21 @@ function category(state,automatic) {
   return 'attention';
 }
 
+function automaticReviewStatus(run) {
+  const record=run.verifications?.find(item=>item?.automaticReview);
+  const continuation=record?.reviewContinuation;
+  if(!continuation) return undefined;
+  let state='testing';
+  if(continuation.state==='skipped') state='unverified';
+  if(continuation.state==='resumed') {
+    const step=run.steps.find(item=>item.id===continuation.stepId);
+    const resumedAttempt=continuation.expectedAttempt+1;
+    const resumed=step?.attempt===resumedAttempt?step:step?.attemptHistory?.find(item=>item.attempt===resumedAttempt);
+    state=resumed?.verdict==='unverified'?'unverified':'resumed';
+  }
+  return {state,recordId:record.id};
+}
+
 function fromRule(rule,entry) {
   return {key:rule.id+'/'+entry.occurrence,ruleId:rule.id,ruleName:rule.name,project:rule.project,
     at:entry.at,trigger:entry.trigger,state:entry.state,error:entry.error || '',roleId:rule.roleId || '',
@@ -80,7 +95,7 @@ function overview(store,rules,now) {
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         error:run.error || (run.state==='failed'?step?.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
-        ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{}),
+        ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{}),autoReview:automaticReviewStatus(run),
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
   }
@@ -96,7 +111,7 @@ function overview(store,rules,now) {
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
       record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
-      record.deliveryRecord?.filename,record.deliveryRecord?.error].join('\0')+'\n');
+      record.deliveryRecord?.filename,record.deliveryRecord?.error,record.autoReview?.state,record.autoReview?.recordId].join('\0')+'\n');
   }
   return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
 }
@@ -125,4 +140,4 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview};
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus};

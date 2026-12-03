@@ -61,6 +61,15 @@ export function DeliveryRecordStatus({record,testId}) {
     {record.error && <> · {record.error}</>}</p>;
 }
 
+export function AutomaticReviewStatus({review,onOpenLog,testId}) {
+  if(!review) return null;
+  const labels={testing:'正在自动补测',resumed:'自动补测后已接回原审查',unverified:'自动补测后仍待验证'};
+  return <p data-testid={testId}>{labels[review.state]}
+    {review.recordId && review.state!=='testing' && <> · <button type="button" className="automation-link"
+      data-testid={testId+'-log'} onClick={()=>onOpenLog(review.recordId)}>查看测试日志</button></>}
+  </p>;
+}
+
 export function RecoveryLog({recovery,policy,steps=[],testId}) {
   const providerName=useProviderName();
   const events=recovery?.events || [];
@@ -156,7 +165,9 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
               <time title={new Date(item.at).toLocaleString('zh-CN',{hour12:false})}>{stamp(item.at)}</time><span>{item.trigger==='schedule'?'定时':'手动'}</span>
               {item.roleName && <span>{item.roleName}</span>}</div>
             {item.error && <p className="overview-error">{item.error}</p>}
-              <DeliveryRecordStatus record={item.deliveryRecord} testId={'overview-delivery-record-'+item.runId}/>
+            <AutomaticReviewStatus review={item.autoReview} testId={'overview-auto-review-'+item.runId}
+              onOpenLog={recordId=>onOpenTask(item.threadId,item.runId,recordId)}/>
+            <DeliveryRecordStatus record={item.deliveryRecord} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>
           <div className="overview-links">

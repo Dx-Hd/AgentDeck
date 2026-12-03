@@ -4,7 +4,7 @@ const {randomUUID} = require('node:crypto');
 const path = require('node:path');
 const {directory} = require('./workspace.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
-const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview} = require('./automation-recovery.cjs');
+const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus} = require('./automation-recovery.cjs');
 
 const setting = 'automations.v1';
 const minute = 60000;
@@ -141,7 +141,7 @@ class Automations {
     if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。'};
     const stepError=['failed','interrupted','cancelled'].includes(run.state)?run.steps?.find(step=>step.error)?.error:'';
     return {...entry,state:run.state,error:run.error || stepError || '',finishedAt:run.finishedAt || null,
-      ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{})};
+      ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{}),autoReview:automaticReviewStatus(run)};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {

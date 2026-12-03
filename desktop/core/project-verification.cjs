@@ -189,6 +189,14 @@ class ProjectVerification {
     const active=[...this.active.values()].find(job=>job.runId===run.id);
     if(active) await awaitExisting(active.job,signal);
     if(signal?.aborted) return null;
+    if(run.source?.kind==='automation') {
+      const existing=run.verifications?.findLast(record=>record?.kind==='test' && record.scriptId===run.requiredTest);
+      if(existing?.automaticReview && existing.state==='passed' && existing.exitCode===0 &&
+        run.steps.every(step=>step.access!=='write' || step.finishedAt<=existing.startedAt)) {
+        existing.required=true;
+        return existing;
+      }
+    }
     return this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true},signal);
   }
   async recheckRequired(reference) {

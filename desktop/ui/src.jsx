@@ -387,13 +387,16 @@ function App() {
     navigate('workflows');
     setPageTarget(saved.id);
   }
-  function openExecution(threadId,runId) {
+  function openExecution(threadId,runId,verificationId) {
     if(!threadId) return;
     selectThread(threadId);
     if(runId) {
       jumpToRun.current={threadId,runId};
-      setInspected({run:runId,step:null,panel:'run'});
-      if(!window.matchMedia('(max-width: 1000px)').matches) setRailOpen(true);
+      if(verificationId) showVerification(runId,verificationId);
+      else {
+        setInspected({run:runId,step:null,panel:'run'});
+        if(!window.matchMedia('(max-width: 1000px)').matches) setRailOpen(true);
+      }
     }
   }
   function openSearchHit(hit) {
