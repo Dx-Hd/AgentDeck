@@ -352,6 +352,9 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,pending}) {
   const parents = (step.dependsOn || []).map(id=>(run.steps||[]).find(s=>s.id===id)).filter(Boolean);
   const files=Array.isArray(step.files)?step.files:[];
   const supplementSubmission=step.supplementSubmissions?.at(-1);
+  const evidence=step.changeEvidence;
+  const diffSource=evidence?.source==='workspace'?'工作台写前写后采集':evidence?.source==='cli'?'CLI 自报差异':
+    !run.parallel && !run.proposalId && !run.workflow && step.state!=='running'?'来源未标记':'';
   return <div className="timeline-detail">
     <div className="step-connection" data-testid={'step-model-'+step.id}><Icon name="terminal" size={13}/>{providerName(step.provider)} · {step.model || 'CLI 默认'}{step.effort?' · '+effortName(step.effort):''}</div>
     <Delivery step={step} run={run} onInspect={onInspect} details/>
@@ -367,7 +370,9 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,pending}) {
     {step.previewNote && <div className="detail-section"><label>用户的试用记录</label><p>{step.previewNote}</p></div>}
     {files.length>0 && <div className="detail-section"><label>{run.parallel?'此隔离副本的文件':'涉及文件'}</label>{files.map((f,i)=>
       <button key={f+'-'+i} className="artifact" title={f} type="button" onClick={()=>onArtifact(thread.id,f,run.proposalId,run.id,step.id)}><Icon name="file" size={14}/><span>{key==='files' && position===i?origin:f}</span><Icon name="open" size={12}/></button>)}</div>}
-    {step.diff && <details className="text-fold" data-testid={'diff-'+step.id} open={key==='diff'?true:undefined}><summary>查看差异</summary><pre>{key==='diff'?origin:step.diff}</pre></details>}
+    {step.diff && <details className="text-fold" data-testid={'diff-'+step.id} open={key==='diff'?true:undefined}><summary>查看差异{diffSource?' · '+diffSource:''}{evidence?.excerpt?' · 节选':''}</summary><pre>{key==='diff'?origin:step.diff}</pre></details>}
+    {evidence?.source==='files' && <p>仅有文件名</p>}
+    {evidence?.captureComplete===false && <p>工作区采集不完整</p>}
     {step.sessionId && <details className="text-fold session"><summary>会话编号</summary><code>{step.sessionId}</code></details>}
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
     {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}

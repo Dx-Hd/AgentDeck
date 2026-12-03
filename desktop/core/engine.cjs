@@ -1190,8 +1190,13 @@ class Engine {
     step.rawOutput='';
     if(step.branchAcceptance) {delete step.branchProviderAttempt;delete step.branchCheckPending;}
     const previousDiff=step.diff || '', previousFiles=step.files || [];
+    const ordinaryWrite=step.access==='write' && P.ordinaryProjectRun(run) && project===thread.project;
+    if(ordinaryWrite) {
+      delete step.changeEvidence;
+      step.diff='';step.files=[];
+    }
     this.save(thread);
-    let baseline,inProviderCall=false,emptyReceipt=false;
+    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false;
     try {
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
@@ -1216,7 +1221,7 @@ class Engine {
           if(type==='submitted' && Number.isInteger(pid) && pid>0) recordSupplementSubmission();
         }:undefined,
         onUpdate:patch=>{
-          if(signal.aborted || step.state!=='running') return;
+          if(signal.aborted || completed || step.state!=='running') return;
           if(patch.text!==undefined) {
             if(typeof patch.text==='string' && patch.text.trim()) control.sawReplyText=true;
             if(!schema) step.output=P.bounded(patch.text,160000);
@@ -1268,7 +1273,10 @@ class Engine {
         step.output=step.parentStepId?receipt.reply:P.bounded(receipt.reply,160000);
         if(receipt.protocol) step.rawOutput=P.bounded(response.text,160000);
       }
-      step.state='completed';
+      if(ordinaryWrite) {
+        completed=true;
+        this.stepControls.delete(step.id);
+      } else step.state='completed';
       if(step.branchAcceptance) {
         step.branchProviderAttempt=step.attempt || 1;step.branchCheckPending=true;
         step.rawOutput ||= P.bounded(response.text,160000);
@@ -1278,8 +1286,9 @@ class Engine {
         this.save(thread);
         await checkBranchDelivery(step,project,'reply');
       }
-      this.save(thread);
+      if(!ordinaryWrite) this.save(thread);
     } catch(err) {
+      completed=false;
       if(typeof err.providerOutput==='string') step.rawOutput=P.bounded(err.providerOutput,160000);
       step.state=signal.aborted?'cancelled':'failed';step.error=signal.aborted?'已停止。':errorText(err);
       if(!signal.aborted) {
@@ -1298,13 +1307,22 @@ class Engine {
     } finally {
       if(baseline) {
         try {
-          const after=await capture(project),changed=differences(baseline,after);
+          const after=await capture(project);
+          changed=differences(baseline,after);
+          captureComplete=baseline.complete && after.complete && !baseline.omitted.size && !after.omitted.size;
           if(!run.proposalId && !run.parallel) run.taskChanges=trackChanges(run.taskChanges,baseline,after);
-          step.files=Array.from(new Set([...previousFiles,...step.files,...changed.files])).slice(0,160);
-          if(changed.diff) step.diff=changed.diff;
-          else if(!step.diff) step.diff=previousDiff;
         } catch { /* CLI-provided diff and completion state remain available. */ }
       }
+      if(ordinaryWrite) {
+        const captured=Boolean(changed?.diff);
+        const files=captured?changed.files:step.files;
+        step.changeEvidence={source:captured?'workspace':step.diff?'cli':files.length?'files':'none',
+          files:files.slice(0,160),fileCount:files.length,captureComplete,excerpt:captured && changed.excerpt};
+      }
+      if(changed?.diff) step.diff=changed.diff;
+      else if(!ordinaryWrite && changed && !step.diff) step.diff=previousDiff;
+      if(ordinaryWrite || changed) step.files=Array.from(new Set([...previousFiles,...step.files,...(changed?.files || [])])).slice(0,160);
+      if(ordinaryWrite && completed) step.state='completed';
       step.finishedAt=now();recovery.finishEvent(run,step);
       this.stepControls.delete(step.id);
       if(control.transfer && !runSignal.aborted && !this.closing) {
