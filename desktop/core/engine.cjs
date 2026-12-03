@@ -97,6 +97,15 @@ class Engine {
     if(job && (id===undefined || job.id===id)) job.controller.abort();
     return job?.promise;
   }
+  async readAutomationCodexQuota(cwd,signal,reservePercent) {
+    if (this.closing || signal.aborted) return {status:'cancelled'};
+    const override=this.overrides.codex;
+    const binary=this.adapters.findBinary('codex',override);
+    if (!binary) return {status:'unavailable'};
+    const result=await this.adapters.readCodexRateLimits({binary,cwd,signal,reservePercent});
+    if (this.closing || signal.aborted) return {status:'cancelled'};
+    return override===this.overrides.codex && binary===this.adapters.findBinary('codex',override)?result:{status:'unavailable'};
+  }
   async listModels(provider,threadId,isolated=false) {
     if(this.closing) throw new Error('应用正在关闭。');
     if(!this.store.hasProvider(provider)) throw new Error('执行工具无效。');

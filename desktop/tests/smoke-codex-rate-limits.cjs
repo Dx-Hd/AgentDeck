@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {DatabaseSync} = require('node:sqlite');
 const {setTimeout: delay} = require('node:timers/promises');
 const {app, BrowserWindow, dialog} = require('electron');
 
@@ -158,15 +159,80 @@ async function verify() {
   await state('ready');
   assert.match(await read(card, 'textContent'), /剩余 81%/);
 
-  const closing = await start(6);
-  // Keep Electron alive long enough to observe asynchronous CLI cleanup.
-  const keepAlive = new BrowserWindow({show:false});
+  const snapshot = () => dom(() => window.agentDeck.snapshot());
+  const input = (id, value) => dom((id, value) => {
+    const field = document.querySelector('[data-testid="'+id+'"]');
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, value);
+    field.dispatchEvent(new Event(field.tagName === 'SELECT'?'change':'input', {bubbles:true}));
+  }, id, value);
+  await click('nav-automations');
+  await wait('自动化规则编辑入口', () => read('automation-new', 'tagName'));
+  await click('automation-new');
+  await wait('规则编辑窗口', () => read('automation-editor', 'open'));
+  assert.equal(await read('automation-codex-reserve-toggle', 'checked'), false);
+  assert.equal(await read('automation-codex-reserve-percent', 'tagName'), undefined);
+  await input('automation-name', '额度保留回归');
+  await input('automation-text', '本轮应因额度保留跳过');
+  await input('automation-type', 'interval');
+  await wait('间隔输入框', () => read('automation-minutes', 'tagName'));
+  await click('automation-codex-reserve-toggle');
+  await wait('显示保留比例输入框', () => read('automation-codex-reserve-percent', 'tagName'));
+  await input('automation-codex-reserve-percent', '100');
+  await click('automation-save');
+  const rule = await wait('保存带保留比例的规则', async () => (await snapshot()).automations.rules.find(item => item.name === '额度保留回归'));
+  const detail = 'automation-codex-reserve-'+rule.id;
+  assert.equal(await wait('详情显示保留值', () => read(detail, 'textContent')), '100%');
+  assert.equal(rule.codexReservePercent, 100);
+  assert.equal(requests.length, 6);
+  const run = 'automation-run-'+rule.id;
+  await click(run);
+  const ruleRead = await wait('规则读取额度', () => requests[6]);
+  assert.equal(ruleRead.binary, next);
+  ruleRead.response.resolve({rateLimits:{primary:{usedPercent:12},secondary:{usedPercent:22}}});
+  const skipped = await wait('规则实际运行历史', async () => (await snapshot()).automations.rules[0].history.find(entry => entry.state === 'skipped'));
+  assert.equal(skipped.trigger, 'manual');
+  assert.equal(skipped.runId, '');
+  const history = 'automation-history-'+rule.id;
+  assert.match(await wait('历史显示额度原因', async () => {
+    const value = await read(history, 'textContent');
+    return value?.includes('保留 100%') && value;
+  }), /已跳过.*最低剩余额度 78%，保留 100%/);
+  assert.equal((await snapshot()).threads.length, 0);
+
+  await wait('规则可再次运行', async () => (await read(run, 'disabled')) === false);
+  await click(run);
+  const closingRule = await wait('再次读取额度', () => requests[7]);
+  await open();
+  const closing = await start(8);
   win.close();
+  assert.equal(win.isDestroyed(), false);
   assert.equal(closing.signal.aborted, true);
+  assert.equal(closingRule.signal.aborted, false);
   closing.response.resolve(data(3));
-  await wait('关闭窗口后清理读取', () => closing.closed);
+  await wait('收进托盘后清理工具读取', () => closing.closed);
+
+  // Main still performs normal shutdown. Hold the final exit until the DB assertions finish.
+  app.on('will-quit', event => event.preventDefault());
+  app.quit();
+  await wait('退出时取消自动化读取', () => closingRule.signal.aborted);
+  closingRule.response.resolve(data(3));
+  await wait('退出时清理自动化读取', () => closingRule.closed);
+  const db = new DatabaseSync(path.join(profile, 'workspace.sqlite'), {readOnly:true});
+  try {
+    await wait('取消读取后的持久化跳过记录', () => {
+      const [saved] = JSON.parse(db.prepare('SELECT body FROM settings WHERE key=?').get('automations.v1').body);
+      if (saved.pending) return false;
+      assert.equal(saved.enabled, true);
+      assert.equal(saved.history.length, 2);
+      assert.equal(saved.history[0].state, 'skipped');
+      assert.match(saved.history[0].error, /读取已取消.*可重试/);
+      assert.equal(saved.history[1].occurrence, skipped.occurrence);
+      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 0);
+      return true;
+    });
+  } finally {db.close();}
   console.log('PASS Codex quota card: idle with the default project, manual and duplicate clicks, loading, window labels and reset, login error and retry, stale navigation and CLI responses, window close.');
-  return keepAlive;
+  console.log('PASS 自动化额度保留：编辑默认关闭、保存并显示 100%、立即运行后显示 78% 跳过、托盘继续确认、退出取消并写入可重试历史、持久化任务数为 0。');
 }
 
-verify().then(keepAlive => {keepAlive.destroy(); app.quit();}, error => {console.error(error.stack || error); app.exit(1);});
+verify().then(() => app.exit(0), error => {console.error(error.stack || error); app.exit(1);});

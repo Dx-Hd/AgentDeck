@@ -28,9 +28,149 @@ function memory(t,options={}) {
     return {threadId:thread.id,runId:run.id};
   };
   const automations=new Automations({store,now:()=>clock.at,resolveCommand:options.resolveCommand,resolveWorkflow:options.resolveWorkflow,
+    readCodexQuota:async (signal,reserve)=>{
+      const result=await options.readCodexQuota?.(signal);
+      if (result?.status!=='ready') return result;
+      const minimum=Math.min(...result.windows.map(window=>window.remainingPercent));
+      return {...result,aboveReserve:minimum>reserve,minimumRemainingPercentText:String(minimum)};
+    },
     dispatch:async input=>{calls.push(input);return options.dispatch?options.dispatch(input,saveRun):saveRun(input);}});
-  return {store,clock,calls,rules:automations};
+  return {store,clock,calls,saveRun,rules:automations};
 }
+
+const quota=(...remaining)=>({status:'ready',windows:remaining.map(remainingPercent=>({remainingPercent}))});
+
+test('quota is opt-in and both triggers require the lowest readable percentage to exceed the reserve',async t=>{
+  let result=quota(60.01),reads=0;
+  const {rules,clock,calls,store}=memory(t,{readCodexQuota:()=>{reads++;return result;}});
+  const rule=await rules.save({...task,schedule:{type:'interval',minutes:1}});
+  await rules.run(rule.id);
+  assert.equal(reads,0);
+  for (const invalid of [-1,101,'60',NaN]) await assert.rejects(rules.save({...rule,codexReservePercent:invalid}),/保留百分比/);
+  await rules.save({...rule,codexReservePercent:60});
+  assert.ok((await rules.run(rule.id)).runId);
+  result=quota(99,60);
+  clock.at+=minute;
+  await rules.tick();
+  assert.match(rules.get(rule.id).history[0].error,/最低剩余额度 60%，保留 60%/);
+  assert.equal(rules.get(rule.id).history[0].trigger,'schedule');
+  assert.equal(rules.get(rule.id).nextAt,clock.at+minute);
+  result=quota(59.99);
+  assert.equal(await rules.run(rule.id),null);
+  const entry=rules.get(rule.id).history[0];
+  assert.equal(entry.state,'skipped');
+  assert.equal(entry.trigger,'manual');
+  assert.match(entry.error,/最低剩余额度 59\.99%，保留 60%/);
+  assert.equal(store.threads.size,2);
+  await rules.save({...rule,codexReservePercent:null});
+  await rules.run(rule.id);
+  assert.equal(reads,3);
+  assert.equal(calls.length,3);
+});
+
+test('ambiguous or failed reads produce one retryable skip and preserve enabled and next scheduled time',async t=>{
+  let read;
+  const {rules,clock,calls}=memory(t,{readCodexQuota:()=>read()});
+  const rule=await rules.save({...task,codexReservePercent:0,schedule:{type:'interval',minutes:1}});
+  const outcomes=[()=>{throw new Error('read failed');},()=>({status:'login-required'}),()=>quota(),()=>quota(90,NaN),()=>quota(0)];
+  for (const [index,outcome] of outcomes.entries()) {
+    read=outcome;
+    clock.at+=minute;
+    await Promise.all([rules.tick(),rules.tick()]);
+    const current=rules.get(rule.id);
+    assert.equal(current.history.length,index+1);
+    assert.equal(current.history[0].state,'skipped');
+    assert.match(current.history[0].error,index===4?/最低剩余额度 0%，保留 0%/:/保留 0%.*可重试/);
+    assert.equal(current.enabled,true);
+    assert.equal(current.nextAt,clock.at+minute);
+    assert.equal(current.pending,null);
+  }
+  assert.equal(calls.length,0);
+  read=()=>quota(78);
+  clock.at+=minute;
+  await rules.tick();
+  assert.equal(calls.length,1);
+});
+
+test('preparation precedes a fresh quota read, and a receipt during preparation bypasses it',async t=>{
+  let prepare,entered,reads=0;
+  let remaining=99;
+  const {rules,saveRun,calls}=memory(t,{resolveCommand:async()=>{
+    entered?.resolve();
+    await prepare?.promise;
+    return {text:'已准备'};
+  },readCodexQuota:()=>{reads++;return quota(remaining);}});
+  const rule=await rules.save({...task,command:{pluginId:'check',commandId:'read'},codexReservePercent:78.2});
+  prepare=Promise.withResolvers();
+  entered=Promise.withResolvers();
+  const first=rules.run(rule.id);
+  await entered.promise;
+  assert.equal(reads,0);
+  remaining=78.19999999999999;
+  prepare.resolve();
+  assert.equal(await first,null);
+  assert.equal(reads,1);
+  assert.match(rules.get(rule.id).history[0].error,/最低剩余额度 78\.19999999999999%，保留 78\.2%/);
+  prepare=Promise.withResolvers();
+  entered=Promise.withResolvers();
+  const second=rules.run(rule.id);
+  await entered.promise;
+  const {occurrence}=rules.get(rule.id).pending;
+  const receipt=saveRun({project,source:{kind:'automation',id:rule.id,occurrence}});
+  prepare.resolve();
+  assert.deepEqual(await second,receipt);
+  assert.equal(reads,1);
+  assert.equal(calls.length,0);
+});
+
+test('a receipt arriving during an aborted quota read wins over the skip and remains live',async t=>{
+  const entered=Promise.withResolvers();
+  const result=Promise.withResolvers();
+  let reads=0;
+  const {rules,clock,calls,saveRun}=memory(t,{readCodexQuota:signal=>{reads++;entered.resolve(signal);return result.promise;}});
+  const rule=await rules.save({...task,codexReservePercent:100,schedule:{type:'interval',minutes:1}});
+  const manual=rules.run(rule.id);
+  const signal=await entered.promise;
+  const {occurrence}=rules.get(rule.id).pending;
+  await assert.rejects(rules.run(rule.id),/还未结束/);
+  clock.at+=minute;
+  const tick=rules.tick();
+  const receipt=saveRun({project,source:{kind:'automation',id:rule.id,occurrence}},'running');
+  const stopped=rules.stop();
+  assert.equal(signal.aborted,true);
+  result.resolve(quota(0));
+  assert.deepEqual(await manual,receipt);
+  await Promise.all([stopped,tick]);
+  assert.equal(reads,1);
+  assert.equal(calls.length,0);
+  const history=rules.snapshot().rules[0].history;
+  assert.match(history[0].error,/上一轮仍在执行/);
+  assert.equal(history[1].state,'running');
+  assert.equal(history[1].runId,receipt.runId);
+});
+
+test('stopping or pausing a reserved scheduled occurrence prevents dispatch without duplicating its record',async t=>{
+  for (const stop of [true,false]) {
+    const entered=Promise.withResolvers();
+    const result=Promise.withResolvers();
+    const {rules,clock,calls,store}=memory(t,{readCodexQuota:signal=>{entered.resolve(signal);return result.promise;}});
+    const rule=await rules.save({...task,codexReservePercent:60,schedule:{type:'interval',minutes:1}});
+    clock.at+=minute;
+    const tick=rules.tick();
+    const signal=await entered.promise;
+    const stopped=stop?rules.stop():rules.toggle(rule.id,false);
+    assert.equal(signal.aborted,stop);
+    result.resolve(quota(78));
+    await Promise.all([tick,stopped]);
+    const resumed=memory(t,{store,readCodexQuota:()=>quota(78)});
+    resumed.clock.at=clock.at;
+    await resumed.rules.tick();
+    assert.equal(calls.length+resumed.calls.length,0);
+    assert.equal(resumed.rules.get(rule.id).history.length,1);
+    assert.equal(resumed.rules.get(rule.id).history[0].state,'skipped');
+    assert.equal(resumed.rules.get(rule.id).enabled,stop);
+  }
+});
 
 test('a bound flow uses the original local schedule date and saved inputs after a midnight wake',async t=>{
   const invocations=[];
@@ -243,8 +383,9 @@ test('daily and weekly rules use local dates and avoid an offline backlog across
 test('overlap is prevented during dispatch and until the underlying run finishes, even after many skipped slots',async t=>{
   const gate=Promise.withResolvers();
   const entered=Promise.withResolvers();
-  const {store,rules,clock,calls}=memory(t,{dispatch:async(input,saveRun)=>{entered.resolve();await gate.promise;return saveRun(input,'running');}});
-  const rule=await rules.save({...task,schedule:{type:'interval',minutes:1}});
+  let reads=0;
+  const {store,rules,clock,calls}=memory(t,{readCodexQuota:()=>{reads++;return quota(78);},dispatch:async(input,saveRun)=>{entered.resolve();await gate.promise;return saveRun(input,'running');}});
+  const rule=await rules.save({...task,codexReservePercent:60,schedule:{type:'interval',minutes:1}});
   const manual=rules.run(rule.id);
   await entered.promise;
   await assert.rejects(rules.run(rule.id),/还未结束/);
@@ -258,6 +399,7 @@ test('overlap is prevented during dispatch and until the underlying run finishes
   for(let i=0;i<44;i++) {clock.at+=minute;await rules.tick();}
   const current=rules.snapshot().rules[0];
   assert.equal(calls.length,1);
+  assert.equal(reads,1);
   assert.equal(current.busy,true);
   assert.ok(current.history.some(entry=>entry.runId===ids.runId && entry.state==='running'));
   store.threads.get(ids.threadId).runs[0].state='completed';
@@ -274,22 +416,24 @@ test('restart reuses an existing engine receipt, or replays the original deliver
     const dbFile=path.join(base,String(accepted)+'.sqlite');
     const first=new Store(dbFile);
     let pending;
-    const a=memory(t,{store:first,dispatch:(input,saveRun)=>{
+    const a=memory(t,{store:first,readCodexQuota:()=>quota(78),dispatch:(input,saveRun)=>{
       pending=structuredClone(first.settings.get(prefs));
       return accepted?saveRun(input):{threadId:'missing',runId:'missing'};
     }});
-    const rule=await a.rules.save(task);
+    const rule=await a.rules.save({...task,codexReservePercent:60});
     const receipt=await a.rules.run(rule.id);
     // Recreate a process exit after durable reservation and before acknowledgment.
     first.set(prefs,pending);
     first.close();
     const second=new Store(dbFile);
     try {
-      const b=memory(t,{store:second});
+      let reads=0;
+      const b=memory(t,{store:second,readCodexQuota:()=>{reads++;return quota(78);}});
       if(accepted) second.setRoleEnabled('reviewer',false);
       await Promise.all([b.rules.tick(),b.rules.tick()]);
       const [item]=b.rules.snapshot().rules;
       assert.equal(b.calls.length,accepted?0:1);
+      assert.equal(reads,accepted?0:1);
       assert.equal(item.history.length,1);
       assert.equal(item.history[0].state,'completed');
       assert.equal(item.history[0].occurrence,a.calls[0].source.occurrence);

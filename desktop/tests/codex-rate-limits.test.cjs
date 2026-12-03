@@ -3,6 +3,9 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const subprocess = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 // Run real stdio framing and teardown against a child which accepts only the
 // initialize handshake followed by the account window request.
@@ -57,6 +60,67 @@ test('Codex account quota uses the selected app-server and only returns display 
   ]});
   await check({result:{rateLimits:{limitId:null, primary:null, secondary:{usedPercent:0}}}},
     {status:'ready', windows:[{kind:'secondary', remainingPercent:100}]});
+
+  await t.test('decimal account usage gates reserved occurrences and persists exact skip messages', async t => {
+    const {Automations} = require('../core/automations.cjs');
+    const {Store} = require('../core/store.cjs');
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-quota-history-'));
+    t.after(() => fs.rmSync(base, {recursive:true, force:true}));
+    const dbFile = path.join(base, 'rules.sqlite');
+    const store = new Store(dbFile);
+    let dispatches = 0, ruleId;
+    try {
+      const rules = new Automations({store,
+        readCodexQuota:(signal,reservePercent)=>readCodexRateLimits({...options,signal,reservePercent}),
+        dispatch:async()=>{dispatches++;return {threadId:'test-thread',runId:'test-run'};},
+      });
+      const rule = await rules.save({name:'小数额度',project:options.cwd,roleId:'reviewer',text:'检查额度边界。',
+        schedule:{type:'manual'},codexReservePercent:0.2});
+      ruleId = rule.id;
+      reply = {result:{rateLimits:{primary:{usedPercent:99.8},secondary:{usedPercent:20}}}};
+      assert.equal(await rules.run(rule.id),null);
+      assert.equal(dispatches,0);
+      assert.equal(rules.get(rule.id).history[0].state,'skipped');
+      assert.match(rules.get(rule.id).history[0].error,/最低剩余额度 0\.2%，保留 0\.2%/);
+      assert.equal(closed,true);
+
+      reply = {result:{rateLimits:{primary:{usedPercent:99.79999999999998}}}};
+      assert.equal((await rules.run(rule.id)).runId,'test-run');
+      assert.equal(dispatches,1);
+      assert.equal(closed,true);
+
+      await rules.save({...rule,codexReservePercent:1e-14});
+      reply = {result:{rateLimits:{primary:{usedPercent:99.99999999999999}}}};
+      assert.equal(await rules.run(rule.id),null);
+      assert.equal(dispatches,1);
+
+      await rules.save({...rule,codexReservePercent:98});
+      reply = {result:{rateLimits:{primary:{usedPercent:1.9999999999999998}}}};
+      assert.equal((await rules.run(rule.id)).runId,'test-run');
+      assert.equal(dispatches,2);
+
+      await rules.save({...rule,codexReservePercent:40.00000000002});
+      reply = {result:{rateLimits:{primary:{usedPercent:20},secondary:{usedPercent:59.99999999999}}}};
+      assert.equal(await rules.run(rule.id),null);
+      assert.equal(dispatches,2);
+
+      await rules.save({...rule,codexReservePercent:100});
+      reply = {result:{rateLimits:{primary:{usedPercent:0.000000000001}}}};
+      assert.equal(await rules.run(rule.id),null);
+      assert.equal(dispatches,2);
+      assert.equal(closed,true);
+    } finally {store.close();}
+
+    const reopened = new Store(dbFile);
+    try {
+      const [nearFull, nearReserve] = new Automations({store:reopened}).get(ruleId).history;
+      assert.equal(nearReserve.state,'skipped');
+      assert.equal(nearReserve.error,'Codex 最低剩余额度 40.00000000001%，保留 40.00000000002%，本次已跳过。');
+      assert.equal(nearFull.state,'skipped');
+      assert.equal(nearFull.error,'Codex 最低剩余额度 99.999999999999%，保留 100%，本次已跳过。');
+    } finally {reopened.close();}
+  });
+
   for (const result of [
     {rateLimits:{limitId:'other', primary}},
     {rateLimitsByLimitId:{other:{primary}}},

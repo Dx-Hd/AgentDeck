@@ -37,6 +37,8 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
   const [acceptance,setAcceptance]=useState(()=>editConditions(initial?.acceptance));
   const [frequency,setFrequency]=useState(()=>({minutes:60,time:'09:00',weekday:1,...initial?.schedule}));
   const [recovery,setRecovery]=useState(()=>initial.recoveryPolicy || {maxRetries:0});
+  const [reserveCodex,setReserveCodex]=useState(initial.codexReservePercent!=null);
+  const [reservePercent,setReservePercent]=useState(initial.codexReservePercent ?? 60);
   const [pending,setPending]=useState('');
   const [error,setError]=useState('');
   const set=(key,value)=>setDraft(old=>({...old,[key]:value}));
@@ -72,7 +74,8 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
       const schedule=type==='interval'?{type,minutes:Number(frequency.minutes)}:type==='weekly'?{type,time:frequency.time,weekday:Number(frequency.weekday)}:type==='daily'?{type,time:frequency.time}:{type};
       const task=bound?{workflow:bound,command:null,acceptance:null}:{workflow:null,roleId:draft.roleId,text:draft.text,command:useCommand?initial.command:null,acceptance:conditions};
       const recoveryPolicy=recovery.maxRetries>0?recovery:null;
-      const saved=await api.saveAutomation({id:draft.id,name:draft.name,project:draft.project,enabled:draft.enabled,schedule,recoveryPolicy,...task});
+      const codexReservePercent=reserveCodex?Number(reservePercent):null;
+      const saved=await api.saveAutomation({id:draft.id,name:draft.name,project:draft.project,enabled:draft.enabled,schedule,recoveryPolicy,codexReservePercent,...task});
       onSaved(saved.id);
     } catch (err) {setError(errorText(err));}
     finally {setPending('');}
@@ -119,6 +122,10 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
           onChange={e=>setVerify(e.target.checked)} data-testid="automation-verification-toggle"/>交付验收</label>
           {verify && <div id="automation-verification-fields"><ConditionFields draft={acceptance} onChange={setAcceptance} prefix="automation-verification"/></div>}
         </div></>}
+        <label className="automation-command-choice"><input type="checkbox" checked={reserveCodex}
+          onChange={e=>setReserveCodex(e.target.checked)} data-testid="automation-codex-reserve-toggle"/>保留 Codex 额度</label>
+        {reserveCodex && <label className="field">保留百分比（%）<input type="number" min="0" max="100" step="any" required
+          value={reservePercent} onChange={e=>setReservePercent(e.target.value)} data-testid="automation-codex-reserve-percent"/></label>}
         <RecoveryFields policy={recovery} onChange={setRecovery} tools={tools} checks={checks} catalogs={catalogs} neededAccess={neededAccess}/>
         {error && <p className="inline-error" role="alert">{error}</p>}
       </div>
@@ -227,6 +234,7 @@ export default function Automations({automations,roles=[],project='',initialComm
           </dd>{Object.entries(current.workflow.values || {}).map(([id,value])=><dd key={id}>{currentFlow?.parameters?.find(p=>p.id===id)?.label || (id==='filename'?'文件名':id)} · {value}</dd>)}</div>:
           <div><dt>负责职位</dt><dd>{role?.name || '原职位已不存在'}{role?.enabled===false?' · 已停用':''}</dd></div>}
           <div><dt>触发方式</dt><dd>{triggerText(current.schedule)}</dd></div>
+          {current.codexReservePercent!=null && <div><dt>保留 Codex 额度</dt><dd data-testid={'automation-codex-reserve-'+current.id}>{current.codexReservePercent}%</dd></div>}
           <div><dt>下次运行</dt><dd data-testid={'automation-next-'+current.id}>{current.nextAt?timestamp(current.nextAt):current.enabled?'按需运行':'已暂停'}</dd></div>
           <div className="automation-plugin-meta"><dt>自动恢复</dt><dd data-testid={'automation-policy-'+current.id}><RecoveryPolicyText policy={current.recoveryPolicy}/></dd></div>
           {current.command && <div className="automation-plugin-meta"><dt>插件指令</dt><dd title={current.command.pluginId+' / '+current.command.commandId}>{current.command.pluginId} / {current.command.commandId}</dd></div>}

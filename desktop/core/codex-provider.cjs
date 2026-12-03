@@ -29,11 +29,35 @@ async function initializeCodex(rpc) {
   rpc.notify('initialized');
 }
 
-function codexRateWindows(result) {
+function decimalParts(value) {
+  const [mantissa, exponent = '0'] = String(value).split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  return {digits: BigInt(whole + fraction), places: fraction.length - Number(exponent)};
+}
+
+function decimalText(digits, places) {
+  if (places === 0) return String(digits);
+  const text = String(digits).padStart(places + 1, '0');
+  const whole = text.slice(0, -places);
+  const fraction = text.slice(-places).replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole;
+}
+
+function compareReserve(usedPercent, reservePercent) {
+  const used = decimalParts(usedPercent);
+  const reserve = decimalParts(reservePercent);
+  const places = Math.max(0, used.places, reserve.places);
+  const scale = number => number.digits * 10n ** BigInt(places - number.places);
+  const remaining = 100n * 10n ** BigInt(places) - scale(used);
+  return {aboveReserve: remaining > scale(reserve), minimumRemainingPercentText: decimalText(remaining, places)};
+}
+
+function codexRateLimitsResult(result, reservePercent) {
   const codex = result?.rateLimitsByLimitId?.codex;
   const snapshot = codex ?? result?.rateLimits;
   if (!snapshot || (snapshot.limitId != null && snapshot.limitId !== 'codex')) return null;
   const windows = [];
+  let highestUsedPercent = 0;
   for (const kind of ['primary', 'secondary']) {
     const window = snapshot[kind];
     if (window == null) continue;
@@ -44,11 +68,14 @@ function codexRateWindows(result) {
     windows.push({kind, remainingPercent: 100 - usedPercent,
       ...(windowDurationMins != null ? {windowDurationMins} : {}),
       ...(resetsAt != null ? {resetsAt} : {})});
+    highestUsedPercent = Math.max(highestUsedPercent, usedPercent);
   }
-  return windows.length ? windows : null;
+  if (windows.length === 0) return null;
+  return {status: 'ready', windows, ...(reservePercent !== undefined ? compareReserve(highestUsedPercent, reservePercent) : {})};
 }
 
-async function readCodexRateLimits({binary, cwd, signal}) {
+async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
+  if (reservePercent !== undefined && (!Number.isFinite(reservePercent) || reservePercent < 0 || reservePercent > 100)) return {status: 'invalid'};
   const deadline = AbortSignal.timeout(8000);
   const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
   let rpc;
@@ -56,8 +83,7 @@ async function readCodexRateLimits({binary, cwd, signal}) {
     rpc = openCodex(binary, cwd, bounded);
     await initializeCodex(rpc);
     const result = await rpc.request('account/rateLimits/read');
-    const windows = codexRateWindows(result);
-    return windows ? {status: 'ready', windows} : {status: 'invalid'};
+    return codexRateLimitsResult(result, reservePercent) ?? {status: 'invalid'};
   } catch (error) {
     if (signal?.aborted) return {status: 'cancelled'};
     if (deadline.aborted) return {status: 'timeout'};

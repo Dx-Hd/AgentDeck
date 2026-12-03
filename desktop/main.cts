@@ -438,6 +438,7 @@ async function open() {
     onChange:()=>broadcastSettings(()=>({compatibility:compatibility.snapshot()}))});
   automations=new Automations({store,
     dispatch:job=>job.workflow?engine.dispatchWorkflow(job):engine.dispatchAutomation(job),
+    readCodexQuota:(signal,reservePercent)=>engine.readAutomationCodexQuota(dataDir,signal,reservePercent),
     resolveCommand:ref=>plugins.resolve(ref),resolveWorkflow:(ref,context)=>workflows.resolve(ref,context),
     onChange:()=>broadcastSettings(()=>({automations:automations.snapshot()}))});
   feed=new WorkspaceFeed({engine,globals:()=>({...engine.globals(),...workspaceSettings()}),automations:()=>automations.snapshot()});

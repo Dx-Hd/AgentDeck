@@ -98,16 +98,24 @@ function workflowOf(value) {
   return { id: value.id, values: { ...values } };
 }
 
+function codexReserveOf(value) {
+  if (value == null) return null;
+  if (!Number.isFinite(value) || value < 0 || value > 100) throw new Error('请输入 0 至 100 之间的 Codex 保留百分比。');
+  return value;
+}
+
 class Automations {
-  constructor({store,dispatch,resolveCommand,resolveWorkflow,getRun,onChange=()=>{},now=Date.now}) {
+  constructor({store,dispatch,resolveCommand,resolveWorkflow,readCodexQuota,getRun,onChange=()=>{},now=Date.now}) {
     this.store=store;
     this.dispatch=dispatch;
     this.resolveCommand=resolveCommand;
     this.resolveWorkflow=resolveWorkflow;
+    this.readCodexQuota=readCodexQuota;
     this.getRun=getRun || ((threadId,runId)=>store.threads?.get(threadId)?.runs.find(run=>run.id===runId));
     this.onChange=onChange;
     this.now=()=>Number(now());
     this.inFlight=new Map();
+    this.quotaReads=new Map();
     this.started=false;
     this.stopping=false;
     this.timer=null;
@@ -169,6 +177,7 @@ class Automations {
     const name=typeof input.name==='string'?input.name.trim():'';
     if (!name || name.length>80) throw new Error('请填写 1 至 80 字的规则名称。');
     const workflow=workflowOf(Object.hasOwn(input,'workflow')?input.workflow:original?.workflow);
+    const codexReservePercent=codexReserveOf(Object.hasOwn(input,'codexReservePercent')?input.codexReservePercent:original?.codexReservePercent);
     const recoveryPolicy=normalizeRecoveryPolicy(Object.hasOwn(input,'recoveryPolicy')?input.recoveryPolicy:original?.recoveryPolicy,
       id=>this.store.hasProvider(id));
     if (!workflow && (typeof input.roleId!=='string' || !input.roleId)) throw new Error('请选择负责职位。');
@@ -194,6 +203,7 @@ class Automations {
     const rule={id:prior?.id || randomUUID(),createdAt:prior?.createdAt || stamp,updatedAt:stamp,name,project,roleId:workflow?'':input.roleId,text,command,acceptance,schedule,enabled,
       ...(workflow?{workflow,workflowName}:{}),
       ...(recoveryPolicy?{recoveryPolicy}:{}),
+      ...(codexReservePercent!==null?{codexReservePercent}:{}),
       zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt:same?prior.nextAt:enabled?nextTime(schedule,stamp):null,
       pending:prior?.pending || null,history:prior?.history || []};
     this.put(rule);
@@ -248,17 +258,46 @@ class Automations {
     }
     return null;
   }
-  recordResult(id,occurrence,ids,error) {
+  recordResult(id,occurrence,ids,error,state=ids?'queued':'failed') {
     const rule=this.get(id);
     if (rule.pending?.occurrence!==occurrence) return;
-    const history=rule.history.map(entry=>entry.occurrence!==occurrence?entry:{...entry,state:ids?'queued':'failed',
+    const history=rule.history.map(entry=>entry.occurrence!==occurrence?entry:{...entry,state,
       threadId:ids?.threadId || '',runId:ids?.runId || '',error:ids?'':message(error)});
     this.put({...rule,pending:null,history});
+  }
+  async quotaSkip(id,reserve) {
+    const controller=new AbortController();
+    this.quotaReads.set(id,controller);
+    const reserveText=`${reserve}%`;
+    try {
+      const result=await this.readCodexQuota?.(controller.signal,reserve);
+      if (controller.signal.aborted) return `Codex 额度读取已取消（保留 ${reserveText}），可重试。`;
+      const windows=result?.windows;
+      if (result?.status==='ready' && typeof result.aboveReserve==='boolean' && Array.isArray(windows) && windows.length &&
+          windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
+        if (result.aboveReserve) return '';
+        const remaining=result.minimumRemainingPercentText;
+        if (typeof remaining==='string' && remaining) {
+          return `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
+        }
+      }
+    } catch {
+      // A failed quota read never authorizes delivery.
+    } finally {
+      this.quotaReads.delete(id);
+    }
+    return `无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`;
+  }
+  dispatchBlock(id,trigger) {
+    if (this.stopping) return '工作台正在退出，本次已跳过，可重试。';
+    if (trigger==='schedule' && !this.get(id).enabled) return '规则已暂停，本次已跳过，可重试。';
+    return '';
   }
   deliver(id,pending) {
     if (this.inFlight.has(id)) return this.inFlight.get(id);
     const work=Promise.resolve().then(async()=>{
       let ids=this.findReceipt(id,pending.occurrence);
+      const reserve=pending.codexReservePercent;
       if (!ids) {
         try {
           const project=await checkedProject(pending.project);
@@ -271,7 +310,19 @@ class Automations {
           if (packId) Object.assign(source,{packId,packVersion});
           const acceptance=workflow?workflow.acceptance:pending.acceptance;
           if (acceptance) source.acceptance=acceptance;
-          ids=await this.dispatch({project,text,roleId:pending.roleId,source,...(workflow?{workflow}:{})});
+          if (reserve!=null) {
+            ids=this.findReceipt(id,pending.occurrence);
+            if (!ids) {
+              const quotaReason=this.dispatchBlock(id,pending.trigger) || await this.quotaSkip(id,reserve);
+              ids=this.findReceipt(id,pending.occurrence);
+              const skip=quotaReason || this.dispatchBlock(id,pending.trigger);
+              if (!ids && skip) {
+                this.recordResult(id,pending.occurrence,null,skip,'skipped');
+                return null;
+              }
+            }
+          }
+          ids ??= await this.dispatch({project,text,roleId:pending.roleId,source,...(workflow?{workflow}:{})});
           if (typeof ids?.threadId!=='string' || !ids.threadId || typeof ids?.runId!=='string' || !ids.runId) throw new Error('调度器没有返回任务记录。');
         } catch (error) {
           ids=this.findReceipt(id,pending.occurrence);
@@ -287,6 +338,7 @@ class Automations {
   reserve(rule,trigger,at,occurrence,nextAt=rule.nextAt) {
     const entry={occurrence,at,trigger,state:'dispatching',threadId:'',runId:'',error:''};
     const pending={occurrence,trigger,at,name:rule.name,project:rule.project,roleId:rule.roleId,text:rule.text,command:rule.command,acceptance:rule.acceptance || null,
+      ...(rule.codexReservePercent!=null?{codexReservePercent:rule.codexReservePercent}:{}),
       ...(rule.workflow?{workflow:structuredClone(rule.workflow)}:{}),...(rule.recoveryPolicy?{recoveryPolicy:structuredClone(rule.recoveryPolicy)}:{})};
     // Keep the delivery key and its original inputs durable before the engine can create a thread.
     this.put({...rule,nextAt,pending,history:this.append(rule,entry)});
@@ -358,6 +410,7 @@ class Automations {
     this.started=false;
     this.stopping=true;
     clearTimeout(this.timer);
+    for (const controller of this.quotaReads.values()) controller.abort();
     await Promise.allSettled([...this.inFlight.values()]);
   }
 }
