@@ -142,7 +142,7 @@ class Automations {
     const run=this.getRun(entry.threadId,entry.runId);
     if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。'};
     const stepError=['failed','interrupted','cancelled'].includes(run.state)?run.steps?.find(step=>step.error)?.error:'';
-    return {...entry,state:run.state,error:run.error || stepError || '',finishedAt:run.finishedAt || null,
+    return {...entry,state:run.state,error:run.error || stepError || (entry.state===run.state?entry.error:'') || '',finishedAt:run.finishedAt || null,
       ...automationDeliveryStatus({id:entry.threadId},run),autoReview:automaticReviewStatus(run)};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
@@ -157,9 +157,9 @@ class Automations {
     const total=report.entries.length;
     return {rules,overview:{...report,total,truncated:total>overviewLimit,entries:report.entries.slice(0,overviewLimit)}};
   }
-  readOverview(query) {
+  readOverview(query,options) {
     const rules=this.rules.map(rule=>this.present(rule));
-    return queryOverview(overview(this.store,rules,this.now()),query);
+    return queryOverview(overview(this.store,rules,this.now()),query,options);
   }
   hasScheduled() { return this.rules.some(rule=>rule.enabled && rule.schedule.type!=='manual'); }
   async resolve(rule) {

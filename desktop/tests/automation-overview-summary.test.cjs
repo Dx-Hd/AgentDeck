@@ -1,0 +1,93 @@
+'use strict';
+
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+const {Automations}=require('../core/automations.cjs');
+const {automationDeliveryPlan}=require('../core/delivery-record.cjs');
+const {saveAutomationOverviewSummary}=require('../core/automation-overview-summary.cjs');
+
+process.env.TZ='America/Los_Angeles';
+const now=Date.parse('2026-12-02T23:15:00.123-08:00');
+const cutoff=now-24*60*60*1000;
+const project='D:\\项目\\甲';
+
+function run(id,at,state='completed') {
+  return {id,state,createdAt:at,finishedAt:at,prompt:'模型原始对话',
+    source:{kind:'automation',id:'deleted-rule',name:'晨间归档 '+id,occurrence:'manual:'+id},
+    steps:[{id:'result',kind:'summary',state,output:'交付正文不应导出'}]};
+}
+
+test('save uses the same fixed-time filters as the pages and exports the full snapshot with receipt locations',async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-overview-summary-')));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const recent=Array.from({length:132},(_,index)=>run('记录'+index,now-index*1000));
+  recent[131].createdAt=cutoff;
+  for(const entry of [recent[0],recent[130],recent[131]]) {
+    entry.source.deliveryDirectory=root;
+  }
+  const thread={id:'archived',project,updatedAt:now,runs:recent};
+  const saved=automationDeliveryPlan(thread,recent[131]);
+  recent[131].deliveryRecord={state:'saved',filename:saved.filename};
+  const archive=path.join(root,saved.filename);
+  await fs.writeFile(archive,'交付正文不应导出','utf8');
+  const missing=automationDeliveryPlan(thread,recent[130]);
+  recent[130].deliveryRecord={state:'saved',filename:missing.filename};
+  recent[0].deliveryRecord={state:'saved',filename:'..\\不可定位.md'};
+  const outside=run('范围外',cutoff-1),future=run('未来',now+1),foreign=run('另一项目',now);
+  const failed=run('失败',now,'failed');
+  failed.steps[0].error='执行失败\n请重试';
+  const retry=run('交付保存失败',now-1);
+  retry.source.deliveryDirectory=root;
+  retry.deliveryRecord={state:'failed',filename:automationDeliveryPlan(thread,retry).filename,error:'目录不可用',retryError:'权限错误'};
+  thread.runs.push(outside,future,failed,retry);
+  const localSettings=new Map();
+  localSettings.set('automations.v1',[{id:'legacy',name:'旧手动规则',project,history:[
+    {occurrence:'manual:old',at:cutoff+1,state:'skipped',error:'已有任务在运行'},
+  ]}]);
+  localSettings.set('automationRetiredHistory.v1',[{key:'removed/timer',ruleId:'removed',ruleName:'已移除的旧定时规则',
+    project,state:'skipped',at:cutoff,trigger:'schedule',error:'项目槽位繁忙'}]);
+  const store={settings:localSettings,threads:new Map([[thread.id,thread],['other',{id:'other',project:'D:\\项目\\乙',updatedAt:now,runs:[foreign]}]])};
+  let clock=now,clockReads=0;
+  const automations=new Automations({store,now:()=>{clockReads++;return clock;},dispatch:()=>assert.fail('摘要不应派活')});
+  const query={range:'day',project:'d:/项目/甲/',category:'delivered'};
+  const pages=[0,60,120].map(offset=>automations.readOverview({...query,offset}));
+  assert.deepEqual(pages.map(page=>page.entries.length),[60,60,12]);
+  assert.ok(pages.every(page=>page.total===132));
+  clockReads=0;
+  const output=path.join(root,'摘要.md');
+  assert.equal(await saveAutomationOverviewSummary(store,automations,query,options=>{
+    assert.deepEqual(options,{title:'保存运行摘要',defaultPath:'自动化运行摘要-2026-12-02.md',filters:[{name:'Markdown',extensions:['md']}]});
+    clock+=1000;
+    recent[0].source.name='导出期间改名';
+    return {canceled:false,filePath:output};
+  }),true);
+  assert.equal(clockReads,1);
+  const bytes=await fs.readFile(output);
+  const body=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  assert.match(body,/时区 · America\/Los_Angeles/);
+  assert.match(body,/最近 24 小时 · 2026-12-01 23:15:00\.123 UTC-08:00 至 2026-12-02 23:15:00\.123 UTC-08:00/);
+  assert.match(body,/生成时间 · 2026-12-02 23:15:00\.123 UTC-08:00/);
+  assert.match(body,/匹配记录 · 132 条/);
+  assert.deepEqual([...body.matchAll(/^## (.+)$/gm)].map(match=>match[1]),pages.flatMap(page=>page.entries.map(entry=>entry.ruleName)));
+  assert.ok(body.includes('` '+archive+' `'));
+  assert.ok(body.includes('` '+missing.filename+' `'));
+  assert.equal((body.match(/本机路径/g) || []).length,1);
+  assert.doesNotMatch(body,/范围外|未来|另一项目|执行失败|目录不可用|改名|模型原始对话|交付正文不应导出|不可定位/);
+
+  clock=now;
+  for(const [category,expected] of [['skipped',/匹配记录 · 2 条[\s\S]*旧手动规则[\s\S]*已有任务在运行[\s\S]*已移除的旧定时规则[\s\S]*项目槽位繁忙/],
+    ['attention',/匹配记录 · 2 条[\s\S]*执行失败 请重试[\s\S]*目录不可用 · 权限错误[\s\S]*交付记录保存失败/]]) {
+    assert.equal(await saveAutomationOverviewSummary(store,automations,{...query,category},()=>({filePath:output})),true);
+    assert.match(await fs.readFile(output,'utf8'),expected);
+  }
+  const cancelled=path.join(root,'取消.md');
+  assert.equal(await saveAutomationOverviewSummary(store,automations,query,()=>({canceled:true,filePath:cancelled})),false);
+  await assert.rejects(fs.stat(cancelled),{code:'ENOENT'});
+  await assert.rejects(saveAutomationOverviewSummary(store,automations,{...query,filePath:output},()=>assert.fail()),/筛选条件无效/);
+
+  failed.error='超限'.repeat(200_000);
+  await assert.rejects(saveAutomationOverviewSummary(store,automations,{...query,category:'attention'},()=>assert.fail('超限不应打开保存对话框')),/超过 1 MiB/);
+});

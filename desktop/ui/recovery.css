@@ -29,6 +29,7 @@
 .overview-categories button:hover { background: var(--hover); }
 .overview-categories [aria-pressed=true] { color: var(--text); border-color: var(--border); background: var(--selected); }
 .overview-categories button > span { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.overview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 11px; font-size: 12px; }
 .overview-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
 .overview-dot.attention { background: var(--danger); }
 .overview-dot.running { background: var(--accent); }

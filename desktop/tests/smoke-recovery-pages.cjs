@@ -1,7 +1,7 @@
 'use strict';
 
 // Released Electron + IPC, seeded history in a fresh %TEMP%/agentdeck-recovery-pages-<32 hex>/profile.
-const {app,BrowserWindow,ipcMain}=require('electron');
+const {app,BrowserWindow,dialog,ipcMain}=require('electron');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
@@ -16,6 +16,9 @@ const first=path.join(root,'近期项目'),older=path.join(root,'较早项目');
 for(const dir of [first,older,profile]) fs.mkdirSync(dir,{recursive:true});
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
+const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
+const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
+let deliveryFile,saveChoice;
 function run(id,time,state) {
   const error=state==='failed'?'本轮交付需要处理。':'';
   return {id,createdAt:time,finishedAt:time,updatedAt:time,state,prompt:'本地回归 '+id,error,
@@ -29,6 +32,14 @@ if(!reopened) {
     store.set('project',first);
     store.set('tools',{codex:path.join(root,'unavailable-codex.exe'),antigravity:path.join(root,'unavailable-agy.exe')});
     const recent=Array.from({length:145},(_,i)=>run('recent-'+i,Math.max(new Date(at).setHours(0,0,0,0),at-i),i===140?'failed':'completed'));
+    const archived=recent[143];
+    archived.source.name='分页后的归档规则';
+    archived.source.deliveryDirectory=fs.realpathSync(first);
+    archived.steps[0].verdict='pass';
+    const delivery=automationDeliveryPlan({id:'recent'},archived);
+    archived.deliveryRecord={state:'saved',filename:delivery.filename};
+    deliveryFile=path.join(delivery.directory,delivery.filename);
+    fs.writeFileSync(deliveryFile,'交付全文只在原文件中。','utf8');
     const previous=[run('older-skipped',+yesterday,'cancelled'),run('older-attention',+yesterday-1,'failed')];
     for(const [id,project,runs,updatedAt] of [['recent',first,recent,at],['older',older,previous,+yesterday],['landing',first,[],at+1000]]) {
       store.save({id,project,runs,title:id,createdAt:updatedAt,updatedAt});
@@ -39,7 +50,19 @@ if(!reopened) {
 const original=ipcMain.handle.bind(ipcMain);
 let holdNextDelivered=false,releaseOlderRequest=null;
 const requests=[];
+const summaryRequests=[];
+dialog.showSaveDialog=async(_parent,options)=>{
+  assert.equal(options.title,'保存运行摘要');
+  assert.match(options.defaultPath,/^自动化运行摘要-\d{4}-\d{2}-\d{2}\.md$/);
+  assert.deepEqual(options.filters,[{name:'Markdown',extensions:['md']}]);
+  assert.ok(saveChoice);
+  return saveChoice;
+};
 ipcMain.handle=(channel,listener)=>{
+  if(channel==='deck:saveAutomationOverviewSummary') return original(channel,(event,filters)=>{
+    summaryRequests.push(filters);
+    return listener(event,filters);
+  });
   if(channel!=='deck:automationOverview') return original(channel,listener);
   original(channel,async(event,query)=>{
     const result=await listener(event,query);
@@ -127,6 +150,30 @@ async function verify() {
   await wait('修改时间范围前的第二页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
   await select('automation-overview-range','day');
   await wait('最近 24 小时回到第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
+  await click('automation-overview-delivered');
+  await wait('已交付第一页',async()=>(await read('automation-overview-page'))==='1–60 / 144');
+  await click('automation-overview-more');
+  await wait('已交付第二页',async()=>(await read('automation-overview-page'))==='61–120 / 144');
+  assert.equal(await read('automation-entry-recent-143'),undefined);
+  const filtersBefore=await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters'));
+  saveChoice={canceled:true,filePath:cancelledFile};
+  await click('automation-overview-save-summary');
+  await wait('取消摘要保存',async()=>(await read('automation-overview-summary-status'))==='已取消保存运行摘要。');
+  assert.equal(fs.existsSync(cancelledFile),false);
+  saveChoice={canceled:false,filePath:summaryFile};
+  await click('automation-overview-save-summary');
+  await wait('摘要写入成功',async()=>(await read('automation-overview-summary-status'))==='运行摘要已保存。');
+  const body=new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(summaryFile));
+  assert.match(body,/时间范围 · 最近 24 小时/);
+  assert.match(body,/匹配记录 · 144 条/);
+  assert.equal([...body.matchAll(/^## /gm)].length,144);
+  assert.ok(body.includes('## 分页后的归档规则'));
+  assert.ok(body.includes('` '+path.basename(deliveryFile)+' `'));
+  assert.ok(body.includes('` '+deliveryFile+' `'));
+  assert.doesNotMatch(body,/较早项目|本轮交付需要处理|交付全文只在原文件中|核对完成。/);
+  assert.deepEqual(summaryRequests,Array.from({length:2},()=>({range:'day',project:first,category:'delivered'})));
+  assert.equal(await read('automation-overview-page'),'61–120 / 144');
+  assert.equal(await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters')),filtersBefore);
   await click('automation-overview-attention');
   await wait('组合筛选的待处理任务',()=>read('automation-entry-recent-140'));
   await click('automation-entry-task-recent-140');
@@ -142,5 +189,6 @@ async function verify() {
   await checkSavedFilters();
   assert.ok(requests.some(query=>query.offset===120) && requests.some(query=>query.project===older && query.category==='skipped'));
   console.log('PASS · 147 条历史、120 条快照、逐页 60 条、跨项目筛选、已跳过和已删规则、乱序 IPC、窄窗、切换范围回到第一页、打开任务后返回及从快捷入口直接点运行总览均恢复手选筛选。');
+  console.log('PASS · 第二页保存当前三项筛选的全部 144 条，按 UTF-8 解码中文，保留第三页交付路径，取消未写入，分页与筛选保持原值。');
 }
 verify().then(()=>app.quit(),error=>{releaseOlderRequest?.();console.error(error);app.exit(1);});

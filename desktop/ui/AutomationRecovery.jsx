@@ -133,6 +133,7 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
   const [query,setQuery]=useState(()=>({...readOverviewFilters(attentionOnly),offset:0,limit:pageSize}));
   const [limit,setLimit]=useState(40);
   const [reply,setReply]=useState(null),[retry,setRetry]=useState(0);
+  const [savingSummary,setSavingSummary]=useState(false),[summaryStatus,setSummaryStatus]=useState(null);
   const {range,project,category,offset}=query;
   const now=useOverviewClock(range);
   const key=JSON.stringify(query),paged=Boolean(report?.truncated),revision=report?.revision;
@@ -144,6 +145,16 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
     setLimit(40);
   }
   function page(value) {setQuery(old=>({...old,offset:value}));}
+  async function saveSummary() {
+    setSavingSummary(true);
+    setSummaryStatus(null);
+    try {
+      const saved=await api.saveAutomationOverviewSummary({range,project,category});
+      setSummaryStatus({text:saved?'运行摘要已保存。':'已取消保存运行摘要。'});
+    } catch(problem) {
+      setSummaryStatus({error:true,text:String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'')});
+    } finally {setSavingSummary(false);}
+  }
   useEffect(()=>{
     if(!paged) return;
     let current=true;
@@ -178,6 +189,13 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
       <button type="button" key={key} data-testid={'automation-overview-'+key} aria-pressed={category===key} onClick={()=>filter('category',key)}>
         {key!=='all' && <i className={'overview-dot '+key} aria-hidden="true"/>}{key==='all'?'全部':recoveryCategories[key]}<span>{counts[key] ?? '…'}</span></button>
     )}</div>
+    <div className="overview-actions">
+      <button type="button" className="subtle" data-testid="automation-overview-save-summary" onClick={saveSummary} disabled={savingSummary}>
+        {savingSummary?'正在保存…':'保存运行摘要'}
+      </button>
+      {summaryStatus && <span className={summaryStatus.error?'inline-error':undefined} role={summaryStatus.error?'alert':'status'}
+        data-testid="automation-overview-summary-status">{summaryStatus.text}</span>}
+    </div>
     {result?.error?<div className="overview-empty" role="alert"><p>{result.error}</p><button type="button" className="subtle" onClick={()=>{setReply(null);setRetry(n=>n+1);}}>重新读取</button></div>:
       loading?<p className="overview-empty" role="status">正在读取运行记录…</p>:
       !visible.length?<p className="overview-empty" role="status">{category!=='all'?'当前范围内没有「'+recoveryCategories[category]+'」的运行。':'当前范围内没有运行记录。'}</p>:

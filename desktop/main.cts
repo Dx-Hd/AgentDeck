@@ -24,6 +24,7 @@ const {WorkspaceFeed}=require('./core/workspace-feed.cjs');
 const {getTaskBoard}=require('./core/task-board.cjs');
 const {GitDelivery}=require('./core/git-delivery.cjs');
 const {saveDeliveryRecord,openAutomationDeliveryRecord}=require('./core/delivery-record.cjs');
+const {saveAutomationOverviewSummary}=require('./core/automation-overview-summary.cjs');
 const providers = require('./core/providers.cjs');
 const {Plugins} = require('./core/plugins.cjs');
 const {Automations} = require('./core/automations.cjs');
@@ -284,6 +285,8 @@ function registerHandlers() {
     toggleAutomation:({id,enabled}:{id:string;enabled:boolean})=>automations.toggle(id,enabled),
     runAutomation:(id:string)=>automations.run(id),
     automationOverview:(query:Record<string,unknown>)=>automations.readOverview(query),
+    saveAutomationOverviewSummary:(filters:{range:string;project:string;category:string})=>
+      saveAutomationOverviewSummary(store,automations,filters,options=>dialog.showSaveDialog(window,options)),
     recheckDelivery:(ids:RunRef)=>engine.recheckDelivery(ids),
     remediateDelivery:(ids:RunRef & {stepId?:string; expectedCheckAt?:number})=>engine.remediateDelivery(ids),
     removeAutomation:(id:string)=>automations.remove(id),

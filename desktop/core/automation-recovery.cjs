@@ -87,9 +87,11 @@ function overview(store,rules,now) {
       const at=saved?.at ?? src.at ?? (Number.isFinite(scheduledFor)?scheduledFor:run.createdAt);
       if(!Number.isFinite(at) || at<since) continue;
       const rule=byId.get(src.id),step=run.steps?.find(s=>s.error) || run.steps?.at(-1);
-      entries.set(key,{key,ruleId:src.id,ruleName:src.name || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
+      const stepError=run.state==='failed'?step?.error:
+        ['skipped','cancelled','interrupted'].includes(run.state)?run.steps?.find(s=>s.state===run.state && s.error)?.error:'';
+      entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
-        error:run.error || (run.state==='failed'?step?.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
+        error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
         ...automationDeliveryStatus(thread,run),autoReview:automaticReviewStatus(run),
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
@@ -113,7 +115,7 @@ function overview(store,rules,now) {
   return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
 }
 
-function queryOverview(report,{range='week',project='',category:filter='all',offset=0,limit=60}={}) {
+function queryOverview(report,{range='week',project='',category:filter='all',offset=0,limit=60}={}, {complete=false}={}) {
   if (!overviewRanges.includes(range) || typeof project!=='string' || project.length>4096 ||
       (filter!=='all' && !Object.hasOwn(report.counts,filter)) || !Number.isSafeInteger(offset) || offset<0 ||
       !Number.isInteger(limit) || limit<1 || limit>120) throw new Error('总览筛选条件或页码无效。');
@@ -130,10 +132,10 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
     if (selected && key!==selected) continue;
     counts[entry.category]++;
     if (filter!=='all' && entry.category!==filter) continue;
-    if (total>=offset && entries.length<limit) entries.push(entry);
+    if (complete || (total>=offset && entries.length<limit)) entries.push(entry);
     total++;
   }
-  return {entries,total,counts,projects:[...projects.values()].sort(),since,generatedAt:report.generatedAt};
+  return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
 module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus};
