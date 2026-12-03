@@ -119,10 +119,29 @@ test('a plain-text mention never dispatches, and disabled longer names cannot re
 
 test('read-only propagation, scoped review wording, and the structured receipt prevent role escalation and cycles', async t => {
   assert.equal(reviewOnly('先修改页面，最后请同事只读验收。'), false);
+  assert.equal(reviewOnly('先修改页面，最后，请同事只读验收。'), false);
   assert.equal(reviewOnly('全程只读，最后请同事只读验收。'), true);
+  assert.equal(reviewOnly('请实际实现项目的备用模型，但全程只读。'), true);
+  assert.equal(reviewOnly('请修改页面，最后请同事只读验收，但本轮全程只读。'), true);
+  assert.equal(reviewOnly('请修改页面。最后，本轮全程只读，审查员只读验收。'), true);
+  assert.equal(reviewOnly('请只分析代码并说明如何修改页面。'), true);
+  assert.equal(reviewOnly('请实现备用模型，但明确不改任何文件。'), true);
+  assert.equal(reviewOnly('请修改页面，但不要改任何文件。'), true);
+  assert.equal(reviewOnly('讨论备用模型，验收：仅在只读审查步骤中启用。'), true);
+  assert.equal(reviewOnly('考虑一下『只读模式』设置。'), true);
+  assert.equal(reviewOnly('请实际实现备用模型，验收：仅在只读审查步骤中启用，但不要修改文件。'), true);
+  assert.equal(reviewOnly('给页面添加『只读模式』设置，并写入现有配置，但只分析代码。'), true);
   assert.equal(reviewOnly('用北架的方案分别修改《上架标签》和《归架位置》两份文本。'), false);
   assert.equal(reviewOnly('分别修改两个文件，但先别编辑目录说明。'), true);
   assert.equal(reviewOnly('别直接修改文件。'), true);
+  assert.equal(reviewOnly('本轮只读。这是接续任务。请在当前项目实施修改。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('这是接续任务。请在当前项目实施修改。验收：\n1. 仅在只读审查阶段使用备用工具。\n2. 本轮仅允许只读访问。'), true);
+  assert.equal(reviewOnly('请在当前项目实施修改。验收：本轮仅在只读审查阶段执行工作。'), true);
+  assert.equal(reviewOnly('这是修改安排。请在项目根目录实际实现功能。验收：仅在只读验收阶段启用。全程只读。'), true);
+  assert.equal(reviewOnly('请在当前项目实施修改。验收：仅在审查步骤的既有读取权限上使用备用工具，但本轮禁止改动。'), true);
+  assert.equal(reviewOnly('这是接续任务。讨论备用模型。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('检查是否需要修改。请在当前项目考虑实际实现备用模型。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('讨论具有只读能力的备用工具。'), true);
   assert.equal(noDelegation('请分别委派两位工程师。'), false);
   assert.equal(noDelegation('这次先别委派。'), true);
   assert.equal(noDelegation('修复后让审查员独立完成验收。'), false);
@@ -138,6 +157,50 @@ test('read-only propagation, scoped review wording, and the structured receipt p
   assert.equal(run.state, 'failed'); assert.match(run.error, /可委派范围/);
   assert.equal(run.steps.length, 3); assert.equal(run.steps.at(-1).state, 'queued');
 });
+
+test('the historical project fallback request dispatches the developer with write access and no handoff', async t => {
+  const text = "@开发工程师 这是 AgentDeck 自开发第 1 轮。请在当前 AgentDeck Windows 源码目录实际实现“项目可选审查备用模型，主审查工具空答复时，在原位置由备用模型自动接手一次”。允许直接编辑所需源文件并加针对性回归测试，禁止二次委派。请勿提交、推送、版本变更、打包、删除文件或扩大任务范围，主代理收尾验证。\n验收：\n1. 在现有「项目团队」窗口给普通用户提供简短选项，选择已连接且有\u53ea\u8bfb能力的备用工具和模型，可以关闭。存储在项目配置，旧项目默认关闭。使用现有 ModelField/EffortField 和项目团队权限校验。命名建议 projectTeam.reviewFallback={provider,model,effort}。\n2. 复用 engine 与 run-recovery/step-retry 的回执、重试、权限、可用模型和会话隔离逻辑。普通任务中真实 provider 出现已结束但无最终文本（包括已识别 Antigravity 原文和 Codex 同类准确错误）时，仅在\u53ea\u8bfb审查步骤（step.kind==='review' 或内置 reviewer，包括上一轮实测里的委托 kind=work）使用显式备用模型。保留上游完成步骤、文件和角色权限，原位置只补一次额外调用（同一轮至多 1 次），无需点击。采用持久化预留防重复，重启后仅安全可知的预留可恢复，权限/取消/终止前检查及原自动化行为应保持。非空但验收不通过、超时、网络、其他错误、写步骤、无设置、同一模型、空答复的备用本身都不能触发额外调用于这个新规则。若现存自动化规则已自选恢复设置，保留其规则行为优先。可在 run.recovery 中区分项目回落与自动化规则，复用 RecoveryLog 并正常显示空答复原因，没发生时别额外刷屏。\n3. 给现有 run-recovery.test.cjs 加真实流程回归，最少覆盖普通任务接到写后审查空答复，备用以原\u53ea\u8bfb权限和前序交付重新开始并成功、留住原尝试、只写一次，以及仍为空时不递归。只跑本轮相关测试，确保通过。输出改动文件、设计决定和命令结果。";
+  const calls = [];
+  const { engine } = await fixture(t, async call => {
+    calls.push([call.role.id, call.role.access, call.schema]);
+    return { text: '已完成实施' };
+  });
+  const ids = await engine.send({ text });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'completed', run.error);
+  assert.deepEqual(calls, [['developer', 'write', undefined]]);
+  assert.equal(run.steps.length, 1);
+});
+
+for (const text of [
+  '请实际实现项目的备用模型。验收：仅在只读审查步骤中启用，审查以原只读权限执行。',
+  '给页面添加『只读模式』设置，并写入现有配置',
+  '请在当前项目实施修改。验收：仅在审查步骤的既有读取权限上使用备用工具',
+  '请在当前项目实施修改，验收：仅在只读审查阶段启用备用工具。',
+  '这是修改安排。请在项目根目录实际实现功能。验收：仅在只读验收阶段启用。',
+  '这是接续任务。请在当前项目实施修改。验收：\n1. 选择具有只读权限的备用工具。\n2. 仅在只读审查阶段使用备用工具，待审查角色以原只读权限执行。',
+  '请在当前项目实施修改。验收：仅在审查阶段的既有只读权限上使用备用工具，备用模型具有读取权限。',
+]) {
+  test(`dispatch preserves writer access and isolates the reviewer for: ${text}`, async t => {
+    const calls = [];
+    const { engine } = await fixture(t, async call => {
+      const { id, access } = call.role;
+      calls.push([id, access]);
+      if (id === reviewer.id) return { text: JSON.stringify({ verdict: 'pass', summary: '已核对', checks: [] }) };
+      if (calls.length === 1) return receipt(call, 'review', '已完成实施', reviewer.id, '独立验收');
+      return { text: '已完成交付' };
+    });
+    const writer = engine.createRole({ name: '配置工程师', access: 'write', prompt: '实施配置' });
+    const reviewer = engine.createRole({ name: '配置审查员', access: 'write', prompt: '核对配置' });
+    const ids = await engine.send({ text: `@${writer.name} ${text}` });
+    const { run } = engine.resolve(ids);
+    await waitFor(() => done(run));
+    assert.equal(run.state, 'completed', run.error);
+    assert.deepEqual(calls, [[writer.id, 'write'], [reviewer.id, 'read'], [writer.id, 'read']]);
+    assert.equal(reviewOnly(text), false);
+  });
+}
 
 test('a nested handoff replaces the dependency of an existing PM review and returns the colleague’s final delivery', async t => {
   let expert; const trace = [];

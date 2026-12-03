@@ -19,10 +19,26 @@ function mentions(text,roles) {
 
 function reviewOnly(text) {
   // A final reviewer can be read-only after an explicitly requested edit.
-  // Keep earlier whole-task restrictions intact.
-  const scoped=text.replace(/(?:最后|然后|随后|完成后|再请|再让|再找|并请|交给)[^。！？；;\n]{0,80}?(?:只读(?:审查|验收|检查|核对|验证|复核)|(?:审查|验收|检查|核对|验证|复核)[^。！？；;\n]{0,12}?(?:只读|不改文件))[^。！？；;\n]*/gu,(clause,index)=>
+  // Keep restrictions outside the matched review instructions intact.
+  let scoped=text.replace(/(?:最后|然后|随后|完成后|再请|再让|再找|并请|交给)[，,]?[^。！？；;，,\n]{0,80}?(?:只读(?:审查|验收|检查|核对|验证|复核)|(?:审查|验收|检查|核对|验证|复核)[^。！？；;，,\n]{0,12}?(?:只读|不改文件))/gu,(clause,index)=>
     /修复|实施|实现|修改|改动|写入|写到|写进|编辑|新增|创建|更新|落盘/.test(text.slice(0,index))?'':clause);
-  if (/(?:只读|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|(?:不要|不得|禁止|不用|暂不|(?<![分特个识辨鉴甄区类级性差])别)(?:直接|实际)?(?:修改|改动|编辑|写入|写文件|改代码|改文件|实施|动代码|动文件|落盘)|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看)|\bread.only\b|\bdo not (?:edit|write|modify) (?:any )?files\b)/iu.test(scoped)) return true;
+
+  const explicitEdit=/^\s*(?:[@＠][\p{L}\p{N}_-]+\s+)?(?:[^。！？；;\r\n]{1,80}[。！？]\s*请\s*|(?:请\s*)?)(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*)?(?:(?:直接|实际)\s*)?(?:修复|实施|实现|修改|写入|编辑|新增|创建|更新|添加|给[^。！？；;，,\n]{1,40}?(?:添加|新增))/u;
+  if (explicitEdit.test(text)) {
+    // Mask only the read-only wording attached to a feature or reviewer.
+    scoped=scoped
+      .replace(/(?:备用(?:工具|模型)?|待审查角色|(?:审查|验收)(?:角色|员)?)以(?:原有|既有|原)?只读权限/gu,phrase=>phrase.replace('只读',''))
+      .replace(/(?:有|具有|具备|支持)只读(?:能力|权限)的(?:备用)?(?:工具|模型)|备用(?:工具|模型)(?:有|具有|具备|支持)只读(?:能力|权限)/gu,phrase=>phrase.replace('只读',''))
+      .replace(/(?:『只读模式』|「只读模式」|“只读模式”|"只读模式")(?=的?(?:设置|选项|开关))/gu,label=>label.replace('只读',''));
+
+    const acceptance=scoped.search(/(?:^|[。！？；;，,\n])\s*验收\s*[:：]/u);
+    if (acceptance!==-1) {
+      scoped=scoped.slice(0,acceptance)+scoped.slice(acceptance)
+        .replace(/仅在(?:只读(?:审查|验收)(?:步骤|阶段)|(?:审查|验收)(?:步骤|阶段)的(?:既有|原有|原)?只读权限)(?=(?:[（(][^）)\r\n]{1,100}[）)])?(?:中|内|上)?\s*(?:才)?(?:启用|使用|选用|调用|切换|触发|生效))/gu,phrase=>phrase.replace('只读',''));
+    }
+  }
+
+  if (/(?:只读|(?<!不)只分析|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何)?文件|(?:不要|不得|禁止|不用|暂不|(?<![分特个识辨鉴甄区类级性差])别)(?:直接|实际)?(?:(?:改|修改|编辑)任何文件|修改|改动|编辑|写入|写文件|改代码|改文件|实施|动代码|动文件|落盘)|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看)|\bread.only\b|\bdo not (?:edit|write|modify) (?:any )?files\b)/iu.test(scoped)) return true;
   return /先(?:出|给|写|做).{0,6}(?:方案|计划)/u.test(scoped) && !/(?:然后|接着|随后|再).{0,10}(?:实施|开发|改|执行|做完)/u.test(scoped);
 }
 
