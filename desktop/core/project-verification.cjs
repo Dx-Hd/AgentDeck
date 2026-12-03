@@ -9,7 +9,7 @@ const {isRequiredTestId}=require('./project-team.cjs');
 
 function requiredTestError(run) {
   if(!run.requiredTest) return '';
-  const result=run.verifications?.findLast(record=>record.kind==='test' && record.required && record.scriptId===run.requiredTest);
+  const result=run.verifications?.findLast(record=>record?.kind==='test' && record.required && record.scriptId===run.requiredTest);
   if(result?.state==='passed') return '';
   if(!result || result.state==='running') return '项目必跑测试尚待完成。';
   if(result.state==='interrupted') return '项目必跑测试已中断。';
@@ -51,7 +51,7 @@ class ProjectVerification {
       let changed=false;
       for(const run of thread.runs) {
         for(const record of run.verifications || []) {
-          if(record.state!=='running') continue;
+          if(record?.state!=='running') continue;
           Object.assign(record,{state:'interrupted',finishedAt:Date.now(),error:'上次验证在取得结果前中断。'});
           changed=true;
         }
@@ -97,7 +97,7 @@ class ProjectVerification {
     const {thread,run}=this.engine.resolve(reference);
     if(!run.requiredTest || run.proposalId || run.parallel || !run.steps.length || run.steps.some(step=>step.state!=='completed') ||
       ['queued','running'].includes(run.state) || this.engine.active.has(run.id)) throw new Error('请等本轮职位完成后，再复测必跑测试。');
-    if(reference.id && !run.verifications?.some(record=>record.id===reference.id && record.required && record.scriptId===run.requiredTest)) {
+    if(reference.id && !run.verifications?.some(record=>record?.id===reference.id && record.required && record.scriptId===run.requiredTest)) {
       throw new Error('找不到本轮的必跑测试记录。');
     }
     if(this.closing || this.engine.closing || this.engine.busyProjects.has(thread.project.toLowerCase())) throw new Error('项目正在执行，请稍后复测。');
@@ -153,7 +153,7 @@ class ProjectVerification {
   }
   async image(reference) {
     const {run}=this.engine.resolve(reference);
-    const item=run.verifications?.find(record=>record.id===reference.id && record.hasImage);
+    const item=run.verifications?.find(record=>record && record.id===reference.id && record.hasImage);
     if(!item || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.id)) throw new Error('找不到这次验证的截图。');
     const data=await fs.readFile(path.join(this.images,item.id+'.jpg'));
     if(createHash('sha256').update(data).digest('hex')!==item.imageSHA256) throw new Error('保存的截图已发生变化。');

@@ -87,7 +87,7 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,canRun,cancelling,
     <div className="verify-record-meta"><time title={new Date(record.startedAt).toLocaleString('zh-CN',{hour12:false})}>{timeText(record.startedAt)}</time>
       {elapsed && <span data-testid={'verification-duration-'+record.id}>{elapsed}</span>}
       {Number.isInteger(record.exitCode) && <span>退出码 {record.exitCode}</span>}
-      {running?<button type="button" className="project-text-action" disabled={cancelling} data-testid={'verification-cancel-'+record.id} onClick={()=>onStop(record.id)}>{cancelling?'正在停止…':'停止验证'}</button>:
+      {running?(!record.legacy && <button type="button" className="project-text-action" disabled={cancelling} data-testid={'verification-cancel-'+record.id} onClick={()=>onStop(record.id)}>{cancelling?'正在停止…':'停止验证'}</button>):
         repeatable && <button type="button" className="project-text-action" disabled={!canRun} data-testid={'verification-rerun-'+record.id}
           title={record.required?'复测本轮必跑脚本并更新任务结果':'使用这条记录的原脚本或浏览器步骤再次验证'} onClick={()=>onRepeat(record)}><Icon name="retry" size={12}/>{record.required?'复测必跑测试':'重新运行'}</button>}
     </div>
@@ -158,13 +158,13 @@ function VerificationWorkspace({project,threadId,run,request,visible,api,draft,o
   const [now,setNow]=useState(Date.now);
   const mounted=useRef(false),sendLock=useRef(false),controlLock=useRef(false),history=useRef(null);
   useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
-  const revision=snapshot.map(record=>record.id+':'+record.state).join('|');
+  const revision=snapshot.map((record,index)=>record && receiptId(record,index)+':'+record.state).join('|');
   const state=useInfo({api,visible,threadId,runId,project,revision,working:Boolean(pending || serverAction || cancelling),token});
   const info=state?.info,server=info?.server;
   const records=useMemo(()=>{
-    const regular=mergeVerifications(info?.records,completed,snapshot);
-    const archived=hit && snapshot.find((item,i)=>item && !item.id && receiptId(item,i)===hit.recordId);
-    return archived?[{...archived,id:hit.recordId,hasImage:false},...regular]:regular;
+    const archived=snapshot.flatMap((item,index)=>item && !item.id && (item.state || receiptId(item,index)===hit?.recordId)?
+      [{...item,id:receiptId(item,index),legacy:true,hasImage:false}]:[]);
+    return mergeVerifications(archived,info?.records,completed,snapshot);
   },[info?.records,completed,snapshot,hit]);
   const focused=hit?.recordId || (request?.panel==='verification' && request.run===runId && request.recordId);
   const hasFocused=Boolean(focused && records.some(record=>record.id===focused));
@@ -174,7 +174,7 @@ function VerificationWorkspace({project,threadId,run,request,visible,api,draft,o
     const frame=requestAnimationFrame(()=>history.current?.querySelector('[data-testid="verification-record-'+CSS.escape(focused)+'"]')?.scrollIntoView({block:'nearest'}));
     return ()=>cancelAnimationFrame(frame);
   },[request,visible,focused,hasFocused]);
-  const last=records.at(-1),running=records.find(record=>record.state==='running');
+  const last=records.at(-1),running=records.find(record=>record.state==='running' && !record.legacy);
   const canRun=Boolean(project && threadId && runId && !running && !pending);
   const canRecheck=Boolean(canRun && api.recheckRequiredTest && run.requiredTest && !['running','queued'].includes(run.state) &&
     run.steps?.length && run.steps.every(step=>step.state==='completed'));
@@ -214,7 +214,7 @@ function VerificationWorkspace({project,threadId,run,request,visible,api,draft,o
     finally {if(mounted.current){setCancelling('');refresh();}}
   }
   function repeat(record) {
-    if(record.required) return submit({id:record.id},true);
+    if(record.required) return submit(record.legacy?{}:{id:record.id},true);
     return submit(record.kind==='test'?{kind:'test',scriptId:record.scriptId}:{kind:'browser',url:record.url,steps:record.steps.map(({action,selector,value})=>({action,selector,...(action==='click'?{}:{value:value ?? ''})}))});
   }
   const context=threadId?{threadId}:{};

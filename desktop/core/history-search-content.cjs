@@ -1,7 +1,7 @@
 'use strict';
 
 const array=value=>Array.isArray(value)?value:[];
-const recordId=(record,index)=>String(record.id ?? record.checkedAt ?? 'index:'+index);
+const recordId=(record,index)=>String((record.id || record.checkedAt) ?? 'index:'+index);
 
 // The source is a conversation archive, not a document to stringify. Only
 // index fields that have a user-visible surface; keep the exact navigation

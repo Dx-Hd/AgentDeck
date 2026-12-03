@@ -71,7 +71,7 @@ function runEntry(run,edit,isLatest) {
     return {kind:'run',status:'review',panel:'delivery',detail:'需要复核交付条件',at:delivery.checkedAt};
   }
   if(run.requiredTest && run.steps?.length && run.steps.every(step=>step.state==='completed')) {
-    const required=run.verifications?.findLast(item=>item.required && item.scriptId===run.requiredTest);
+    const required=run.verifications?.findLast(item=>item?.required && item.scriptId===run.requiredTest);
     if(required?.state!=='passed') {
       return {kind:'run',status:'review',panel:'verification',detail:'需要复测本轮必跑测试',recordId:required?.id,at:required?.finishedAt};
     }

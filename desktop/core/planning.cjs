@@ -104,7 +104,7 @@ function reviewVerificationContext(run,previous) {
   const states=new Map([['passed','通过'],['failed','失败'],['interrupted','中断']]);
   const latestByKind=new Map();
   for(const record of run.verifications || []) {
-    if(!['test','browser'].includes(record.kind) || !states.has(record.state) ||
+    if(!['test','browser'].includes(record?.kind) || !states.has(record.state) ||
         !Number.isFinite(record.finishedAt) || record.finishedAt<=reviewFinishedAt ||
         !Number.isFinite(new Date(record.finishedAt).getTime())) continue;
     const latest=latestByKind.get(record.kind);

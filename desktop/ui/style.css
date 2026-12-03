@@ -156,7 +156,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .run-block { margin-bottom: 26px; }
 .run-priority > h3, .run-result-heading { margin: 0 0 0 34px; }
 .run-priority > h3, .run-result-heading > h3 { font-size: 12px; color: var(--text-secondary); }
-.run-result-heading { display: flex; align-items: center; gap: 12px; }
+.run-result-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .run-result-heading > h3 { margin: 0; }
 .run-result-changes { margin: 4px 0 0 34px; }
 .run-result-files { display: flex; flex-wrap: wrap; gap: 2px 12px; }

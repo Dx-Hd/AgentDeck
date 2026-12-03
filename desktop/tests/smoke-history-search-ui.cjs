@@ -13,6 +13,13 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-search-ui-[a-f
 const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..')),project=path.join(root,'project');
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 fs.mkdirSync(profile,{recursive:true});fs.mkdirSync(project);
+const testMarker='stock fixture passes on disk';
+fs.writeFileSync(path.join(project,'stock.txt'),'stock = 3\n');
+fs.writeFileSync(path.join(project,'stock.test.cjs'),`
+require('node:test')(${JSON.stringify(testMarker)},()=>{
+  require('node:assert/strict').equal(require('node:fs').readFileSync('stock.txt','utf8').trim(),'stock = 3');
+});
+`);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const store=new Store(path.join(profile,'workspace.sqlite')),now=Date.now();
 const threadId='source-chat',runId='source-run',stepId='source-step',exact='  🔎 精确间隔 🧭  ',calls=[];
@@ -58,7 +65,7 @@ try {
   saveRun('team-verification',[
     member('verify-work','开发工程师','编写回执'),
     member('verify-close','项目经理','收尾',{kind:'summary'}),
-  ],{state:'failed',requiredTest:'test',verifications:[{id:'verify-result',kind:'test',required:true,scriptId:'test',state:'failed'}]});
+  ],{state:'failed',requiredTest:'node:test',verifications:[{id:'verify-result',kind:'test',required:true,scriptId:'node:test',state:'failed'}]});
   saveRun('team-visual',[
     member('visual-work','开发工程师','草稿建议'),
     member('visual-review','审查员','草稿审查通过',{kind:'review',verdict:'pass'}),
@@ -67,6 +74,19 @@ try {
     member('browser-work','开发工程师','已完成商城改动'),
     member('browser-close','项目经理','网页预览尚未实测',{kind:'summary'}),
   ]);
+  for(const kind of ['browser','test']) {
+    const id='team-legacy-'+kind,other=kind==='browser'?'test':'browser';
+    saveRun(id,[
+      member(id+'-work','开发工程师','完成归档项目改动'),
+      member(id+'-close','项目经理','归档项目原话',{kind:'summary'}),
+    ],{verifications:[
+      {id:id+'-old-pass',kind,state:'passed',startedAt:now-6},
+      null,
+      {kind,...(kind==='test'?{id:''}:{}),state:'failed',error:id+'-failure',startedAt:now-5},
+      {id:id+'-other-pass',kind:other,state:'passed',startedAt:now-4},
+      {},
+    ]});
+  }
   const filePatch=(file,before,after)=>['--- a/'+file,'+++ b/'+file,'@@ -1 +1 @@','-'+before,'+'+after].join('\n');
   const notes='docs/search-notes.md';
   store.save({id:'team-diffs',title:'team-diffs',project,createdAt:now-100,updatedAt:now-2,runs:[
@@ -196,7 +216,7 @@ async function verify() {
   assert.match(await read('run-attention-team-cancelled'),/任务已取消.*已停止审查/s);
   assert.ok(await read('retry-cancelled-review','tagName'));
   await switchTo('team-verification');
-  assert.match(await read('run-attention-team-verification'),/项目验证失败/);
+  assert.match(await read('run-attention-team-verification'),/必跑测试失败/);
   await switchTo('team-visual');
   assert.match(await read('view-proposal-team-visual'),/待你采纳/);
   assert.equal(await read('final-result-team-visual','tagName'),undefined);
@@ -229,16 +249,18 @@ async function verify() {
   await wait('仍可查看首轮先前步骤',async()=>/\+首轮初稿/.test(await read('diff-content')));
   await click(earlySearch);
   await wait('再次点击同一入口恢复指定步骤',async()=>(await read('diff-step','value'))==='diff-revision');
-  await click('open-verification-'+earlyDiff);
+  await click('open-verification-'+earlyDiff+'-test');
   await wait('打开首轮验证记录',()=>dom(()=>
     document.querySelector('[data-testid="verification-details-diff-early-test"]')?.getAttribute('aria-expanded')==='true'));
   assert.equal(await read('verification-run','value'),earlyDiff);
   assert.match(await read('verification-record-diff-early-test'),/首轮测试记录/);
-  const browserRun='team-browser',browserLink='open-verification-'+browserRun;
+  const browserRun='team-browser',browserLink='open-verification-'+browserRun+'-browser',
+    testLink='open-verification-'+browserRun+'-test';
   const originalReply='reply-browser-close';
   await switchTo(browserRun);
   assert.match(await read(originalReply),/网页预览尚未实测/);
   assert.equal(await read(browserLink,'tagName'),undefined);
+  assert.equal(await read(testLink,'tagName'),undefined);
   if(!await read('panel-tab-verification','tagName'))await click('toggle-inspector');
   await present('panel-tab-verification');await click('panel-tab-verification');
   await present('verification-url');
@@ -250,46 +272,106 @@ async function verify() {
   try {
     await once(server,'listening');
     const base='http://127.0.0.1:'+server.address().port;
-    const records=async()=>(await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:browserRun,runId:browserRun})).records;
+    const records=async(runId=browserRun)=>(await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:runId,runId})).records;
+    const settled=(label,count,runId)=>wait(label,async()=>{
+      const items=await records(runId);
+      return items.length===count && items.at(-1).state!=='running' && items.at(-1);
+    });
+    const openRecord=async(link,record,runId=browserRun)=>{
+      await click(link);
+      await wait('直达验证存档 '+record.id,async()=>(await read('verification-details-'+record.id,'ariaExpanded'))==='true');
+      assert.equal(await read('verification-run','value'),runId);
+      assert.deepEqual(await dom(()=>Array.from(document.querySelectorAll('.verify-disclosure[aria-expanded="true"]'),
+        button=>button.dataset.testid)),['verification-details-'+record.id]);
+    };
+    const runTest=async(count,runId,button='verification-test-run')=>{
+      await wait('可运行项目测试',async()=>(await read(button,'disabled'))===false);
+      await click(button);
+      const record=await settled('真实项目测试',count,runId);
+      assert.equal(record.kind,'test');
+      assert.equal(record.state,'passed',record.log);
+      assert.equal(record.exitCode,0);
+      assert.ok(record.log.includes(testMarker));
+      return record;
+    };
     await type('verification-step-selector-0','#stock');
     await type('verification-step-value-0','库存 3 件');
-    const runBrowser=async (route,count)=>{
+    const runBrowser=async (route,count,state='passed')=>{
       await type('verification-url',base+'/'+route);
       await wait('可以验证 '+route,async()=>(await read('verification-browser-run','disabled'))===false);
       await click('verification-browser-run');
-      const record=await wait('Chromium 验证 '+route,async()=>{
-        const items=await records();
-        return items.length===count && items.at(-1).state!=='running' && items.at(-1);
-      });
+      const record=await settled('Chromium 验证 '+route,count);
       assert.equal(record.kind,'browser');
-      assert.equal(record.state,'passed',JSON.stringify(record.results));
-      assert.equal(record.results[0].detail,'库存 3 件');
+      assert.equal(record.state,state,JSON.stringify(record.results));
+      assert.equal(record.results[0].state,state);
+      assert.match(record.results[0].detail,/库存 3 件/);
       return record;
     };
     const earlier=await runBrowser('first-stock-check',1),latest=await runBrowser('latest-stock-check',2);
     assert.notEqual(earlier.id,latest.id);
     await switchTo('team-summary');await switchTo(browserRun);
     await wait('交付旁显示浏览器通过',async()=>(await read(browserLink))==='浏览器验证通过');
+    assert.equal(await read(testLink,'tagName'),undefined);
+    await openRecord(browserLink,latest);
+    const projectTest=await runTest(3);
+    await wait('交付旁显示项目测试通过',async()=>(await read(testLink))==='项目测试通过');
+    assert.equal(await read(browserLink),'浏览器验证通过');
     assert.match(await read(originalReply),/网页预览尚未实测/);
     assert.deepEqual(await dom(id=>{
-      const button=document.querySelector('[data-testid="open-verification-'+id+'"]');
-      const delivery=button.closest('[data-testid="final-result-'+id+'"]');
-      const heading=delivery?.querySelector('h3');
-      return {
-        besideHeading:Boolean(heading && heading.parentElement===button.parentElement),
-        sameLine:Boolean(heading && Math.abs(heading.getBoundingClientRect().top-button.getBoundingClientRect().top)<4),
-        inFooter:Boolean(button.closest('.run-block').querySelector('.run-foot [data-testid="open-verification-'+id+'"]')),
-        count:document.querySelectorAll('[data-testid="open-verification-'+id+'"]').length,
-      };
-    },browserRun),{besideHeading:true,sameLine:true,inFooter:false,count:1});
+      const run=document.querySelector('[data-testid="run-'+id+'"]');
+      const heading=run.querySelector('.run-result-heading');
+      return Array.from(run.querySelectorAll('[data-testid^="open-verification-"]'),
+        button=>[button.dataset.testid,button.parentElement===heading]);
+    },browserRun),[[browserLink,true],[testLink,true]]);
     await shortcut();await present(input);await query('first-stock-check','verification');await click(result);await present(match);
     assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
       'verification-record-'+earlier.id);
-    await click(browserLink);
-    await wait('直接展开最新验证记录',()=>dom(id=>
-      document.querySelector('[data-testid="verification-details-'+id+'"]')?.getAttribute('aria-expanded')==='true',latest.id));
-    assert.equal(await read('verification-run','value'),browserRun);
+    await openRecord(browserLink,latest);
     assert.match(await read('verification-record-'+latest.id),/latest-stock-check/);
+    await openRecord(testLink,projectTest);
+    assert.ok((await read('verification-log-'+projectTest.id)).includes(testMarker));
+
+    await type('verification-step-selector-0','#stock');
+    await type('verification-step-value-0','库存 4 件');
+    const failedBrowser=await runBrowser('failed-stock-check',4,'failed');
+    await wait('最新浏览器失败进入待处理区',async()=>(await read(browserLink))==='浏览器验证失败');
+    const laterTest=await runTest(5);
+    await wait('待处理区保留不同种类的状态',async()=>
+      /浏览器验证失败.*项目测试通过/s.test(await read('run-attention-'+browserRun)));
+    assert.equal(await read('final-result-'+browserRun,'tagName'),undefined);
+    await openRecord(testLink,laterTest);
+    await openRecord(browserLink,failedBrowser);
+    assert.equal(await read('verification-status-'+failedBrowser.id),'失败');
+    assert.match(await read('verification-record-'+failedBrowser.id),/failed-stock-check/);
+    await shortcut();await present(input);await query('failed-stock-check','verification');await click(result);await present(match);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
+      'verification-record-'+failedBrowser.id);
+
+    const requiredRun='team-verification',requiredLink='open-verification-'+requiredRun+'-test';
+    await switchTo(requiredRun);
+    await openRecord(requiredLink,{id:'verify-result'},requiredRun);
+    await runTest(2,requiredRun);
+    assert.equal(await read(requiredLink),'必跑测试失败');
+    await openRecord(requiredLink,{id:'verify-result'},requiredRun);
+    const required=await runTest(3,requiredRun,'verification-rerun-verify-result');
+    assert.equal(required.required,true);
+    await wait('最终交付包含真实必跑测试回执',async()=>(await read(requiredLink))==='必跑测试通过');
+    assert.match(await read('final-result-'+requiredRun),/必跑测试通过/);
+    await openRecord(requiredLink,required,requiredRun);
+
+    for(const [kind,label,other] of [['browser','浏览器验证','项目测试'],['test','项目测试','浏览器验证']]) {
+      const legacyRun='team-legacy-'+kind,link='open-verification-'+legacyRun+'-'+kind;
+      await switchTo(legacyRun);
+      assert.match(await read('run-attention-'+legacyRun),new RegExp(label+'失败'));
+      assert.match(await read('run-attention-'+legacyRun),new RegExp(other+'通过'));
+      assert.equal(await read(link),label+'失败');
+      assert.equal(await read('final-result-'+legacyRun,'tagName'),undefined);
+      await openRecord(link,{id:'index:2'},legacyRun);
+      assert.match(await read('verification-record-index:2'),new RegExp(legacyRun+'-failure'));
+      await shortcut();await present(input);await query(legacyRun+'-failure');await click(result);await present(match);
+      assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
+        'verification-record-index:2');
+    }
 
     const failedRun='team-failed',reviewLink='open-verification-'+failedRun;
     await switchTo(failedRun);
@@ -324,7 +406,7 @@ async function verify() {
     assert.deepEqual(retriedReview,{threadId:failedRun,runId:failedRun,stepId:'failed-review',expectedAttempt:1,previewNote:undefined});
   } finally {server.close();}
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
-  console.log('PASS 后续 Chromium 验证出现在最终交付旁，保留模型原话，并直达最新验证记录。');
+  console.log('PASS 真实 Chromium 与项目测试在同一轮各自直达最新存档，保留原话和历史搜索。浏览器失败不会被后续项目测试覆盖，必跑测试保留独立状态。');
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');

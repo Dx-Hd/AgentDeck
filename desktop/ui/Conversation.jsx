@@ -5,7 +5,7 @@ import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
 import {RecoveryLog} from './AutomationRecovery.jsx';
 import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
-import {HistoryHitContext,Origin,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
+import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
 import {diffRows,stepChanges,unlabeledDiffFile} from '../core/diff-lines.cjs';
 
@@ -169,25 +169,34 @@ function RunSupplements({thread,run,hit,onInspect,onReuse,onRevise,onSendNext,pe
   });
 }
 
-function collaborationView(run,steps) {
+const verificationStatus={passed:'通过',failed:'失败',running:'中',interrupted:'已中断'};
+const verificationKind=record=>record.kind==='browser'?'浏览器验证':
+  record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
+const verificationFailed=record=>['failed','interrupted'].includes(record?.state);
+
+function collaborationView(run,steps,browser,test,verification) {
   if(run.parallel || run.proposalId ||
     new Set(steps.map(step=>step.roleId || step.roleName).filter(Boolean)).size<2) return null;
   if(isActive(run.state)) return {running:steps.filter(step=>step.state==='running' || canRetry(step.state))};
 
   const receipt=run.deliveryChecks?.at(-1);
-  const required=run.requiredTest && run.verifications?.findLast(record=>record.required && record.scriptId===run.requiredTest);
-  const latest=run.verifications?.at(-1);
-  const failedVerification=[required,latest].find(record=>['failed','interrupted'].includes(record?.state));
+  const required=run.requiredTest && run.verifications?.findLast(record=>
+    record?.required && record.scriptId===run.requiredTest);
+  const attentionTest=verificationFailed(required)?required:test;
+  const otherFailure=verification!==attentionTest && verificationFailed(verification) &&
+    !['browser','test'].includes(verification.kind)?verification:null;
+  const attentionChecks=[browser,attentionTest,otherFailure];
+  const verificationAttention=attentionChecks.some(verificationFailed);
   const failedDelivery=receipt?.state==='failed';
   const failedSteps=steps.filter(step=>['failed','interrupted'].includes(step.state) ||
     step.state==='cancelled' && (step.startedAt || step.error));
   const unresolvedReviews=steps.filter(step=>['fail','unverified'].includes(step.verdict) &&
     !steps.some(check=>check.repairOfStepId===step.id && check.state==='completed' && check.verdict==='pass'));
-  const attention=canRetry(run.state) || failedDelivery || Boolean(failedVerification) || failedSteps.length>0 || unresolvedReviews.length>0;
+  const attention=canRetry(run.state) || failedDelivery || verificationAttention || failedSteps.length>0 || unresolvedReviews.length>0;
   if(attention) {
     const issues=failedSteps.length?failedSteps:unresolvedReviews.length?unresolvedReviews:
       steps.filter(step=>step.state==='cancelled').slice(0,1);
-    return {issues,failedDelivery,failedVerification};
+    return {issues,failedDelivery,attentionChecks:verificationAttention?attentionChecks:null};
   }
   if(run.state!=='completed' || !steps.every(step=>['completed','skipped'].includes(step.state))) return null;
   const answers=steps.filter(step=>step.state==='completed' && !step.handoff && step.kind!=='plan' &&
@@ -253,19 +262,21 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
     {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
       const steps=run.steps || [];
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
-      const verification=run.verifications?.at(-1);
+      const verification=run.verifications?.findLast(record=>record?.state);
+      const browser=run.verifications?.findLast(record=>record?.kind==='browser');
+      const test=run.verifications?.findLast(record=>record?.kind==='test');
       const selected=hit?.runId===run.id?hit:null;
       const runHit=selected?.scope==='run'?selected:null;
       const ciRepair=run.source?.kind==='ci-repair';
       const promptHit=runHit?.valuePath?.at(-1)==='prompt';
       const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
-      const collaboration=collaborationView(run,steps);
-      const {running,result,issues,failedDelivery,failedVerification}=collaboration || {};
+      const collaboration=collaborationView(run,steps,browser,test,verification);
+      const {running,result,issues,failedDelivery,attentionChecks}=collaboration || {};
       const verificationReview=run===thread.runs.at(-1) && run.state!=='cancelled' &&
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
       const reviewVerification=Number.isFinite(verificationReview?.finishedAt) && run.verifications?.reduce((latest,record)=>{
-        if(!record.id || !['test','browser'].includes(record.kind) || !['passed','failed'].includes(record.state) ||
+        if(!record || !['test','browser'].includes(record.kind) || !['passed','failed'].includes(record.state) ||
           !Number.isFinite(record.finishedAt) || record.finishedAt<=verificationReview.finishedAt) return latest;
         return !latest || record.finishedAt>=latest.finishedAt?record:latest;
       },null);
@@ -275,12 +286,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
         <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
-      const verificationStatus={passed:'通过',failed:'失败',running:'中',interrupted:'已中断'};
-      const verificationKind=verification?.kind==='browser'?'浏览器验证':
-        verification?.kind==='test'?(verification.required?'必跑测试':'项目测试'):'';
-      const finalVerification=result && verification?.id && verificationKind && verificationStatus[verification.state];
-      const verificationLink=(record,recordId,label='项目验证')=><button type="button" className="workflow-capture" data-testid={'open-verification-'+run.id} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
+      const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
+      const verificationLink=(record,recordId,label='项目验证',suffix='')=><button type="button" className="workflow-capture" key={suffix}
+        data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
         {label}{verificationStatus[record?.state] || ''}</button>;
+      const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
+      const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
       const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
           <Avatar role={step} small/>
           <div className="response-content">
@@ -295,7 +306,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {step===verificationReview && (reviewVerification?
-              verificationLink(reviewVerification,reviewVerification.id,reviewVerification.kind==='browser'?'浏览器验证':'项目测试'):
+              verificationLink(reviewVerification,archiveId(reviewVerification),reviewVerification.kind==='browser'?'浏览器验证':'项目测试'):
               verificationLink(null,undefined,'补做项目验证'))}
             {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending}/>}
           </div>
@@ -315,7 +326,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {result && <div className="run-priority" data-run-priority="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
             <h3>最终交付</h3>
-            {finalVerification && verificationLink(verification,verification.id,verificationKind)}
+            {finalChecks.map(archivedVerification)}
           </div>
           <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
           {reply(result)}
@@ -325,7 +336,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           {runError}
           {issues.map(reply)}
           {failedDelivery && receipt}
-          {failedVerification && !verificationReview && verificationLink(failedVerification,failedVerification.id)}
+          {attentionChecks?.filter(record=>verificationStatus[record?.state] && record!==reviewVerification).map(archivedVerification)}
         </div>}
         {run.supplements?.length>0 && <RunSupplements thread={thread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
           onRevise={onReviseSupplement} onSendNext={onSendQueuedSupplement} pending={pending}/>}
@@ -336,7 +347,8 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {onGitDelivery && (run.gitDelivery || run.taskChanges?.length || run.parallel?.applied || edit?.state==='accepted') && <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
             onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>{run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>}
-          {verification && !verificationReview && !failedVerification && !finalVerification && verificationLink(verification)}
+          {verification && !verificationReview && !attentionChecks && !finalChecks.length &&
+            verificationLink(verification,verification.id?undefined:archiveId(verification))}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}
