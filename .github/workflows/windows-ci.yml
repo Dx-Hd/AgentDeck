@@ -1,0 +1,58 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentdeck-windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Test and build Windows portable
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf1151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.x'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build Windows portable
+        run: npm run package:win
+
+      - name: Verify package version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $manifest = Get-Content -LiteralPath 'release/Windows/.agentdeck-package.json' -Raw | ConvertFrom-Json
+          $exe = Get-Item -LiteralPath 'release/Windows/AgentDeck.exe'
+          if ($manifest.kind -ne 'agentdeck-windows-distribution' -or $manifest.version -ne $version -or $exe.VersionInfo.FileVersion -ne $version) {
+            throw "Packaged executable and manifest must match package.json version $version."
+          }
+
+      - name: Upload Windows portable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AgentDeck-Windows-portable
+          path: release/Windows/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
