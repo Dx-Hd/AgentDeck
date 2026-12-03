@@ -9,6 +9,8 @@ const {setTimeout:delay}=require('node:timers/promises');
 const {Store}=require('../core/store.cjs');
 const {Engine}=require('../core/engine.cjs');
 const {Workflows}=require('../core/workflows.cjs');
+const {ProjectCommands}=require('../core/project-commands.cjs');
+const {ProjectVerification}=require('../core/project-verification.cjs');
 
 const fallback={provider:'antigravity',model:'backup',effort:'low'};
 const catalog={defaultModel:'backup',models:[{id:'backup',efforts:['low']},{id:'another',efforts:[]}]};
@@ -146,6 +148,127 @@ for(const delegated of [false,true]) {
     if(!delegated) assert.deepEqual(Object.keys(checkpoints),['reserved','running']);
   });
 }
+
+test('fallback after an empty resumed review receives the real test trigger and later results',async t=>{
+  for(const scenario of ['passed','later failure','later interruption','later pass after failure','wrong receipt']) {
+    await t.test(scenario,async t=>{
+      const resumed=gate(),empty=gate(),calls=[];
+      const label='REAL_TEST_LOG http://localhost:7137/private-preview';
+      const triggerHeading='触发继续原审查的验证回执';
+      const updateHeading='触发回执之后的同类验证结果';
+      let writes=0;
+      const f=await fixture(t,async({role,prompt,project,schema,sessionId})=>{
+        if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+          {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+          {key:'check',role:'reviewer',goal:'核对真实测试回执',after:['edit']},
+        ]})};
+        if(role.id==='developer') {
+          writes++;
+          await fs.writeFile(path.join(project,'result.txt'),'ready');
+          return {text:'已交付 result.txt'};
+        }
+        if(role.id==='reviewer') {
+          calls.push({provider:role.provider,access:role.access,prompt,sessionId});
+          if(calls.length===2) {
+            resumed.resolve();
+            await empty.promise;
+            throw new Error(agyEmpty);
+          }
+          const verified=prompt.includes(triggerHeading+'\n项目测试 · 通过 · node:test');
+          const unresolved=prompt.includes(updateHeading+'\n项目测试 · 失败') && scenario==='later failure';
+          return {sessionId:'review-'+role.provider,text:JSON.stringify({
+            verdict:verified && !unresolved?'pass':'unverified',
+            summary:unresolved?'已核对通过回执及后续失败':verified?'已核对真实回执':'缺少真实测试回执',checks:[],
+          })};
+        }
+        return {text:'已汇总'};
+      });
+      const commands=new ProjectCommands();
+      const verification=new ProjectVerification({engine:f.engine,commands,browser:{close(){}},dataDir:f.root});
+      await fs.writeFile(path.join(f.first,'result.test.cjs'),`
+        const {readFileSync,existsSync}=require('node:fs');
+        require('node:test')(${JSON.stringify(label)},()=>{
+          require('node:assert/strict').equal(readFileSync('result.txt','utf8'),
+            existsSync('fail-test')?'unexpected':'ready');
+        });
+      `);
+      await configureReviewFallback(f,{...fallback,provider:'codex'});
+      try {
+        const ids=await f.engine.send({text:'请 @开发工程师 实施，再请 @审查员 核对。',modelOverrides:{reviewer:{provider:'antigravity'}}});
+        const run=await settle(f.engine,ids);
+        const review=run.steps.find(step=>step.kind==='review');
+        assert.equal(review.verdict,'unverified');
+        assert.equal(run.recovery,undefined);
+        const scriptId=(await verification.info(f.first,ids)).tests.find(item=>item.id==='node:test')?.id;
+        assert.equal(scriptId,'node:test');
+        const ref={...ids,kind:'test',scriptId};
+        const proof=await verification.run({...ref,reviewContinuation:{stepId:review.id,expectedAttempt:1}});
+        assert.deepEqual([proof.state,proof.exitCode,proof.reviewContinuation.state],['passed',0,'resumed'],proof.log);
+        assert.match(proof.log,/REAL_TEST_LOG/);
+        assert.equal(await Promise.race([resumed.promise.then(()=>true),delay(5000,false,{ref:false})]),true);
+
+        const updates=[];
+        if(scenario==='later interruption') {
+          const pending=verification.run(ref);
+          assert.equal(verification.cancel({...ref,id:run.verifications.at(-1).id}),true);
+          const interrupted=await pending;
+          assert.deepEqual([interrupted.state,interrupted.exitCode],['interrupted',null]);
+          updates.push(interrupted);
+        }
+        if(scenario==='later failure' || scenario==='later pass after failure') {
+          await fs.writeFile(path.join(f.first,'fail-test'),'');
+          const failed=await verification.run(ref);
+          assert.deepEqual([failed.state,failed.exitCode],['failed',1],failed.log);
+          assert.match(failed.log,/REAL_TEST_LOG/);
+          updates.push(failed);
+          if(scenario==='later pass after failure') {
+            await fs.unlink(path.join(f.first,'fail-test'));
+            const passed=await verification.run(ref);
+            assert.deepEqual([passed.state,passed.exitCode],['passed',0],passed.log);
+            updates.push(passed);
+          }
+        }
+        if(scenario==='wrong receipt') proof.reviewContinuation.expectedAttempt=2;
+
+        empty.resolve();
+        await settle(f.engine,ids);
+        assert.deepEqual(calls.map(({provider,access,sessionId})=>[provider,access,sessionId]),[
+          ['antigravity','read',undefined],['antigravity','read','review-antigravity'],['codex','read',undefined],
+        ]);
+        const labels={passed:'通过',failed:'失败',interrupted:'中断'};
+        const summary=record=>[
+          '项目测试',labels[record.state],'node:test','结束时间 '+new Date(record.finishedAt).toISOString(),
+          Number.isInteger(record.exitCode)?'退出码 '+record.exitCode:null,
+        ].filter(Boolean).join(' · ');
+        const triggerSummary=triggerHeading+'\n'+summary(proof);
+        assert.ok(!calls[0].prompt.includes(triggerHeading));
+        assert.ok(calls[1].prompt.includes(triggerSummary));
+        assert.ok(!calls[1].prompt.includes(updateHeading));
+        const valid=scenario!=='wrong receipt',backup=calls[2].prompt;
+        assert.equal(backup.includes(triggerSummary),valid);
+        assert.equal(backup.includes(updateHeading),updates.length>0);
+        if(updates.length) assert.ok(backup.includes(updateHeading+'\n'+updates.map(summary).join('\n')));
+        for(const {prompt} of calls) assert.doesNotMatch(prompt,/REAL_TEST_LOG|http:\/\/localhost:7137|TAP version/);
+        const verdict=valid && scenario!=='later failure'?'pass':'unverified';
+        assert.equal(review.verdict,verdict);
+        assert.equal(run.state,verdict==='pass'?'completed':'failed',run.error);
+        assert.equal(review.attempt,3);
+        assert.equal(writes,1);
+        assert.equal(await fs.readFile(path.join(f.first,'result.txt'),'utf8'),'ready');
+        assert.equal(run.recovery.used,1);
+        assert.deepEqual(run.recovery.events.map(({attempt,reason})=>[attempt,reason]),[[3,'empty']]);
+        const reopened=new Store(path.join(f.root,'state.sqlite'));
+        try {
+          const savedRun=reopened.threads.get(ids.threadId).runs[0];
+          assert.equal(savedRun.steps.find(step=>step.id===review.id).reviewVerificationId,valid?proof.id:undefined);
+        } finally {reopened.close();}
+      } finally {
+        empty.resolve();
+        await verification.close();
+      }
+    });
+  }
+});
 
 test('project review fallback stays idle for ineligible failures and an automation with its own policy',async t=>{
   let failure=codexEmpty;

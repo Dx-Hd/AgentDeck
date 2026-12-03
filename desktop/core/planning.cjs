@@ -4,6 +4,7 @@ const bounded = (value,limit) => String(value ?? '').slice(0,limit);
 const H = require('./handoff.cjs');
 const {promptContext}=require('./visual-edits.cjs');
 const {isProjectTestScriptId}=require('./project-commands.cjs');
+const {resumedReviewVerification}=require('./project-verification.cjs');
 
 function mentions(text,roles) {
   const result=[];
@@ -99,22 +100,26 @@ function recentHistory(thread,run) {
   }).join('\n\n');
 }
 
-function reviewVerificationContext(run,previous,verificationId) {
+function reviewVerificationContext(run,previous,trigger) {
   const reviewFinishedAt=previous?.finishedAt;
   const states=new Map([['passed','通过'],['failed','失败'],['interrupted','中断']]);
   const latestByKind=new Map();
+  const updates=[];
+  let afterTrigger=false;
   for(const record of run.verifications || []) {
     if(!['test','browser'].includes(record?.kind) || !states.has(record.state) ||
         !Number.isFinite(record.finishedAt) ||
         !Number.isFinite(new Date(record.finishedAt).getTime())) continue;
-    const selected=record.id===verificationId && Boolean(verificationId);
-    if(!selected && (!Number.isFinite(reviewFinishedAt) || record.finishedAt<=reviewFinishedAt)) continue;
+    if(record.kind===trigger?.kind) {
+      if(record===trigger) afterTrigger=true;
+      else if(afterTrigger) updates.push(record);
+      continue;
+    }
+    if(!Number.isFinite(reviewFinishedAt) || record.finishedAt<=reviewFinishedAt) continue;
     const latest=latestByKind.get(record.kind);
-    if(!selected && verificationId && latest?.id===verificationId) continue;
-    if(selected || !latest || record.finishedAt>=latest.finishedAt) latestByKind.set(record.kind,record);
+    if(!latest || record.finishedAt>=latest.finishedAt) latestByKind.set(record.kind,record);
   }
-  if(!latestByKind.size) return '';
-  const receipts=Array.from(latestByKind.values(),record=>{
+  const summarize=record=>{
     const kind=record.kind==='browser'?'浏览器验证':record.required===true?'必跑测试':'项目测试';
     const details=[kind,states.get(record.state)];
     if(record.kind==='test' && isProjectTestScriptId(record.scriptId)) details.push(record.scriptId);
@@ -124,8 +129,14 @@ function reviewVerificationContext(run,previous,verificationId) {
     }
     if(record.kind==='test' && Number.isInteger(record.exitCode)) details.push('退出码 '+record.exitCode);
     return details.join(' · ');
-  });
-  return '上次审查结束后，工作台记录的各类最近一次已结束验收。以下是当时的验证状态，供你核对并独立判定。\n'+receipts.join('\n');
+  };
+  const sections=[];
+  if(trigger) sections.push('触发继续原审查的验证回执\n'+summarize(trigger));
+  if(updates.length) sections.push('触发回执之后的同类验证结果\n'+updates.map(summarize).join('\n'));
+  if(latestByKind.size) sections.push((trigger?'原审查结束后，其他类型最近一次已结束验收。':
+    '上次审查结束后，工作台记录的各类最近一次已结束验收。以下是当时的验证状态，供你核对并独立判定。')+
+    '\n'+Array.from(latestByKind.values(),summarize).join('\n'));
+  return sections.join('\n');
 }
 
 function retryContext(step,run) {
@@ -134,8 +145,10 @@ function retryContext(step,run) {
   const transferred=step.toolTransfers?.at(-1)?.attempt===step.attempt;
   const reviewRetry=step.kind==='review' && !transferred;
   const parts=[];
-  if(run?.recovery?.events.some(event=>event.stepId===step.id && event.attempt===step.attempt)) {
-    const reason=run.recovery.scope==='project-review'?'本次由项目的备用模型接手续做审查。':'这是自动化的限次重试。';
+  const recoveryEvent=run?.recovery?.events.find(event=>event.stepId===step.id && event.attempt===step.attempt);
+  const projectFallback=recoveryEvent && run.recovery.scope==='project-review';
+  if(recoveryEvent) {
+    const reason=projectFallback?'本次由项目的备用模型接手续做审查。':'这是自动化的限次重试。';
     parts.push(reason+'上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
   }
   if(previous) {
@@ -152,7 +165,8 @@ function retryContext(step,run) {
   }
   if(previous?.diff && step.access==='write') parts.push('中断前记录的改动节选，请以当前文件为准：\n'+bounded(previous.diff,4000));
   if(reviewRetry) {
-    const evidence=reviewVerificationContext(run,previous,step.reviewVerificationId);
+    const trigger=resumedReviewVerification(run,step,projectFallback?step.attempt-1:step.attempt);
+    const evidence=reviewVerificationContext(run,trigger?.original || previous,trigger?.record);
     if(evidence) parts.push(evidence);
   }
   if(transferred) {

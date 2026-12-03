@@ -7,6 +7,20 @@ const {checkedBrowser}=require('./local-browser.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {isRequiredTestId}=require('./project-team.cjs');
 
+function resumedReviewVerification(run,step,resumedAttempt) {
+  if(!step.reviewVerificationId || step.kind!=='review' || step.access!=='read' ||
+      !Number.isSafeInteger(resumedAttempt) || resumedAttempt<2) return null;
+  const record=run.verifications?.find(item=>item?.id===step.reviewVerificationId);
+  const continuation=record?.reviewContinuation;
+  if(!['test','browser'].includes(record?.kind) || record.state!=='passed' || continuation?.state!=='resumed' ||
+      continuation.stepId!==step.id || continuation.expectedAttempt!==resumedAttempt-1) return null;
+  const original=step.attemptHistory?.find(item=>item.attempt===continuation.expectedAttempt);
+  if(original?.state!=='failed' || original.verdict!=='unverified' || !Number.isFinite(original.finishedAt) ||
+      !Number.isFinite(record.finishedAt) || !Number.isFinite(new Date(record.finishedAt).getTime()) ||
+      record.finishedAt<original.finishedAt) return null;
+  return {record,original};
+}
+
 function requiredTestError(run) {
   if(!run.requiredTest) return '';
   const result=run.verifications?.findLast(record=>record?.kind==='test' && record.required && record.scriptId===run.requiredTest);
@@ -192,4 +206,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification};

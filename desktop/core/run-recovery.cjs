@@ -1,6 +1,7 @@
 'use strict';
 
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
+const {resumedReviewVerification}=require('./project-verification.cjs');
 
 function initialRecovery(source) {
   const limit=source?.recoveryPolicy?.maxRetries;
@@ -118,7 +119,9 @@ function projectReviewPermitted(engine,thread,step,choice) {
 
 function reserve(engine,thread,run,step,replacement,reason) {
   const budget=run.recovery,from=observedProfile(step);
+  const trigger=budget.scope==='project-review'?resumedReviewVerification(run,step,step.attempt):null;
   requeueStep(step,replacement);
+  if(trigger) step.reviewVerificationId=trigger.record.id;
   const event={at:Date.now(),stepId:step.id,roleName:step.roleName,attempt:step.attempt,from,to:requestedProfile(step),reason,status:'reserved'};
   budget.events.push(event);budget.used=budget.events.length;delete budget.lastStop;
   // The attempt snapshot, its new number and the debit are persisted in one thread row before dispatch.
