@@ -127,7 +127,7 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
       {previewOpened && <div className="project-preview-slot" hidden={tab!=='preview'}><VisualPreview key={scope} project={project} thread={thread} roles={roles} visible={tab==='preview'} visualFocus={visualFocus} onVisualSubmit={onVisualSubmit} onVisualAccept={onVisualAccept} onVisualDiscard={onVisualDiscard} onRetry={onRetry} onDiff={(id,file)=>{setVisualDiff({id,file});setTab('diff');}}/></div>}
       {tab==='diff' && (visualDiff?<VisualChanges key={scope+'|'+visualDiff.id} thread={thread} choice={visualDiff} project={project} onBack={()=>selectTab('preview')} onReview={onReview}/>:
         <DiffPane key={scope+'|'+runId} project={project} thread={thread} runId={runId} stepId={stepId} onReview={onReview}/>)}
-      {tab==='git' && <GitDelivery key={scope+'|'+deliveryRun?.id} threadId={thread?.id} runId={deliveryRun?.id} run={deliveryRun} onOpenVerification={onOpenVerification}/>}
+      {tab==='git' && <GitDelivery key={scope+'|'+deliveryRun?.id} thread={thread} threadId={thread?.id} runId={deliveryRun?.id} run={deliveryRun} onOpenVerification={onOpenVerification}/>}
     </div>
   </section>;
 }

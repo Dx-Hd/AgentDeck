@@ -1,4 +1,4 @@
-import React,{useRef,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import DiffPatch from './DiffPatch.jsx';
 import './git-delivery.css';
 
@@ -16,7 +16,7 @@ function Evidence({items,onOpen}) {
   </div>;
 }
 
-function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
+function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) {
   const [view,setView]=useState(null);
   const [chosen,setChosen]=useState(null);
   const [operation,setOperation]=useState('');
@@ -25,6 +25,8 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
   const [returned,setReturned]=useState(null);
   const [selectedRemote,setSelectedRemote]=useState('');
   const [prTitle,setPrTitle]=useState(null);
+  const [roleId,setRoleId]=useState('');
+  useEffect(()=>setReturned(null),[run?.gitDelivery]);
   const lock=useRef(false),ref={threadId,runId};
   const receipt=returned || run?.gitDelivery;
   const files=chosen || view?.selectedFiles || [];
@@ -35,6 +37,8 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
   const pushed=receipt?.remote===remote && receipt?.pushedAt;
   const title=prTitle ?? receipt?.message?.split('\n')[0] ?? '';
   const items=receipt?.evidence || view?.evidence || [];
+  const repair=run?.source?.kind==='ci-repair';
+  const failure=receipt?.failure,owners=failure?.owners || [];
   const openEvidence=onOpenVerification?()=>onOpenVerification(runId,items[0]):null;
 
   async function act(name,job) {
@@ -66,7 +70,7 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
 
   function publish(name,args={}) {
     return act(name,async()=>{
-      const method={push:'gitDeliveryPush',create:'gitDeliveryPullRequest',status:'gitDeliveryStatus'}[name];
+      const method={push:'gitDeliveryPush',create:'gitDeliveryPullRequest',status:'gitDeliveryStatus',failure:'gitDeliveryFailure'}[name];
       setReturned(await api[method]({...ref,remote,...args}));
     });
   }
@@ -75,13 +79,18 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
 
   return <section className="git-delivery" aria-label="Git 交付" data-testid="git-delivery">
     {error && <p className="inline-error" role="alert">{error}</p>}
+    {repair && <p>PR #{run.source.prNumber} · 修复「{run.source.check}」</p>}
     {receipt?.commit ? <>
       <h3>本地提交已生成</h3>
       <dl className="git-delivery-facts"><dt>交付分支</dt><dd>{receipt.branch}</dd><dt>基准分支</dt><dd>{receipt.baseBranch}</dd><dt>提交号</dt><dd><code data-testid="git-delivery-sha">{receipt.commit}</code></dd></dl>
       <ul className="git-delivery-files">{(receipt.files || []).map(file=><li key={file}><code>{file}</code></li>)}</ul>
       <Evidence items={items} onOpen={openEvidence}/>
+      {receipt.history?.map(previous=><details key={previous.commit} className="git-ci-log">
+        <summary>上次提交 {previous.commit.slice(0,8)} · {previous.failure?.name || '检查记录'}</summary>
+        {previous.failure && <pre>{previous.failure.excerpt}</pre>}
+      </details>)}
       {remoteOptions.length>0 && <div className="git-delivery-remote">
-        <label className="field">推送目标<select aria-label="推送目标" value={remote} onChange={event=>setSelectedRemote(event.target.value)} disabled={Boolean(operation)}>
+        <label className="field">推送目标<select aria-label="推送目标" value={remote} onChange={event=>setSelectedRemote(event.target.value)} disabled={Boolean(operation || receipt.history?.length)}>
           {remoteOptions.map(item=><option key={item.name} value={item.name}>{item.name}</option>)}
         </select></label>
         <button type="button" className="subtle small-button" data-testid="git-delivery-push" disabled={!remote || Boolean(operation)} onClick={()=>publish('push')}>{operation==='push'?'正在推送…':pushed?'再次推送':'推送交付分支'}</button>
@@ -89,9 +98,18 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
         {pushed && github && receipt.baseCommit && (receipt.pr ? <div className="git-delivery-pr">
           <p>PR {receipt.pr.number?`#${receipt.pr.number} `:''}{receipt.pr.isDraft?'草稿':prLabel[receipt.pr.state] || receipt.pr.state}</p>
           <code>{receipt.pr.url}</code>
-          {receipt.pr.checks?.length>0 && <ul>{receipt.pr.checks.map((check,i)=><li key={i}><span>{check.name}</span><span>{checkLabel[check.state] || check.state}</span></li>)}</ul>}
+          {receipt.pr.checks?.length>0 && <ul>{receipt.pr.checks.map((check,i)=><li key={check.jobId || i}><span>{check.name}</span><span>{checkLabel[check.state] || check.state}</span>
+            {receipt.pr.state==='OPEN' && check.jobId && ['FAILURE','TIMED_OUT','ACTION_REQUIRED'].includes(check.state) && <button type="button" className="project-text-action" disabled={Boolean(operation)} onClick={()=>publish('failure',{commit:receipt.commit,jobId:check.jobId})}>查看失败原因</button>}</li>)}</ul>}
+          {failure && <div className="git-ci-log"><strong>{failure.name} · 失败日志</strong><pre>{failure.excerpt}</pre>
+            {owners.length>1 && <label className="field">负责返工的职位<select value={roleId} onChange={e=>setRoleId(e.target.value)}><option value="">选择原负责职位</option>{owners.map(owner=><option key={owner.id} value={owner.id}>{owner.name}</option>)}</select></label>}
+            <button type="button" className="subtle small-button" data-testid="git-ci-repair" disabled={Boolean(operation) || !owners.length || owners.length>1 && !roleId}
+              onClick={()=>act('repair',async()=>{const result=await api.gitDeliveryRepair({...ref,remote,commit:receipt.commit,jobId:failure.jobId,roleId:owners.length===1?owners[0].id:roleId});onSelectRun(result.runId);})}>交回{owners.length===1?owners[0].name:'原职位'}修复</button>
+          </div>}
+          {receipt.artifacts?.map(item=><button key={item.id} type="button" className="project-text-action" disabled={Boolean(operation)}
+            onClick={()=>act('artifact',()=>api.gitDeliveryOpenArtifact({...ref,commit:receipt.commit,artifactId:item.id}))}>下载 {item.name}</button>)}
+          {receipt.artifactError && <p role="status">{receipt.artifactError}</p>}
           <button type="button" className="subtle small-button" data-testid="git-delivery-pr-status" disabled={Boolean(operation)} onClick={()=>publish('status')}>{operation==='status'?'正在读取…':'刷新 PR 状态'}</button>
-        </div>:<>
+        </div>:receipt.history?.length?<button type="button" className="subtle small-button" disabled={Boolean(operation)} onClick={()=>publish('status')}>刷新原 PR 状态</button>:<>
           {receipt.prCheckedAt && <p role="status">尚无与本轮提交匹配的 PR。</p>}
           <label className="field">草稿 PR 标题<input value={title} maxLength={200} onChange={e=>setPrTitle(e.target.value)} /></label>
           <div className="git-delivery-row"><button type="button" className="subtle small-button" data-testid="git-delivery-pr-create" disabled={Boolean(operation) || !title.trim()} onClick={()=>publish('create',{title})}>{operation==='create'?'正在创建…':'创建草稿 PR'}</button>
@@ -99,9 +117,10 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
         </>)}
       </div>}
     </>:<>
-      <div className="git-delivery-row"><h3>提交任务改动</h3><button type="button" className="subtle small-button" data-testid="git-delivery-preview" disabled={Boolean(operation)} onClick={preview}>{operation==='preview'?'正在预览…':view?'更新提交预览':'预览任务改动'}</button></div>
+      <div className="git-delivery-row"><h3>{repair?'追加修复到原 PR':'提交任务改动'}</h3><button type="button" className="subtle small-button" data-testid="git-delivery-preview" disabled={Boolean(operation) || repair && run.state!=='completed'} onClick={preview}>{operation==='preview'?'正在预览…':view?'更新提交预览':'预览任务改动'}</button></div>
       <Evidence items={items} onOpen={openEvidence}/>
-      {!view && <p>提交将写入独立的交付分支，便于从本轮验收追溯到提交。</p>}
+      {!view && <p>{repair?(run.state==='completed'?'核对修复差异后可以追加到同一条 PR。':'返工进度可在当前对话中查看。'):'提交将写入独立的交付分支，便于从本轮验收追溯到提交。'}</p>}
+      {repair && run.state==='completed' && !items.length && onOpenVerification && <button type="button" className="project-text-action" onClick={()=>onOpenVerification(runId)}>运行项目验证</button>}
       {view && <>
         {view.branch && <dl className="git-delivery-facts"><dt>基准分支</dt><dd>{view.baseBranch}</dd><dt>交付分支</dt><dd>{view.branch}</dd></dl>}
         {view.reason && <p className="inline-error" role="status">{view.reason}</p>}
@@ -118,8 +137,14 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification}) {
   </section>;
 }
 
-export function GitDelivery({api=window.agentDeck,...props}) {
-  return <DeliveryPanel key={`${props.threadId || ''}:${props.runId || ''}`} api={api} {...props}/>;
+export function GitDelivery({api=window.agentDeck,thread,...props}) {
+  const [choice,setChoice]=useState(props.runId);
+  const origin=props.run?.source?.kind==='ci-repair'?props.run.source.runId:props.runId;
+  const runs=(thread?.runs || []).filter(r=>r.id===origin || r.source?.kind==='ci-repair' && r.source.runId===origin);
+  const active=runs.find(r=>r.id===choice) || props.run;
+  return <>{runs.length>1 && <label className="git-delivery-run">交付记录<select value={active?.id || ''} onChange={e=>setChoice(e.target.value)}>
+    {runs.map((r,i)=><option key={r.id} value={r.id}>{i?'返工 '+i+' · '+r.source.check:'原任务交付'}</option>)}</select></label>}
+    <DeliveryPanel key={active?.id} api={api} {...props} run={active} runId={active?.id} onSelectRun={setChoice}/></>;
 }
 
 export default GitDelivery;

@@ -16,3 +16,7 @@
 .git-delivery-evidence li, .git-delivery-pr li { display: flex; justify-content: space-between; gap: 7px; }
 .git-delivery .project-patch { margin: 0; max-height: 320px; }
 .git-delivery .small-button { justify-self: start; }
+.git-ci-log { min-width: 0; font-size: 12px; }
+.git-ci-log pre { max-height: 200px; overflow: auto; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-delivery-run { display: flex; align-items: center; gap: 8px; margin: 12px 14px 0; font-size: 12px; }
+.git-delivery-run select { min-width: 0; }

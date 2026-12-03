@@ -34,7 +34,7 @@ if (process.isMainFrame) {
 for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','visualDiff','visualDiscard','cancel','retry',
   'chooseDirectory','taskBoard','saveProjectTeam','projectTeamVerification','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
   'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','transferRunStep','recheckRequiredTest',
-  'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus',
+  'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus','gitDeliveryFailure','gitDeliveryRepair','gitDeliveryOpenArtifact',
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
   'automationOverview',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage',

@@ -214,6 +214,19 @@ function registerHandlers() {
     gitDeliveryPush:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('push',ref),
     gitDeliveryPullRequest:(ref:RunRef & {remote:string;title:string})=>engine.gitDeliveryAction('pullRequest',ref),
     gitDeliveryStatus:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('pullRequestStatus',ref),
+    gitDeliveryFailure:(ref:RunRef & {remote:string;commit:string;jobId:string})=>engine.gitDeliveryAction('failureDetails',ref),
+    gitDeliveryRepair:(ref:RunRef & {remote:string;commit:string;jobId:string;roleId:string})=>engine.gitDeliveryAction('repair',ref),
+    gitDeliveryOpenArtifact:async(ref:RunRef & {commit:string;artifactId:string})=>{
+      const {run,thread}=engine.resolve(ref);
+      const receipt=run.gitDelivery;
+      if(!receipt || receipt.commit!==ref.commit) throw new Error('请刷新当前提交的构建产物。');
+      const artifact=receipt.artifacts?.find((item:{id:string})=>item.id===ref.artifactId);
+      const {repository}=await engine.gitDelivery.ghContext({project:thread.project,receipt,remote:receipt.remote});
+      const prefix='https://'+repository+'/actions/runs/';
+      if(!artifact || !artifact.url.toLowerCase().startsWith(prefix.toLowerCase()) ||
+          !/^\d+\/artifacts\/\d+$/.test(artifact.url.slice(prefix.length)) || !artifact.url.endsWith('/'+ref.artifactId)) throw new Error('没有可打开的本次构建产物。');
+      await shell.openExternal(artifact.url);
+    },
     threadDetail:(ref:{threadId:string})=>feed.detail(ref),
     selectedDetail:(ref:{threadId:string;cursor?:string})=>feed.selectedDetail(ref),
     searchHistory:(ref:{query:string;kind?:string;project?:string;offset?:number;limit?:number})=>historySearch.query(ref,{latest:true}),

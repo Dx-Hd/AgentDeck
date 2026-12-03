@@ -128,6 +128,53 @@ test('first commit in an unborn checkout can be reviewed and written without sta
   await assert.rejects(fs.stat(path.join(project,'.git','index')),{code:'ENOENT'});
 });
 
+test('a CI repair appends only reviewed files to the previous commit and keeps the working index intact',async t=>{
+  const {project,delivery}=await fixture(t,{'a.txt':'base\n','other.txt':'untouched\n'});
+  await fs.writeFile(path.join(project,'a.txt'),'first\n');
+  await fs.writeFile(path.join(project,'new.txt'),'introduced\n');
+  const first={project,taskId:'repair',changes:[change('a.txt','base\n','first\n'),change('new.txt',null,'introduced\n')]};
+  const pending=await delivery.preview(first);
+  const receipt=await delivery.commit({...first,reviewKey:pending.reviewKey,message:'Initial delivery'});
+  const previous={...receipt,remote:'origin',pr:{number:7,url:'https://github.com/test/project/pull/7'},failure:{name:'tests',excerpt:'AssertionError on first commit'}};
+  await fs.writeFile(path.join(project,'other.txt'),'manual stage\n');
+  await git(project,'add','--','other.txt');
+  const index=await fs.readFile(path.join(project,'.git','index'));
+  await fs.writeFile(path.join(project,'new.txt'),'fixed\n');
+  const fix={project,taskId:'repair',previous,changes:[change('new.txt','introduced\n','fixed\n')]};
+  const view=await delivery.preview(fix);
+  assert.equal(view.state,'ready',view.reason);
+  assert.match(view.diff,/-introduced\n\+fixed/);
+  assert.doesNotMatch(view.diff,/a\.txt|other\.txt/);
+  const submit={...fix,reviewKey:view.reviewKey,message:'Fix failed check'};
+  const second=await delivery.commit(submit);
+  assert.equal((await git(project,'rev-parse',second.commit+'^')).trim(),receipt.commit);
+  assert.equal(second.branch,receipt.branch);
+  assert.equal(second.history[0].failure.excerpt,previous.failure.excerpt);
+  assert.equal(await git(project,'show',second.commit+':other.txt'),'untouched\n');
+  assert.deepEqual(await fs.readFile(path.join(project,'.git','index')),index);
+  assert.equal((await delivery.commit(submit)).commit,second.commit);
+  await git(project,'update-ref','refs/heads/'+receipt.branch,receipt.baseCommit,second.commit);
+  await assert.rejects(delivery.commit(submit),/不同的提交/);
+});
+
+test('failed logs are only read for an open PR with the current SHA and a first-party failed job',async()=>{
+  const delivery=new GitDelivery(),commit='a'.repeat(40),receipt={commit};
+  const context={root:'.',repository:'github.com/test/project'};
+  const check={name:'tests',state:'FAILURE',runId:'12',jobId:'24'};
+  delivery.ghContext=async()=>context;
+  delivery.findPR=async()=>({number:7,state:'OPEN',checkedAt:10,checks:[check]});
+  let calls=0;
+  delivery.ghCommand=async(_root,args)=>{calls++;assert.deepEqual(args,['run','view','--repo',context.repository,'--job','24','--log-failed']);return {stdout:Buffer.from('AssertionError: wrong result')};};
+  const input={receipt,commit,jobId:'24'};
+  await assert.rejects(delivery.failureDetails({...input,commit:'b'.repeat(40)}),/已变化/);
+  await assert.rejects(delivery.failureDetails({...input,jobId:'outside'}),/已变化/);
+  assert.equal(calls,0);
+  assert.match((await delivery.failureDetails(input)).failure.excerpt,/wrong result/);
+  delivery.findPR=async()=>({number:7,state:'CLOSED',checks:[check]});
+  await assert.rejects(delivery.failureDetails(input),/已变化/);
+  assert.equal(calls,1);
+});
+
 test('local remote plus fake GitHub CLI gets one explicit draft and matches check status to the exact commit',async t=>{
   const {project,delivery}=await fixture(t,{'file.txt':'before\n'});
   await fs.writeFile(path.join(project,'file.txt'),'after\n');
