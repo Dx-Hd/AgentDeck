@@ -521,7 +521,7 @@ function App() {
     document.getElementById('task-prompt')?.focus();
   }
   function inspect(run,step) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step,panel:'run'});setRailOpen(true);}
-  function showVerification(run,recordId) {setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId});setRailOpen(true);}
+  function showVerification(run,recordId) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId});setRailOpen(true);}
   function showGitDelivery(run) {setVisualFocus(null);setInspected({run,step:null,panel:'git'});setRailOpen(true);}
   function showParallel(run,step=null,recordId) {setVisualFocus(null);setInspected({run,step,panel:'parallel',recordId});setRailOpen(true);}
   function openGitEvidence(run,record) {

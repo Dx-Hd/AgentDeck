@@ -4,6 +4,7 @@
 // Electron --user-data-dir=%TEMP%/agentdeck-search-ui-<32 hex>/profile
 const {app,BrowserWindow,ipcMain}=require('electron');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
+const {once}=require('node:events'),{createServer}=require('node:http');
 const {setTimeout:delay}=require('node:timers/promises');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-search-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
@@ -61,6 +62,10 @@ try {
     member('visual-work','开发工程师','草稿建议'),
     member('visual-review','审查员','草稿审查通过',{kind:'review',verdict:'pass'}),
   ],{proposalId:'visual-edit'},[{id:'visual-edit',runId:'team-visual',state:'ready',target:{file:'index.html',selector:'main'},files:['index.html']}]);
+  saveRun('team-browser',[
+    member('browser-work','开发工程师','已完成商城改动'),
+    member('browser-close','项目经理','网页预览尚未实测',{kind:'summary'}),
+  ]);
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
@@ -172,6 +177,64 @@ async function verify() {
   assert.match(await read('view-proposal-team-visual'),/待你采纳/);
   assert.equal(await read('final-result-team-visual','tagName'),undefined);
   assert.equal(await read('collaboration-process-team-visual','tagName'),undefined);
+  const browserRun='team-browser',browserLink='open-verification-'+browserRun;
+  const originalReply='reply-browser-close';
+  await switchTo(browserRun);
+  assert.match(await read(originalReply),/网页预览尚未实测/);
+  assert.equal(await read(browserLink,'tagName'),undefined);
+  if(!await read('panel-tab-verification','tagName'))await click('toggle-inspector');
+  await present('panel-tab-verification');await click('panel-tab-verification');
+  await present('verification-url');
+  const server=createServer((_request,response)=>{
+    response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});
+    response.end('<!doctype html><meta charset="utf-8"><p id="stock">库存 3 件</p>');
+  });
+  server.listen(0,'127.0.0.1');
+  try {
+    await once(server,'listening');
+    const base='http://127.0.0.1:'+server.address().port;
+    const records=async()=>(await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:browserRun,runId:browserRun})).records;
+    await type('verification-step-selector-0','#stock');
+    await type('verification-step-value-0','库存 3 件');
+    const runBrowser=async (route,count)=>{
+      await type('verification-url',base+'/'+route);
+      await wait('可以验证 '+route,async()=>(await read('verification-browser-run','disabled'))===false);
+      await click('verification-browser-run');
+      const record=await wait('Chromium 验证 '+route,async()=>{
+        const items=await records();
+        return items.length===count && items.at(-1).state!=='running' && items.at(-1);
+      });
+      assert.equal(record.kind,'browser');
+      assert.equal(record.state,'passed',JSON.stringify(record.results));
+      assert.equal(record.results[0].detail,'库存 3 件');
+      return record;
+    };
+    const earlier=await runBrowser('first-stock-check',1),latest=await runBrowser('latest-stock-check',2);
+    assert.notEqual(earlier.id,latest.id);
+    await switchTo('team-summary');await switchTo(browserRun);
+    await wait('交付旁显示浏览器通过',async()=>(await read(browserLink))==='浏览器验证通过');
+    assert.match(await read(originalReply),/网页预览尚未实测/);
+    assert.deepEqual(await dom(id=>{
+      const button=document.querySelector('[data-testid="open-verification-'+id+'"]');
+      const delivery=button.closest('[data-testid="final-result-'+id+'"]');
+      const heading=delivery?.querySelector('h3');
+      return {
+        besideHeading:Boolean(heading && heading.parentElement===button.parentElement),
+        sameLine:Boolean(heading && Math.abs(heading.getBoundingClientRect().top-button.getBoundingClientRect().top)<4),
+        inFooter:Boolean(button.closest('.run-block').querySelector('.run-foot [data-testid="open-verification-'+id+'"]')),
+        count:document.querySelectorAll('[data-testid="open-verification-'+id+'"]').length,
+      };
+    },browserRun),{besideHeading:true,sameLine:true,inFooter:false,count:1});
+    await shortcut();await present(input);await query('first-stock-check','verification');await click(result);await present(match);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
+      'verification-record-'+earlier.id);
+    await click(browserLink);
+    await wait('直接展开最新验证记录',()=>dom(id=>
+      document.querySelector('[data-testid="verification-details-'+id+'"]')?.getAttribute('aria-expanded')==='true',latest.id));
+    assert.equal(await read('verification-run','value'),browserRun);
+    assert.match(await read('verification-record-'+latest.id),/latest-stock-check/);
+  } finally {server.close();}
+  console.log('PASS 后续 Chromium 验证出现在最终交付旁，保留模型原话，并直达最新验证记录。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
 }

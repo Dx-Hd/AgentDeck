@@ -237,8 +237,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
         <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
-      const verificationLink=(record,recordId)=><button type="button" className="workflow-capture" data-testid={'open-verification-'+run.id} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
-        项目验证{({passed:'通过',failed:'失败',running:'中',interrupted:'已中断'})[record.state] || ''}</button>;
+      const verificationStatus={passed:'通过',failed:'失败',running:'中',interrupted:'已中断'};
+      const verificationKind=verification?.kind==='browser'?'浏览器验证':
+        verification?.kind==='test'?(verification.required?'必跑测试':'项目测试'):'';
+      const finalVerification=result && verification?.id && verificationKind && verificationStatus[verification.state];
+      const verificationLink=(record,recordId,label='项目验证')=><button type="button" className="workflow-capture" data-testid={'open-verification-'+run.id} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
+        {label}{verificationStatus[record.state] || ''}</button>;
       const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
           <Avatar role={step} small/>
           <div className="response-content">
@@ -268,7 +272,11 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
         {(!collaboration || running) && <div className="responses">{(running || replies).map(reply)}</div>}
         {result && <div className="run-priority" data-run-priority="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
-          <h3>最终交付</h3>{reply(result)}
+          <div className="run-result-heading">
+            <h3>最终交付</h3>
+            {finalVerification && verificationLink(verification,verification.id,verificationKind)}
+          </div>
+          {reply(result)}
         </div>}
         {issues && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
           <h3>{run.state==='cancelled'?'任务已取消':'需要处理'}</h3>
@@ -286,7 +294,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {onGitDelivery && (run.gitDelivery || run.taskChanges?.length || run.parallel?.applied || edit?.state==='accepted') && <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
             onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>{run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>}
-          {verification && !failedVerification && verificationLink(verification)}
+          {verification && !failedVerification && !finalVerification && verificationLink(verification)}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}
