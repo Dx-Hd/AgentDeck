@@ -39,6 +39,7 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
   const items=receipt?.evidence || view?.evidence || [];
   const repair=run?.source?.kind==='ci-repair';
   const failure=receipt?.failure,owners=failure?.owners || [];
+  const checks=Array.isArray(receipt?.pr?.checks)?receipt.pr.checks.filter(check=>typeof check?.name==='string' || typeof check?.state==='string'):[];
   const openEvidence=onOpenVerification?()=>onOpenVerification(runId,items[0]):null;
 
   async function act(name,job) {
@@ -98,7 +99,8 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
         {pushed && github && receipt.baseCommit && (receipt.pr ? <div className="git-delivery-pr">
           <p>PR {receipt.pr.number?`#${receipt.pr.number} `:''}{receipt.pr.isDraft?'草稿':prLabel[receipt.pr.state] || receipt.pr.state}</p>
           <code>{receipt.pr.url}</code>
-          {receipt.pr.checks?.length>0 && <ul>{receipt.pr.checks.map((check,i)=><li key={check.jobId || i}><span>{check.name}</span><span>{checkLabel[check.state] || check.state}</span>
+          {checks.length>0 && <ul>{checks.map((check,i)=><li key={check.jobId || i}><span>{typeof check.name==='string'?check.name:''}</span>
+            <span>{typeof check.state==='string' && check.state?(Object.hasOwn(checkLabel,check.state)?checkLabel[check.state]:check.state):'未知'}</span>
             {receipt.pr.state==='OPEN' && check.jobId && ['FAILURE','TIMED_OUT','ACTION_REQUIRED'].includes(check.state) && <button type="button" className="project-text-action" disabled={Boolean(operation)} onClick={()=>publish('failure',{commit:receipt.commit,jobId:check.jobId})}>查看失败原因</button>}</li>)}</ul>}
           {failure && <div className="git-ci-log"><strong>{failure.name} · 失败日志</strong><pre>{failure.excerpt}</pre>
             {owners.length>1 && <label className="field">负责返工的职位<select value={roleId} onChange={e=>setRoleId(e.target.value)}><option value="">选择原负责职位</option>{owners.map(owner=><option key={owner.id} value={owner.id}>{owner.name}</option>)}</select></label>}
@@ -137,14 +139,16 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
   </section>;
 }
 
-export function GitDelivery({api=window.agentDeck,thread,...props}) {
-  const [choice,setChoice]=useState(props.runId);
+export function GitDelivery({api=window.agentDeck,thread,request,...props}) {
+  const [choice,setChoice]=useState(null);
   const origin=props.run?.source?.kind==='ci-repair'?props.run.source.runId:props.runId;
   const runs=(thread?.runs || []).filter(r=>r.id===origin || r.source?.kind==='ci-repair' && r.source.runId===origin);
-  const active=runs.find(r=>r.id===choice) || props.run;
-  return <>{runs.length>1 && <label className="git-delivery-run">交付记录<select value={active?.id || ''} onChange={e=>setChoice(e.target.value)}>
+  const selectedId=choice && choice.request===request?choice.id:props.runId;
+  const active=runs.find(r=>r.id===selectedId) || props.run;
+  const selectRun=id=>setChoice({id,request});
+  return <>{runs.length>1 && <label className="git-delivery-run">交付记录<select value={active?.id || ''} onChange={e=>selectRun(e.target.value)}>
     {runs.map((r,i)=><option key={r.id} value={r.id}>{i?'返工 '+i+' · '+r.source.check:'原任务交付'}</option>)}</select></label>}
-    <DeliveryPanel key={active?.id} api={api} {...props} run={active} runId={active?.id} onSelectRun={setChoice}/></>;
+    <DeliveryPanel key={active?.id} api={api} {...props} run={active} runId={active?.id} onSelectRun={selectRun}/></>;
 }
 
 export default GitDelivery;

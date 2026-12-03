@@ -32,6 +32,34 @@ const parallel={state:'applied',prepared:true,checks:[{id:'project-check',state:
   branches:[{id:stepId,roleId:step.roleId,roleName:step.roleName,goal:step.goal}],review:{reviewKey:'review-archived',files:['docs/merge.md'],
     diff:'合并差异\n'.repeat(260)+'+合并版本末尾',conflicts:[],allConflicts:[],branches:[{id:stepId,files:['docs/left.md'],diff:'职位改动\n'.repeat(270)+'+职位版本末尾'}]}};
 const run={id:runId,createdAt:now-5000,finishedAt:now-50,state:'completed',prompt:'归档任务',steps:[step],parallel};
+// PR URL, head SHA and success conclusion from the 2.5.15 comparison export
+// 20-GitHub检查需要另开面板.json. The other receipts exercise saved-state variations.
+const gitThread='team-git',gitOriginal='git-draft-pass',gitRepair='git-related-repair';
+const gitCommit='130feb4568622e8cb6d2413cbb7c973366a0fa7b';
+const newGitCommit='a'.repeat(40);
+const savedPR={url:'https://github.com/Dx-Hd/AgentDeck/pull/2',number:2,state:'OPEN',isDraft:true,checkedAt:now-100};
+const localGit={commit:gitCommit,branch:'agentdeck/delivery-replay',baseBranch:'main',baseCommit:'b'.repeat(40),files:[]};
+const pushedGit={...localGit,remote:'origin',pushedAt:now-200,remotes:[{name:'origin',single:true,github:true}]};
+const checks=(...states)=>states.map((state,index)=>({name:index?'检查 '+index:'Windows',state}));
+const withChecks=(...states)=>({...pushedGit,pr:{...savedPR,checks:checks(...states)}});
+const gitCases=[
+  [gitOriginal,withChecks('SUCCESS'),'草稿 PR #2 · 检查通过'],
+  ['git-failed-running',withChecks('SUCCESS','FAILURE','IN_PROGRESS'),'草稿 PR #2 · 检查失败'],
+  ['git-running',withChecks('SUCCESS','PENDING'),'草稿 PR #2 · 检查运行中'],
+  ['git-cancelled',withChecks('SUCCESS','CANCELLED'),'草稿 PR #2 · 检查已取消'],
+  ['git-skipped',withChecks('SKIPPED'),'草稿 PR #2 · 检查状态未知'],
+  ['git-unknown',withChecks('UNKNOWN'),'草稿 PR #2 · 检查状态未知'],
+  ['git-success-unknown',withChecks('SUCCESS','UNKNOWN'),'草稿 PR #2 · 检查状态未知'],
+  ['git-empty',withChecks(),'草稿 PR #2 · 检查状态未知'],
+  ['git-missing-checks',{...pushedGit,pr:savedPR},'草稿 PR #2 · 检查状态未知'],
+  ['git-invalid-checks',{...pushedGit,pr:{...savedPR,checks:{length:1}}},'草稿 PR #2 · 检查状态未知'],
+  ['git-invalid-state',{...pushedGit,pr:{...savedPR,checks:[...checks('SUCCESS'),null,{name:'旧记录',state:{}}]}},'草稿 PR #2 · 检查状态未知'],
+  ['git-local',localGit,'已本地提交'],
+  ['git-pushed',pushedGit,'已推送'],
+  ['git-pr-missing',{...pushedGit,prCheckedAt:now-100},'已推送 · 未见 PR'],
+  ['git-new-head',{...pushedGit,commit:newGitCommit,history:[{commit:gitCommit,
+    pr:{...savedPR,checks:checks('FAILURE')},failure:{name:'旧 Windows 检查',excerpt:'旧失败日志'}}]},'已推送'],
+];
 try {
   store.save({id:threadId,title:'来源会话',project,createdAt:now,updatedAt:now,runs:[run]});
   const member=(id,roleName,output,properties={})=>({id,roleName,output,provider:'codex',state:'completed',...properties});
@@ -53,6 +81,13 @@ try {
     store.save({id,title:id,project,createdAt:now-2,updatedAt:now-2,visualEdits,
       runs:[{id,steps,prompt:id,createdAt:now-2,state:'completed',...properties}]});
   }
+  const gitRun=(id,properties={})=>({id,prompt:id,state:'completed',createdAt:now-30,finishedAt:now-20,
+    steps:[member(id+'-work','开发工程师','完成修改'),member(id+'-close','项目经理','交付',{kind:'summary'})],...properties});
+  store.save({id:gitThread,title:'Git 交付回放',project,createdAt:now-30,updatedAt:now-2,runs:[
+    ...gitCases.map(([id,gitDelivery])=>gitRun(id,{gitDelivery})),
+    gitRun('git-no-receipt',{taskChanges:['search.js']}),
+    gitRun(gitRepair,{source:{kind:'ci-repair',runId:gitOriginal,prNumber:2,check:'Windows'},gitDelivery:{...localGit,commit:newGitCommit}}),
+  ]});
   saveRun('team-summary',[
     member('team-plan','项目经理','派活说明',{kind:'plan'}),
     member('team-work','开发工程师','历史过程唯一关键词'),
@@ -158,7 +193,25 @@ providers.createProviders=(...args)=>{
   }};
 };
 const handle=ipcMain.handle.bind(ipcMain);
+const gitCalls=[];
+let finishGitRefresh;
+const {GitDelivery}=require(path.join(bundle,'desktop/core/git-delivery.cjs'));
+GitDelivery.prototype.pullRequestStatus=async ({receipt,remote})=>{
+  assert.equal(receipt.commit,gitCommit);
+  assert.equal(remote,'origin');
+  await new Promise(resolve=>{finishGitRefresh=resolve;});
+  const checkedAt=Date.now();
+  return {...receipt,pr:{...receipt.pr,checkedAt,checks:checks('IN_PROGRESS')},prCheckedAt:checkedAt};
+};
 ipcMain.handle=(channel,original)=>{
+  if(channel.startsWith('deck:gitDelivery'))return handle(channel,(event,input)=>{
+    gitCalls.push({channel,input});
+    if(channel==='deck:gitDeliveryPreview' && input.runId==='git-no-receipt') return {
+      selectedFiles:['search.js'],reviewKey:'saved-preview',files:[{file:'search.js',kind:'change',status:'available'}],
+    };
+    assert.equal(channel,'deck:gitDeliveryStatus','打开任务或面板不应调用 Git 交付操作');
+    return original(event,input);
+  });
   if(channel==='deck:threadDetail' || channel==='deck:selectedDetail')return handle(channel,async(...args)=>{
     const data=structuredClone(await original(...args));
     if(data.thread?.id===threadId) {
@@ -643,6 +696,77 @@ async function verify() {
       assert.equal(await read(choice,'tagName'),undefined);
     } finally {staleBoard=undefined;}
   } finally {server.close();}
+  if(await read('toggle-inspector','ariaPressed')==='true')await click('toggle-inspector');
+  await switchTo(gitThread,gitOriginal);
+  for(const [id,receipt,label] of gitCases) {
+    const entry='open-git-'+id;
+    assert.equal(await read(entry),label,id);
+    assert.equal(await dom((entry,id)=>{
+      const buttons=document.querySelectorAll('[data-testid="'+entry+'"]');
+      return buttons.length===1 && buttons[0].previousElementSibling?.textContent==='最终交付' &&
+        buttons[0].closest('[data-testid="final-result-'+id+'"]')!==null;
+    },entry,id),true,id);
+    assert.equal((await read(entry,'title')).startsWith('上次读取 PR 状态'),Boolean(receipt.pr?.checkedAt || receipt.prCheckedAt),id);
+  }
+  for(const [id,label] of [['git-no-receipt','Git 交付'],[gitRepair,'查看 Git 提交']]) {
+    assert.equal(await read('open-git-'+id),label);
+    assert.equal(await dom(id=>document.querySelector('[data-testid="open-git-'+id+'"]').parentElement.className,id),'run-foot');
+  }
+  assert.deepEqual(gitCalls,[]);
+  const primaryEntry='open-git-'+gitOriginal;
+  assert.ok(await dom(id=>{
+    const button=document.querySelector('[data-testid="'+id+'"]');
+    const rect=button.getBoundingClientRect(),heading=button.previousElementSibling.getBoundingClientRect();
+    return heading.right<=rect.left && heading.top<rect.bottom && heading.bottom>rect.top;
+  },primaryEntry),'Git 入口应与最终交付标题同排');
+  await click(primaryEntry);
+  await present('git-delivery-sha');
+  assert.equal(await read('git-delivery-sha'),gitCommit);
+  assert.match(await read('git-delivery'),/PR #2 草稿.*Windows通过/s);
+  assert.deepEqual(gitCalls,[]);
+  await dom(id=>{
+    const select=document.querySelector('.git-delivery-run select');
+    select.value=id;select.dispatchEvent(new Event('change',{bubbles:true}));
+  },gitRepair);
+  await wait('切换到返工记录',async()=>await read('git-delivery-sha')===newGitCommit);
+  await click(primaryEntry);
+  await wait('再次从标题返回原任务提交',async()=>await read('git-delivery-sha')===gitCommit);
+  await click('open-git-git-new-head');
+  await wait('新提交的历史保留在面板',async()=>await read('git-delivery-sha')===newGitCommit && /旧 Windows 检查/.test(await read('git-delivery')));
+  for(const id of ['git-invalid-checks','git-invalid-state']) {
+    await click('open-git-'+id);
+    await wait('异常旧回执可以打开',async()=>await read('git-delivery-sha')===gitCommit);
+  }
+  await click('open-git-git-pushed');
+  await present('git-delivery-pr-create');
+  await dom(()=>{
+    const field=document.querySelector('.git-delivery .field input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'待创建的草稿标题');
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  await click('open-git-git-pushed');
+  assert.equal(await dom(()=>document.querySelector('.git-delivery .field input').value),'待创建的草稿标题');
+  assert.deepEqual(gitCalls,[]);
+  await click(primaryEntry);
+  await present('git-delivery-pr-status');
+  await click('git-delivery-pr-status');
+  await wait('显式刷新在进行',()=>finishGitRefresh);
+  await click(primaryEntry);
+  assert.equal(await read('git-delivery-pr-status'),'正在读取…');
+  assert.equal(await read('git-delivery-pr-status','disabled'),true);
+  finishGitRefresh();
+  await wait('显式刷新更新面板及最终交付状态',async()=>await read(primaryEntry)==='草稿 PR #2 · 检查运行中' &&
+    /Windows运行中/.test(await read('git-delivery')));
+  assert.deepEqual(gitCalls,[{channel:'deck:gitDeliveryStatus',input:{threadId:gitThread,runId:gitOriginal,remote:'origin'}}]);
+  await click('open-git-git-no-receipt');
+  await present('git-delivery-preview');
+  await click('git-delivery-preview');
+  await wait('提交预览显示选中文件',()=>dom(()=>document.querySelector('.git-delivery-choices input')?.checked));
+  await dom(()=>document.querySelector('.git-delivery-choices input').click());
+  await click('open-git-git-no-receipt');
+  assert.equal(await dom(()=>document.querySelector('.git-delivery-choices input')?.checked),false);
+  assert.deepEqual(gitCalls.map(call=>call.channel),['deck:gitDeliveryStatus','deck:gitDeliveryPreview']);
+  console.log('PASS Windows 最终交付 Git 入口，私有仓库草稿 PR #2 回放、检查状态、历史隔离、单击定位原任务及显式刷新。');
   console.log('PASS 最近完成跨项目排序与筛选，交付回看后保留视图和项目筛选，主动返回看板后待办入口与计数正常。');
   console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
   console.log('PASS Windows 看板从另一项目单击抵达待验证轮次，默认未勾选且没有自动验证。审查不通过、必跑测试及过期行保留原处理。');

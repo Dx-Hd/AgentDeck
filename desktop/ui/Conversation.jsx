@@ -176,6 +176,21 @@ const verificationKind=record=>record.kind==='browser'?'浏览器验证':
   record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
 const verificationFailed=record=>['failed','interrupted'].includes(record?.state);
 
+function gitDeliveryLabel({pr,pushedAt,prCheckedAt,commit}) {
+  if(!pr) return pushedAt?(prCheckedAt?'已推送 · 未见 PR':'已推送'):commit?'已本地提交':'查看 Git 提交';
+
+  const number=pr.number || pr.url?.match(/\/pull\/(\d+)$/)?.[1];
+  const status=pr.state==='MERGED'?'已合并 ':pr.state==='CLOSED'?'已关闭 ':pr.isDraft?'草稿 ':'';
+  const states=Array.isArray(pr.checks)?Array.from(pr.checks,check=>
+    typeof check?.state==='string'?check.state.trim().toUpperCase():''):[];
+  let checks='检查状态未知';
+  if(states.some(state=>['FAILURE','ERROR','TIMED_OUT','ACTION_REQUIRED','STARTUP_FAILURE'].includes(state))) checks='检查失败';
+  else if(states.some(state=>['PENDING','QUEUED','IN_PROGRESS','REQUESTED','WAITING','EXPECTED'].includes(state))) checks='检查运行中';
+  else if(states.includes('CANCELLED')) checks='检查已取消';
+  else if(states.includes('SUCCESS') && states.every(state=>['SUCCESS','SKIPPED','NEUTRAL'].includes(state))) checks='检查通过';
+  return status+'PR'+(number?' #'+number:'')+' · '+checks;
+}
+
 function collaborationView(run,steps,browser,test,verification) {
   if(run.parallel || run.proposalId ||
     new Set(steps.map(step=>step.roleId || step.roleName).filter(Boolean)).size<2) return null;
@@ -290,6 +305,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
       const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
+      const gitInHeading=Boolean(result && !ciRepair && run.gitDelivery);
+      const gitReadTime=gitInHeading && timeText(run.gitDelivery.pr?.checkedAt || run.gitDelivery.prCheckedAt);
+      const gitEntry=onGitDelivery && (run.gitDelivery || run.taskChanges?.length || run.parallel?.applied || edit?.state==='accepted') &&
+        <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
+          title={gitReadTime?'上次读取 PR 状态 · '+gitReadTime:undefined} onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>
+          {gitInHeading?gitDeliveryLabel(run.gitDelivery):run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>;
       const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId
         ?{stepId:verificationReview.id,expectedAttempt:verificationReview.attempt || 1}:undefined;
       const verificationLink=(record,recordId,label='项目验证',suffix='',continuation)=><button type="button" className="workflow-capture" key={suffix}
@@ -336,6 +357,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {result && <div className="run-priority" data-run-priority="" data-final-delivery="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
             <h3>最终交付</h3>
+            {gitInHeading && gitEntry}
             {finalChecks.map(archivedVerification)}
           </div>
           <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
@@ -355,8 +377,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {!failedDelivery && receipt}
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
-          {onGitDelivery && (run.gitDelivery || run.taskChanges?.length || run.parallel?.applied || edit?.state==='accepted') && <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
-            onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>{run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>}
+          {!gitInHeading && gitEntry}
           {verification && !verificationReview && !attentionChecks && !finalChecks.length &&
             verificationLink(verification,verification.id?undefined:archiveId(verification))}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}

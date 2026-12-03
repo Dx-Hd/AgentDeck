@@ -140,7 +140,8 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
       {tab==='diff' && (visualDiff?<VisualChanges key={scope+'|'+visualDiff.id} thread={thread} choice={visualDiff} project={project} onBack={()=>selectTab('preview')} onReview={onReview}/>:
         <DiffPane key={scope+'|'+runId+'|'+(inspectRequest?.diffRevision || 0)} project={project} thread={thread}
           runId={runId} stepId={stepId} file={inspectRequest?.file} location={inspectRequest?.location} onReview={onReview}/>)}
-      {tab==='git' && <GitDelivery key={scope+'|'+deliveryRun?.id} thread={thread} threadId={thread?.id} runId={deliveryRun?.id} run={deliveryRun} onOpenVerification={onOpenVerification}/>}
+      {tab==='git' && <GitDelivery key={scope} thread={thread} threadId={thread?.id} runId={deliveryRun?.id} run={deliveryRun}
+        request={inspectRequest} onOpenVerification={onOpenVerification}/>}
     </div>
   </section>;
 }
