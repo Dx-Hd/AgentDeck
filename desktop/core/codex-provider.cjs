@@ -29,6 +29,49 @@ async function initializeCodex(rpc) {
   rpc.notify('initialized');
 }
 
+function codexRateWindows(result) {
+  const codex = result?.rateLimitsByLimitId?.codex;
+  const snapshot = codex ?? result?.rateLimits;
+  if (!snapshot || (snapshot.limitId != null && snapshot.limitId !== 'codex')) return null;
+  const windows = [];
+  for (const kind of ['primary', 'secondary']) {
+    const window = snapshot[kind];
+    if (window == null) continue;
+    const {usedPercent, windowDurationMins, resetsAt} = window;
+    if (!Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100 ||
+        (windowDurationMins != null && (!Number.isSafeInteger(windowDurationMins) || windowDurationMins <= 0)) ||
+        (resetsAt != null && (!Number.isSafeInteger(resetsAt) || resetsAt < 0 || resetsAt > 8_640_000_000_000))) return null;
+    windows.push({kind, remainingPercent: 100 - usedPercent,
+      ...(windowDurationMins != null ? {windowDurationMins} : {}),
+      ...(resetsAt != null ? {resetsAt} : {})});
+  }
+  return windows.length ? windows : null;
+}
+
+async function readCodexRateLimits({binary, cwd, signal}) {
+  const deadline = AbortSignal.timeout(8000);
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  let rpc;
+  try {
+    rpc = openCodex(binary, cwd, bounded);
+    await initializeCodex(rpc);
+    const result = await rpc.request('account/rateLimits/read');
+    const windows = codexRateWindows(result);
+    return windows ? {status: 'ready', windows} : {status: 'invalid'};
+  } catch (error) {
+    if (signal?.aborted) return {status: 'cancelled'};
+    if (deadline.aborted) return {status: 'timeout'};
+    if (error.code === -32601 || /unknown (?:method|variant).*account\/rateLimits\/read/i.test(error.message)) return {status: 'unsupported'};
+    if (/\b401\b|unauthenticated|not (?:logged in|authenticated)|(?:login|authentication) required|requires (?:a )?chatgpt|chatgpt.*(?:login|sign.in)|no (?:auth|account)|请先登录|未登录/i.test(error.message)) {
+      return {status: 'login-required'};
+    }
+    if (/缺少结果|无效的 JSON 协议消息/.test(error.message)) return {status: 'invalid'};
+    return {status: 'failed'};
+  } finally {
+    await rpc?.close();
+  }
+}
+
 function sessionOptions(role, project) {
   const config = { sandbox_workspace_write: {
     writable_roots: [project], network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
@@ -368,4 +411,4 @@ async function compactCodex(options) {
   });
 }
 
-module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex };
+module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits };

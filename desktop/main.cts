@@ -356,6 +356,8 @@ function registerHandlers() {
     refreshTools:()=>engine.refreshTools(),
     checkConnection:(choice: ModelChoice & {provider:Provider})=>engine.connections.check(choice),
     cancelConnection:(provider:Provider)=>engine.connections.cancel(provider),
+    readCodexRateLimits:(request:{id:string;path:string})=>engine.readCodexRateLimits(request,dataDir),
+    cancelCodexRateLimits:(id:string)=>{if(typeof id==='string') void engine.cancelCodexRateLimits(id);},
     setBinary:async(provider: Provider)=>{
       if(!adapters.isBuiltin(provider)) throw new Error('要更换外部 CLI 程序，请重新导入适配器清单。');
       const result=await dialog.showOpenDialog(window,{title:'选择 '+(provider==='codex'?'codex.exe':'agy.exe'),properties:['openFile'],filters:[{name:'Windows 程序',extensions:['exe']}]});
@@ -470,6 +472,7 @@ async function open() {
     if(current.enabled!==startupPreference.enabled){startupPreference=current;broadcastSettings(()=>({startupPreference}));}
   });
   window.on('close',event=>{
+    void engine.cancelCodexRateLimits();
     if(!closing && automations.hasScheduled() && ensureTray()){event.preventDefault();window?.hide();}
   });
   nativeTheme.on('updated',appearanceChanged);

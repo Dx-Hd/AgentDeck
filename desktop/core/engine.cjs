@@ -54,6 +54,7 @@ class Engine {
     this.timers=new Map(); this.closing=false; this.stopped=false;
     this.history=new HistoryProjection(store);
     this.catalogs=new Map(); this.catalogRequests=new Set();
+    this.codexRateRead=null;
     this.proposals=proposals; this.commits=new Map();
     this.contextJobs=new Map();
     this.deliveryJobs=new Set();
@@ -68,8 +69,33 @@ class Engine {
     const revision=++this.toolRefresh;
     this.catalogs.clear();
     const tools=await this.adapters.probeTools(this.overrides);
-    if(revision===this.toolRefresh) {this.tools=tools; this.onChange();}
+    if(revision===this.toolRefresh) {
+      if(this.codexRateRead && this.codexRateRead.binary!==tools.find(tool=>tool.id==='codex')?.path) this.cancelCodexRateLimits();
+      this.tools=tools; this.onChange();
+    }
     return this.tools;
+  }
+  readCodexRateLimits({id, path: expectedPath}, cwd) {
+    if(this.closing || typeof id!=='string' || !id || id.length>80) return {status:'cancelled'};
+    const binary=this.adapters.findBinary('codex',this.overrides.codex);
+    if(!binary || binary!==expectedPath) return {status:'unavailable'};
+    const previous=this.codexRateRead;
+    if(previous && !previous.controller.signal.aborted && previous.binary===binary && previous.id===id) return previous.promise;
+    this.cancelCodexRateLimits();
+    const controller=new AbortController();
+    const job={id,binary,controller};
+    job.promise=Promise.resolve(previous?.promise).catch(()=>{}).then(async()=>{
+      if(controller.signal.aborted) return {status:'cancelled'};
+      const result=await this.adapters.readCodexRateLimits({binary,cwd,signal:controller.signal});
+      return controller.signal.aborted?{status:'cancelled'}:result;
+    }).finally(()=>{if(this.codexRateRead===job) this.codexRateRead=null;});
+    this.codexRateRead=job;
+    return job.promise;
+  }
+  cancelCodexRateLimits(id) {
+    const job=this.codexRateRead;
+    if(job && (id===undefined || job.id===id)) job.controller.abort();
+    return job?.promise;
   }
   async listModels(provider,threadId,isolated=false) {
     if(this.closing) throw new Error('应用正在关闭。');
@@ -134,6 +160,7 @@ class Engine {
   async setBinary(provider,value) {
     if (!builtinProvider(provider)) throw new Error('请重新导入适配器以更改其程序路径。');
     await this.connections.invalidate(provider);
+    if(provider==='codex') this.cancelCodexRateLimits();
     this.store.set('tools',{...this.overrides,[provider]:value});
     return this.refreshTools();
   }
@@ -1185,11 +1212,12 @@ class Engine {
   }
   async stop() {
     this.closing=true;
+    const rateRead=this.cancelCodexRateLimits();
     for(const id of this.timers.keys()) {
       const thread=this.store.threads.get(id);
       if(thread) this.save(thread);else this.clearStream(id);
     }
-    await Promise.allSettled([...this.deliveryJobs]);
+    await Promise.allSettled([...this.deliveryJobs,rateRead]);
     for(const {controller} of this.contextJobs.values()) controller.abort(new Error('工作台关闭，上下文操作尚未确认。'));
     await Promise.allSettled(Array.from(this.contextJobs.values(),item=>item.operation));
     await this.connections.stop();

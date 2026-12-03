@@ -708,7 +708,7 @@ function App() {
         onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}
         onCreate={role=>changeRole(()=>api.createRole(role),'职位已创建')}
         onSetEnabled={(id,enabled)=>changeRole(()=>api.setRoleEnabled(id,enabled),enabled?'职位已启用':'职位已停用',true)}/>
-        :<Tools api={api} version={snapshot.version} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')}
+        :<Tools api={api} version={snapshot.version} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')} active={!settingsOpen}
           onCheck={choice=>act('connection:'+choice.provider,()=>api.checkConnection(choice))}
           onCancelCheck={id=>act('cancel-connection:'+id,()=>api.cancelConnection(id))}
           onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>toolsAction('login',id)}/>}

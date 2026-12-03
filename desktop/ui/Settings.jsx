@@ -4,6 +4,7 @@ import {ProviderImport, RemoveProvider} from './ProviderImport.jsx';
 import {EffortField, ModelField, effortName, modelName, useVisibleCatalogs} from './ModelChoices.jsx';
 import './roles-v3.css';
 import ConnectionCheck from './ConnectionCheck.jsx';
+import CodexRateLimits from './CodexRateLimits.jsx';
 import CompatibilityCheck from './CompatibilityCheck.jsx';
 import ProjectTeam from './ProjectTeam.jsx';
 
@@ -127,7 +128,7 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
   </div></div>;
 }
 
-export function Tools({version,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,pending,api=window.agentDeck}) {
+export function Tools({version,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,pending,active,api=window.agentDeck}) {
   const providerName=useProviderName();
   useVisibleCatalogs(catalogs,tools.filter(tool=>tool.available).map(tool=>tool.id));
   return <div className="settings-scroll"><div className="settings-content tools-content">
@@ -141,6 +142,7 @@ export function Tools({version,tools,roles,checks,compatibility={},catalogs,onCh
         {tool?.detail && <p className="tool-detail">{tool.detail}</p>}
         {tool?.path && <div className="tool-path" title={tool.path}>{tool.path}</div>}
         <div className="tool-actions">{tool.external?<RemoveProvider id={id} api={api}/>:<><button className="subtle small-button" type="button" disabled={pending} onClick={()=>onBinary(id)} data-testid={'binary-'+id}><Icon name="folder" size={14}/>选择 CLI 文件</button><button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button></>}</div>
+        {id==='codex' && active && <CodexRateLimits key={tool.path || ''} path={tool.path} pending={pending} api={api}/>}
         <ConnectionCheck provider={id} tool={tool} roles={roles} check={checks?.[id]} catalogs={catalogs} onCheck={onCheck} onCancel={onCancelCheck} pending={pending}/>
         <CompatibilityCheck provider={id} tool={tool} roles={roles} result={compatibility[id]} catalogs={catalogs} api={api}/>
       </article>;

@@ -8,7 +8,7 @@ const {randomUUID}=require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 const { promisify } = require('node:util');
 const { directory } = require('./workspace.cjs');
-const { runCodex, listCodexModels, compactCodex, readCodexContext } = require('./codex-provider.cjs');
+const { runCodex, listCodexModels, compactCodex, readCodexContext, readCodexRateLimits } = require('./codex-provider.cjs');
 const { runAntigravity, listAntigravityModels, compactAntigravity, readAntigravityContext } = require('./antigravity-provider.cjs');
 const { abortError, printable } = require('./rpc.cjs');
 const bridge = require('./cli-bridge.cjs');
@@ -253,6 +253,7 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
       const def=external(id);
       try {return def ? bridge.executablePath(def.executable) : null;} catch {return null;}
     },
+    readCodexRateLimits,
     loginCommand(id,override) {
       if(!builtin(id)) throw new Error('请在该 CLI 自己的登录界面完成授权。');
       const binary=findBinary(id,override);

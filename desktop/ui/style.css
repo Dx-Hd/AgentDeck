@@ -306,6 +306,9 @@ h1, h2, h3, h4, p { margin: 0; }
 .connection-result strong { font-size:12px; font-weight:600; color:var(--text); }
 .connection-result time,.connection-result-meta { color:var(--text-muted); font-size:11px; }
 .connection-result-meta { margin:3px 0 5px; }
+.codex-rate-windows { list-style:none; }
+.codex-rate-windows li { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 10px; }
+.codex-rate-windows li + li { margin-top:6px; }
 .connection-error { margin-top:7px; }
 .connection-error summary { cursor:pointer; }
 .connection-error pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.6 "Cascadia Code",Consolas,monospace; margin-top:7px; }

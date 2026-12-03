@@ -36,7 +36,7 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','transferRunStep','recheckRequiredTest',
   'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus','gitDeliveryFailure','gitDeliveryRepair','gitDeliveryOpenArtifact',
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
-  'automationOverview',
+  'automationOverview','readCodexRateLimits','cancelCodexRateLimits',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage',
   'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
   'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',

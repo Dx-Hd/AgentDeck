@@ -49,10 +49,10 @@ async function main() {
   const env = { ...process.env, TEMP: scratch, TMP: scratch, ELECTRON_OVERRIDE_DIST_PATH: dist };
   const options = { cwd: repository, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true, timeout: 90_000 };
   try {
-    await runSmoke('smoke-history-search-ui.cjs', async script => {
-      const bundle = path.join(scratch, 'app');
-      await stageApp(bundle);
-      const root = path.join(scratch, 'agentdeck-search-ui-' + randomUUID().replaceAll('-', ''));
+    const bundle = path.join(scratch, 'app');
+    await stageApp(bundle);
+    const runElectron = prefix => async script => {
+      const root = path.join(scratch, prefix + randomUUID().replaceAll('-', ''));
       const profile = path.join(root, 'profile');
       await mkdir(root);
       const electronEnv = {
@@ -63,7 +63,9 @@ async function main() {
       };
       delete electronEnv.ELECTRON_RUN_AS_NODE;
       return spawnSync(electron, [script, '--user-data-dir=' + profile], { ...options, env: electronEnv });
-    });
+    };
+    await runSmoke('smoke-history-search-ui.cjs', runElectron('agentdeck-search-ui-'));
+    await runSmoke('smoke-codex-rate-limits.cjs', runElectron('agentdeck-codex-rate-ui-'));
     await runSmoke('smoke-diff-review.cjs', script => spawnSync(process.execPath, [script], { ...options, env }));
   } finally {
     if (path.relative(scratch, await realpath(scratch))) {
