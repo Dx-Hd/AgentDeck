@@ -47,9 +47,10 @@ try {
   ]);
   saveRun('team-failed',[
     member('failed-work','开发工程师','编写回执'),
-    member('failed-review','审查员','还有待核对的检查',{state:'failed',kind:'review',verdict:'unverified',error:'验收仍待验证'}),
+    member('failed-review','审查员','还有待核对的检查',{state:'failed',kind:'review',verdict:'unverified',finishedAt:now-1,error:'验收仍待验证'}),
     member('failed-close','项目经理','',{state:'queued',kind:'summary'}),
-  ],{state:'failed',error:'验收仍待验证'});
+  ],{state:'failed',createdAt:now-10,error:'验收仍待验证',
+    verifications:[{id:'old-review-test',kind:'test',state:'passed',finishedAt:now-5}]});
   saveRun('team-cancelled',[
     member('cancelled-work','开发工程师','已交付上游文件'),
     member('cancelled-review','审查员','',{state:'cancelled',error:'已停止审查'}),
@@ -69,7 +70,7 @@ try {
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
-let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='';
+let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='',retriedReview;
 const handle=ipcMain.handle.bind(ipcMain);
 ipcMain.handle=(channel,original)=>{
   if(channel==='deck:threadDetail' || channel==='deck:selectedDetail')return handle(channel,async(...args)=>{
@@ -92,6 +93,10 @@ ipcMain.handle=(channel,original)=>{
     return page;
   });
   if(channel==='deck:listModels')return handle(channel,()=>({models:[]}));
+  if(channel==='deck:retry')return handle(channel,(event,input)=>{
+    if(input.runId==='team-failed') {retriedReview=input;return;}
+    return original(event,input);
+  });
   return handle(channel,original);
 };
 app.on('browser-window-created',(_event,win)=>{win.show=()=>{};win.focus=()=>{};});
@@ -233,7 +238,40 @@ async function verify() {
       document.querySelector('[data-testid="verification-details-'+id+'"]')?.getAttribute('aria-expanded')==='true',latest.id));
     assert.equal(await read('verification-run','value'),browserRun);
     assert.match(await read('verification-record-'+latest.id),/latest-stock-check/);
+
+    const failedRun='team-failed',reviewLink='open-verification-'+failedRun;
+    await switchTo(failedRun);
+    assert.equal(await read(reviewLink),'补做项目验证');
+    assert.deepEqual(await dom(id=>{
+      const links=[...document.querySelectorAll('[data-testid="open-verification-'+id+'"]')];
+      return links.map(link=>link.closest('[data-testid="reply-failed-review"]')?.dataset.testid);
+    },failedRun),['reply-failed-review']);
+    if(await read('toggle-inspector','ariaPressed')==='true')await click('toggle-inspector');
+    await click(reviewLink);
+    await wait('直接切换到项目验证标签',async()=>(await read('panel-tab-verification','ariaSelected'))==='true');
+    await present('verification-url');
+    assert.equal(await read('verification-run','value'),failedRun);
+    await present('verification-test-run');
+    await type('verification-url',base+'/review-stock-check');
+    await type('verification-step-selector-0','#stock');
+    await type('verification-step-value-0','库存 3 件');
+    await wait('可补做浏览器验证',async()=>(await read('verification-browser-run','disabled'))===false);
+    await click('verification-browser-run');
+    const receipt=await wait('审查后的浏览器验证完成',async()=>{
+      const info=await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:failedRun,runId:failedRun});
+      return info.records.find(record=>record.kind==='browser' && record.state==='passed');
+    });
+    await wait('审查旁出现新验证回执',async()=>(await read(reviewLink))==='浏览器验证通过');
+    await click('toggle-inspector');
+    await click(reviewLink);
+    await wait('从审查直达新验证回执',()=>dom(id=>
+      document.querySelector('[data-testid="verification-details-'+id+'"]')?.getAttribute('aria-expanded')==='true',receipt.id));
+    await click('toggle-inspector');
+    await click('retry-failed-review');
+    await wait('原审查重试送达 IPC',()=>retriedReview);
+    assert.deepEqual(retriedReview,{threadId:failedRun,runId:failedRun,stepId:'failed-review',expectedAttempt:1,previewNote:undefined});
   } finally {server.close();}
+  console.log('PASS 审查待验证入口打开现有面板，真实 Chromium 回执可直达，返回后原审查重试送达 IPC。');
   console.log('PASS 后续 Chromium 验证出现在最终交付旁，保留模型原话，并直达最新验证记录。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
