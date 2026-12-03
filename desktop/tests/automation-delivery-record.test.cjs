@@ -7,7 +7,7 @@ const os=require('node:os');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const {Automations}=require('../core/automations.cjs');
-const {automationDeliveryPlan,saveAutomationDeliveryRecord,saveDeliveryRecord}=require('../core/delivery-record.cjs');
+const {automationDeliveryPlan,saveAutomationDeliveryRecord,saveDeliveryRecord,openAutomationDeliveryRecord}=require('../core/delivery-record.cjs');
 const {Engine}=require('../core/engine.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
@@ -240,6 +240,11 @@ test('manual rule snapshots its folder, waits for validation and saves once acro
     assert.equal(run.state,'completed');
     assert.equal(automations.snapshot().rules[0].history[0].deliveryRecord.state,'saved');
     assert.equal(automations.readOverview().entries.find(entry=>entry.runId===run.id).deliveryRecord.filename,filename);
+    const paths=[];
+    const openPath=async value=>{paths.push(value);return '';};
+    await openAutomationDeliveryRecord(store,ids,openPath);
+    automations.remove(original.id);
+    assert.equal(automations.readOverview().entries.find(entry=>entry.runId===run.id).ruleAvailable,false);
     await saveDeliveryRecord(store,{...ids,stepId:run.steps[0].id,attempt:1},()=>({filePath:manual}));
     const body=await fs.readFile(file);
     assert.deepEqual(body,await fs.readFile(manual));
@@ -256,11 +261,96 @@ test('manual rule snapshots its folder, waits for validation and saves once acro
     await engine.recoverAutomationDeliveryRecords();
     await engine.recoverAutomationDeliveryRecords();
     assert.deepEqual(engine.resolve(ids).run.deliveryRecord,{state:'saved',filename});
+    await openAutomationDeliveryRecord(store,ids,openPath);
+    const reloaded=engine.resolve(ids);
+    assert.equal(reloaded.run.source.deliveryDirectory,destination);
+    assert.deepEqual(paths,[await fs.realpath(file),await fs.realpath(file)]);
     assert.deepEqual(await fs.readdir(destination),[filename]);
     assert.equal((await fs.stat(file)).mtimeMs,published.mtimeMs);
     assert.equal(link.mock.callCount(),2);
     assert.equal(calls,2);
   } finally {finished.resolve();await engine.stop();store.close();}
+});
+
+test('opening requires the original saved round and a readable ordinary Markdown file',async t=>{
+  let store;
+  t.after(()=>store?.close());
+  const {project,destination,other,database}=await setup(t);
+  store=new Store(database);
+  const run={id:'original',state:'completed',finishedAt:Date.now(),source:{kind:'automation',deliveryDirectory:destination},
+    steps:[{id:'answer',state:'completed',output:reply}]};
+  const thread={id:'task',project,runs:[run,{...run,id:'other-round'},{...run,id:'failed',deliveryRecord:{state:'failed'}}]};
+  const ids={threadId:thread.id,runId:run.id};
+  const plan=automationDeliveryPlan(thread,run);
+  run.deliveryRecord=await saveAutomationDeliveryRecord(thread,plan);
+  assert.equal(run.deliveryRecord.state,'saved');
+  store.save(thread);
+  const file=path.join(destination,plan.filename);
+  const calls=[];
+  const openPath=async value=>{calls.push(value);return '';};
+  await openAutomationDeliveryRecord(store,{...ids,path:path.join(other,'renderer.md')},openPath);
+  assert.deepEqual(calls,[await fs.realpath(file)]);
+  calls.length=0;
+  if(process.platform==='win32') {
+    const historicalDirectory=destination.toUpperCase().replaceAll('\\','/')+'/./';
+    assert.notEqual(historicalDirectory,destination);
+    assert.equal(path.relative(path.resolve(historicalDirectory),await fs.realpath(destination)),'');
+    run.source.deliveryDirectory=historicalDirectory;
+    store.save(thread);
+    await openAutomationDeliveryRecord(store,ids,openPath);
+    assert.equal(path.relative(file,calls[0]),'');
+    assert.equal(calls.length,1);
+    calls.length=0;
+    run.source.deliveryDirectory=destination;
+    store.save(thread);
+  }
+
+  await assert.rejects(openAutomationDeliveryRecord(store,null,openPath),/缺少原任务或轮次标识/);
+  await assert.rejects(openAutomationDeliveryRecord(store,{...ids,threadId:'wrong-task'},openPath),/找不到原任务的这一轮/);
+  await assert.rejects(openAutomationDeliveryRecord(store,{...ids,runId:'missing'},openPath),/找不到原任务的这一轮/);
+  for(const runId of ['other-round','failed']) {
+    await assert.rejects(openAutomationDeliveryRecord(store,{...ids,runId},openPath),/没有成功保存/);
+  }
+  thread.runs[1].deliveryRecord=run.deliveryRecord;
+  store.save(thread);
+  await assert.rejects(openAutomationDeliveryRecord(store,{...ids,runId:'other-round'},openPath),/回执已失效/);
+  const saved=run.deliveryRecord;
+  run.deliveryRecord={state:'saved',filename:'../renderer.md'};
+  store.save(thread);
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/回执已失效/);
+  run.deliveryRecord=saved;
+  run.source={...run.source,deliveryDirectory:''};
+  store.save(thread);
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/回执已失效/);
+  run.source.deliveryDirectory=destination;
+  store.save(thread);
+
+  const moved=path.join(other,plan.filename);
+  await fs.rename(file,moved);
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/文件或原保存目录可能已移走/);
+  await fs.mkdir(file);
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/不是普通 Markdown 文件/);
+  await fs.rmdir(file);
+  await fs.symlink(other,file,process.platform==='win32'?'junction':'dir');
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/指向链接/);
+  await fs.unlink(file);
+  await fs.rename(moved,file);
+  const movedDirectory=destination+'-moved';
+  await fs.writeFile(moved,'替代目录中的同名记录');
+  await fs.rename(destination,movedDirectory);
+  try {
+    await fs.symlink(other,destination,process.platform==='win32'?'junction':'dir');
+    try {
+      assert.equal(await fs.readFile(file,'utf8'),'替代目录中的同名记录');
+      await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/原保存目录已指向其他位置/);
+      assert.deepEqual(calls,[]);
+    } finally {await fs.unlink(destination);}
+  } finally {await fs.rename(movedDirectory,destination);}
+  const open=t.mock.method(fs,'open',async()=>{throw Object.assign(new Error('denied'),{code:'EACCES'});});
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,openPath),/没有权限读取/);
+  open.mock.restore();
+  assert.deepEqual(calls,[]);
+  await assert.rejects(openAutomationDeliveryRecord(store,ids,async()=> '关联程序不可用'),/系统无法打开交付记录 · 关联程序不可用/);
 });
 
 test('scheduled multi-role flow saves the selected final reply, and independent save failures never repeat model calls',async t=>{

@@ -55,10 +55,24 @@ export function RecoveryPolicyText({policy}) {
   return '每轮最多 '+policy.maxRetries+' 次 · '+(policy.fallback?testedName(policy.fallback,providerName):'网络错误使用原模型');
 }
 
-export function DeliveryRecordStatus({record,testId}) {
+export function DeliveryRecordStatus({record,threadId,runId,api,testId}) {
+  const [opening,setOpening]=useState(false);
+  const [error,setError]=useState('');
   if(!record) return null;
-  return <p data-testid={testId}>{record.state==='saved'?'交付记录已保存':'交付记录保存失败'} · {record.filename}
-    {record.error && <> · {record.error}</>}</p>;
+  async function open() {
+    setOpening(true);
+    setError('');
+    try {await api.openAutomationDeliveryRecord({threadId,runId});}
+    catch(problem) {
+      setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));
+    } finally {setOpening(false);}
+  }
+  return <p className="delivery-record-status"><span data-testid={testId}>{record.state==='saved'?'交付记录已保存':'交付记录保存失败'} · {record.filename}
+    {record.error && <> · {record.error}</>}</span>
+    {record.state==='saved' && threadId && runId && <> · <button type="button" className="automation-link"
+      data-testid={testId+'-open'} onClick={open} disabled={opening}>打开交付记录</button>
+      {error && <span className="delivery-record-open-error" role="alert" data-testid={testId+'-error'}> · {error}</span>}</>}
+  </p>;
 }
 
 export function AutomaticReviewStatus({review,onOpenLog,testId}) {
@@ -167,7 +181,8 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
             {item.error && <p className="overview-error">{item.error}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={'overview-auto-review-'+item.runId}
               onOpenLog={recordId=>onOpenTask(item.threadId,item.runId,recordId)}/>
-            <DeliveryRecordStatus record={item.deliveryRecord} testId={'overview-delivery-record-'+item.runId}/>
+            <DeliveryRecordStatus record={item.deliveryRecord} threadId={item.threadId} runId={item.runId}
+              api={api} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>
           <div className="overview-links">

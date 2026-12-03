@@ -6,7 +6,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
-const {app,BrowserWindow,dialog}=require('electron');
+const {app,BrowserWindow,dialog,shell}=require('electron');
 
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-automation-delivery-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
@@ -67,6 +67,8 @@ providers.createProviders=(...args)=>{
 };
 
 dialog.showErrorBox=(title,message)=>{console.error(title+'：'+message);app.exit(1);};
+const openedRecords=[];
+shell.openPath=async file=>{openedRecords.push(file);return '';};
 require(path.join(bundle,'desktop/main.cjs'));
 
 async function wait(label,read) {
@@ -157,10 +159,78 @@ async function verify() {
   assert.notEqual(failed.deliveryRecord.filename,filename);
   const failure=await wait('界面显示保存失败原因',()=>read('automation-history-delivery-record-'+failed.runId));
   assert.equal(failure,'交付记录保存失败 · '+failed.deliveryRecord.filename+' · 保存目录不存在或不可用。');
+  assert.equal(await read('automation-history-delivery-record-'+failed.runId+'-open'),undefined);
   assert.equal(fs.readFileSync(journal,'utf8').trim().split('\n').length,2);
   assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
   console.log('PASS Electron 规则编辑、目录选择 IPC、托盘隐藏时真实写入 UTF-8 Markdown、运行记录显示文件名及目录失效原因。两轮 CLI 各执行一次。');
 
+  const originalFile=path.join(exportsDir,filename),canonicalFile=fs.realpathSync(originalFile);
+  const historyStatus='automation-history-delivery-record-'+saved.runId;
+  const overviewStatus='overview-delivery-record-'+saved.runId;
+  assert.equal(await read(historyStatus+'-open'),'打开交付记录');
+  await click(historyStatus+'-open');
+  await wait('规则历史调用本地打开',()=>openedRecords.length===1);
+  await click('automation-overview-tab');
+  await click(overviewStatus+'-open');
+  await wait('运行总览调用本地打开',()=>openedRecords.length===2);
+  assert.deepEqual(openedRecords,[canonicalFile,canonicalFile]);
+  assert.equal(await read('overview-delivery-record-'+failed.runId+'-open'),undefined);
+
+  const movedFile=path.join(root,filename);
+  fs.renameSync(originalFile,movedFile);
+  try {
+    await click(overviewStatus+'-open');
+    const reason=await wait('归档移走后显示就地错误',()=>read(overviewStatus+'-error'));
+    assert.match(reason,/文件或原保存目录可能已移走/);
+    assert.equal(await read(overviewStatus),status);
+    assert.deepEqual(openedRecords,[canonicalFile,canonicalFile]);
+    await click('automation-entry-task-'+saved.runId);
+    await wait('归档移走后仍能打开原任务',()=>read('run-'+saved.runId,'tagName'));
+  } finally {fs.renameSync(movedFile,originalFile);}
+
+  const movedDirectory=path.join(root,'exports-moved'),replacement=path.join(root,'exports-replacement');
+  fs.mkdirSync(replacement);
+  fs.writeFileSync(path.join(replacement,filename),'替代目录中的同名记录');
+  fs.renameSync(exportsDir,movedDirectory);
+  try {
+    fs.symlinkSync(replacement,exportsDir,'junction');
+    try {
+      assert.equal(fs.readFileSync(originalFile,'utf8'),'替代目录中的同名记录');
+      for(const [tab,recordStatus,openTask] of [
+        ['automation-rules-tab',historyStatus,'automation-open-'+saved.runId],
+        ['automation-overview-tab',overviewStatus,'automation-entry-task-'+saved.runId],
+      ]) {
+        await click('nav-automations');
+        await click(tab);
+        await click(recordStatus+'-open');
+        const reason=await wait('保存目录被联接替换后显示就地错误',()=>read(recordStatus+'-error'));
+        assert.match(reason,/原保存目录已指向其他位置/);
+        assert.equal(await read(recordStatus),status);
+        assert.deepEqual(openedRecords,[canonicalFile,canonicalFile]);
+        await click(openTask);
+        await wait('保存目录被联接替换后仍能打开原任务',()=>read('run-'+saved.runId,'tagName'));
+      }
+    } finally {fs.unlinkSync(exportsDir);}
+  } finally {fs.renameSync(movedDirectory,exportsDir);}
+  console.log('PASS Electron 原保存目录被联接替换后，两处均显示原因，未新增本地打开调用，原任务仍可打开。');
+
+  await click('nav-automations');
+  await click('automation-rules-tab');
+  await click('automation-remove-'+rule.id);
+  await click('automation-confirm-remove');
+  await wait('原规则删除',async()=>!(await snapshot()).automations.rules.some(item=>item.id===rule.id));
+  const reloaded=new Promise(resolve=>win.webContents.once('did-finish-load',resolve));
+  win.webContents.reload();
+  await reloaded;
+  await click('nav-automations');
+  await click('automation-overview-tab');
+  await wait('重载后仍显示已删除的规则',async()=>await read('automation-entry-rule-'+saved.runId)==='规则已删除');
+  await click(overviewStatus+'-open');
+  await wait('删除规则并重载后调用本地打开',()=>openedRecords.length===3);
+  assert.deepEqual(openedRecords,[canonicalFile,canonicalFile,canonicalFile]);
+  console.log('PASS Electron 两处入口在改目录后打开同一归档，文件移走时就地报错且可打开原任务，删规则并重载后仍可打开归档。已截获本地打开调用。');
+
+  await click('automation-rules-tab');
   await click('automation-new');
   await type('automation-name','后台补测交付');
   await type('automation-role','manager');
@@ -218,11 +288,13 @@ async function verify() {
   assert.match(unverified.error,/原审查仍待验证/);
   assert.equal(unverified.deliveryRecord,undefined);
   await wait('规则显示补测后仍待验证',async()=>String(await read('automation-history-auto-review-'+unverified.runId)).includes('仍待验证'));
+  assert.equal(await read('automation-history-delivery-record-'+unverified.runId+'-open'),undefined);
   await click('automation-history-auto-review-'+unverified.runId+'-log');
   await wait('从规则打开实际失败日志',async()=>String(await read('verification-log-'+unverified.autoReview.recordId)).includes('rejected'));
   await click('nav-automations');
   await click('automation-overview-tab');
   await wait('总览显示补测后仍待验证',async()=>String(await read('overview-auto-review-'+unverified.runId)).includes('仍待验证'));
+  assert.equal(await read('overview-delivery-record-'+unverified.runId+'-open'),undefined);
   await click('automation-entry-task-'+unverified.runId);
   await wait('打开原待验证审查任务',()=>read('run-attention-'+unverified.runId,'tagName'));
   assert.equal(quotaReads,3);

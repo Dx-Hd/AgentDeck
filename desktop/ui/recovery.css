@@ -44,6 +44,8 @@
 .overview-links { flex: none; display: flex; gap: 5px 10px; flex-wrap: wrap; justify-content: flex-end; }
 .overview-links .automation-link:disabled { color: var(--text-muted); }
 .overview-error { color: var(--danger); font-size: 12px; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.delivery-record-status .automation-link { display: inline-flex; }
+.delivery-record-status .delivery-record-open-error { color: var(--danger); }
 .overview-empty { margin-top: 15px; padding-block: 14px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 13px; }
 .overview-more { margin-top: 12px; }
 .overview-pages { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 9px; margin-top: 13px; }

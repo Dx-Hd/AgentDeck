@@ -146,7 +146,7 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
   </dialog>;
 }
 
-function History({rule,onOpenThread,overview}) {
+function History({rule,onOpenThread,overview,api}) {
   return <section className="automation-history" aria-label="运行记录" data-testid={'automation-history-'+rule.id}>
     <h4>运行记录</h4>
     {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
@@ -156,7 +156,8 @@ function History({rule,onOpenThread,overview}) {
           {entry.error && <p>{entry.error}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
-          <DeliveryRecordStatus record={entry.deliveryRecord} testId={'automation-history-delivery-record-'+entry.runId}/>
+          <DeliveryRecordStatus record={entry.deliveryRecord} threadId={entry.threadId} runId={entry.runId}
+            api={api} testId={'automation-history-delivery-record-'+entry.runId}/>
           <RecoveryLog recovery={entry.recovery || overview.find(item=>item.runId && item.runId===entry.runId)?.recovery} testId={'automation-history-recovery-'+(entry.runId || entry.occurrence)}/></div>
         {entry.threadId && <button type="button" className="automation-link" onClick={()=>onOpenThread?.(entry.threadId,entry.runId)} data-testid={'automation-open-'+entry.runId}>打开任务<Icon name="open" size={13}/></button>}
       </li>)}</ol>}
@@ -272,7 +273,7 @@ export default function Automations({automations,roles=[],project='',initialComm
         {confirm===current.id && <div className="automation-confirm"><p>删除「{current.name}」及此处的运行记录？已创建的任务仍可从左侧项目打开。</p>
           <div><button type="button" className="subtle" onClick={()=>setConfirm('')}>取消</button>
             <button type="button" className="subtle" disabled={Boolean(busy)} onClick={()=>act('remove',async()=>{await api.removeAutomation(current.id);setConfirm('');})} data-testid="automation-confirm-remove">删除规则</button></div></div>}
-        <History rule={current} onOpenThread={onOpenThread} overview={overview}/>
+        <History rule={current} onOpenThread={onOpenThread} overview={overview} api={api}/>
       </article>}
     </div>}
     <section className="automation-background" aria-label="后台运行"><div><Icon name="screen" size={16}/><strong>后台运行</strong></div>

@@ -105,6 +105,12 @@ async function saveDeliveryRecord(store,ref,choosePath) {
   return true;
 }
 
+function automationDeliveryFilename(thread,run) {
+  const round=createHash('sha256').update(JSON.stringify([thread.id,run.id])).digest('hex').slice(0,32);
+  const label=Array.from(run.source.name || '交付记录').slice(0,40).join('');
+  return suggestedFilename(label).slice(0,-3)+'-'+round+'.md';
+}
+
 function automationDeliveryPlan(thread,run) {
   const source=run.source;
   if(source?.kind!=='automation' || !source.deliveryDirectory || run.deliveryRecord ||
@@ -113,10 +119,8 @@ function automationDeliveryPlan(thread,run) {
     (acceptanceFor(run) && run.deliveryChecks?.at(-1)?.state!=='passed') || requiredTestError(run)) return null;
   const reply=finalDeliveryView(run).saveableReply;
   if(!reply?.id) return null;
-  const round=createHash('sha256').update(JSON.stringify([thread.id,run.id])).digest('hex').slice(0,32);
-  const label=Array.from(source.name || '交付记录').slice(0,40).join('');
-  const filename=suggestedFilename(label).slice(0,-3)+'-'+round+'.md';
-  return {filename,directory:source.deliveryDirectory,ref:{runId:run.id,stepId:reply.id,attempt:reply.attempt || 1}};
+  return {filename:automationDeliveryFilename(thread,run),directory:source.deliveryDirectory,
+    ref:{runId:run.id,stepId:reply.id,attempt:reply.attempt || 1}};
 }
 
 async function saveAutomationDeliveryRecord(thread,{filename,directory,ref}) {
@@ -142,4 +146,40 @@ async function saveAutomationDeliveryRecord(thread,{filename,directory,ref}) {
   }
 }
 
-module.exports={saveDeliveryRecord,automationDeliveryPlan,saveAutomationDeliveryRecord};
+async function openAutomationDeliveryRecord(store,ref,openPath) {
+  if(typeof ref?.threadId!=='string' || !ref.threadId || typeof ref.runId!=='string' || !ref.runId) {
+    throw new Error('缺少原任务或轮次标识。');
+  }
+  const thread=store.readArchivedThread(ref.threadId);
+  const run=thread?.runs.find(item=>item.id===ref.runId);
+  if(!run) throw new Error('找不到原任务的这一轮。');
+  const {source,deliveryRecord}=run;
+  if(deliveryRecord?.state!=='saved') throw new Error('原轮次没有成功保存的交付记录。');
+  const directory=source?.deliveryDirectory,filename=deliveryRecord.filename;
+  if(source?.kind!=='automation' || typeof directory!=='string' || !path.isAbsolute(directory) || directory.includes('\0') ||
+    (process.platform==='win32' && !/^[a-z]:[\\/]/i.test(directory)) || filename!==automationDeliveryFilename(thread,run)) {
+    throw new Error('本轮交付记录的保存回执已失效。');
+  }
+  let file;
+  try {
+    const root=await fs.realpath(directory);
+    if(path.relative(directory,root)) throw new Error('原保存目录已指向其他位置，无法打开交付记录。');
+    file=path.join(root,filename);
+    const stat=await fs.lstat(file);
+    if(stat.isSymbolicLink()) throw new Error('交付记录路径现在指向链接。');
+    if(!stat.isFile()) throw new Error('交付记录路径现在不是普通 Markdown 文件。');
+    if(path.relative(file,await fs.realpath(file))) throw new Error('交付记录路径现在指向链接。');
+    // Opening for read checks the file's effective permissions, including on Windows.
+    const handle=await fs.open(file,'r');
+    await handle.close();
+  } catch(error) {
+    if(['ENOENT','ENOTDIR'].includes(error.code)) throw new Error('找不到交付记录，文件或原保存目录可能已移走。');
+    if(['EACCES','EPERM'].includes(error.code)) throw new Error('没有权限读取交付记录或访问原保存目录。');
+    if(error.code==='ELOOP') throw new Error('交付记录或原保存目录的链接已失效。');
+    throw error;
+  }
+  const error=await openPath(file);
+  if(error) throw new Error('系统无法打开交付记录 · '+error);
+}
+
+module.exports={saveDeliveryRecord,automationDeliveryPlan,saveAutomationDeliveryRecord,openAutomationDeliveryRecord};
