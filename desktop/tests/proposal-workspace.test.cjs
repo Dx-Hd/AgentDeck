@@ -7,11 +7,25 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { setTimeout: delay } = require('node:timers/promises');
 const { ProposalWorkspaces } = require('../core/proposal-workspace.cjs');
 const exec = promisify(execFile);
 
 async function put(root,name,content) {
   const file=path.join(root,name); await fs.mkdir(path.dirname(file),{recursive:true}); await fs.writeFile(file,content);
+}
+
+async function renameFixtureDirectory(before,after) {
+  for(let attempt=0;;attempt++) {
+    try {
+      await fs.rename(before,after);
+      return;
+    } catch(error) {
+      // The Windows runner can briefly hold a fixture directory after file I/O.
+      if(process.platform!=='win32' || !['EBUSY','EPERM'].includes(error.code) || attempt===5)throw error;
+      await delay(100);
+    }
+  }
 }
 const read=(root,name)=>fs.readFile(path.join(root,name),'utf8');
 async function exists(root,name) { try {await fs.lstat(path.join(root,name));return true;} catch(e) {if(e.code==='ENOENT')return false;throw e;} }
@@ -83,9 +97,9 @@ test('a project junction substituted after creation and a draft link cannot caus
   const {root,project,pro}=await fixture(t),outside=path.join(root,'outside');
   await put(project,'assets/theme.css','inside');await put(project,'a.css','unchanged');await put(outside,'theme.css','outside');
   const d=await pro.create('links',project,'index.html');await put(d,'a.css','changed');await put(d,'assets/theme.css','proposal');
-  await fs.rename(path.join(project,'assets'),path.join(project,'original-assets'));await fs.symlink(outside,path.join(project,'assets'),'junction');
+  await renameFixtureDirectory(path.join(project,'assets'),path.join(project,'original-assets'));await fs.symlink(outside,path.join(project,'assets'),'junction');
   await assert.rejects(pro.accept('links',project),/冲突.*assets\/theme.css/);assert.equal(await read(outside,'theme.css'),'outside');assert.equal(await read(project,'a.css'),'unchanged');
-  await fs.rename(path.join(d,'assets'),path.join(d,'moved'));await fs.symlink(outside,path.join(d,'assets'),'junction');await assert.rejects(pro.changes('links',project),/链接/);
+  await renameFixtureDirectory(path.join(d,'assets'),path.join(d,'moved'));await fs.symlink(outside,path.join(d,'assets'),'junction');await assert.rejects(pro.changes('links',project),/链接/);
 });
 
 test('path traversal, nested data directories and oversized assets are rejected before exposing a partial draft',async t=>{

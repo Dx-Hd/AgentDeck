@@ -33,7 +33,11 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Run tests
-        run: npm test
+        shell: pwsh
+        run: |
+          $env:TEMP = node -p "require('node:fs').realpathSync(process.env.RUNNER_TEMP)"
+          $env:TMP = $env:TEMP
+          npm test
 
       - name: Build Windows portable
         run: npm run package:win
