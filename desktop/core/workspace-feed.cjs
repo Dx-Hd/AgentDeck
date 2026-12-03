@@ -17,7 +17,7 @@ function automationStatus(thread) {
     if(run.source?.kind!=='automation') continue;
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
-      run.recovery,Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))]);
+      run.recovery,run.deliveryRecord,Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))]);
   }
   return rows.length?JSON.stringify(rows):'';
 }

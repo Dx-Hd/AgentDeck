@@ -3,7 +3,7 @@ import {Icon, projectName} from './components.jsx';
 import {ConditionFields,conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
-import {AutomationOverview,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import {AutomationOverview,DeliveryRecordStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -39,6 +39,7 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
   const [recovery,setRecovery]=useState(()=>initial.recoveryPolicy || {maxRetries:0});
   const [reserveCodex,setReserveCodex]=useState(initial.codexReservePercent!=null);
   const [reservePercent,setReservePercent]=useState(initial.codexReservePercent ?? 60);
+  const [saveDelivery,setSaveDelivery]=useState(Boolean(initial.deliveryDirectory));
   const [pending,setPending]=useState('');
   const [error,setError]=useState('');
   const set=(key,value)=>setDraft(old=>({...old,[key]:value}));
@@ -55,11 +56,11 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
     node.showModal();
     return ()=>{if(node.open)node.close();};
   },[]);
-  async function choose() {
+  async function choose(key) {
     if (pending) return;
     setPending('directory');
     setError('');
-    try {const picked=await api.chooseDirectory(); if (picked) set('project',picked);}
+    try {const picked=await api.chooseDirectory(key==='deliveryDirectory'?'deliveryRecord':undefined); if (picked) set(key,picked);}
     catch (err) {setError(errorText(err));}
     finally {setPending('');}
   }
@@ -69,13 +70,15 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
     setPending('save');
     setError('');
     try {
+      if(saveDelivery && !draft.deliveryDirectory) throw new Error('请选择交付记录的保存目录。');
       const conditions=!bound && verify?readConditions(acceptance):null;
       const type=draft.schedule.type;
       const schedule=type==='interval'?{type,minutes:Number(frequency.minutes)}:type==='weekly'?{type,time:frequency.time,weekday:Number(frequency.weekday)}:type==='daily'?{type,time:frequency.time}:{type};
       const task=bound?{workflow:bound,command:null,acceptance:null}:{workflow:null,roleId:draft.roleId,text:draft.text,command:useCommand?initial.command:null,acceptance:conditions};
       const recoveryPolicy=recovery.maxRetries>0?recovery:null;
       const codexReservePercent=reserveCodex?Number(reservePercent):null;
-      const saved=await api.saveAutomation({id:draft.id,name:draft.name,project:draft.project,enabled:draft.enabled,schedule,recoveryPolicy,codexReservePercent,...task});
+      const saved=await api.saveAutomation({id:draft.id,name:draft.name,project:draft.project,enabled:draft.enabled,schedule,recoveryPolicy,codexReservePercent,
+        deliveryDirectory:saveDelivery?draft.deliveryDirectory:null,...task});
       onSaved(saved.id);
     } catch (err) {setError(errorText(err));}
     finally {setPending('');}
@@ -93,7 +96,7 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
         <label className="field">规则名称<input autoFocus required maxLength={80} value={draft.name} placeholder="例如，每日项目巡检" onChange={e=>set('name',e.target.value)} data-testid="automation-name"/></label>
         <div className="field" data-testid={flow?.parameters?.some(p=>p.id==='project')?'automation-workflow-value-project':undefined}><label htmlFor="automation-project-path">项目文件夹</label>
           <div className="automation-project-field"><input id="automation-project-path" required value={draft.project} onChange={e=>set('project',e.target.value)} placeholder="选择或粘贴项目的绝对路径" data-testid="automation-project"/>
-            <button type="button" className="subtle" disabled={Boolean(pending)} onClick={choose} data-testid="automation-choose-project"><Icon name="folder" size={14}/>选择</button></div></div>
+            <button type="button" className="subtle" disabled={Boolean(pending)} onClick={()=>choose('project')} data-testid="automation-choose-project"><Icon name="folder" size={14}/>选择</button></div></div>
         {!initial.command && (workflowTemplates.length>0 || bound) && <label className="field">任务来源<select value={bound?.id || ''} onChange={event=>chooseWorkflow(event.target.value)} data-testid="automation-workflow">
           <option value="">直接指派给职位</option>{bound && !flow && <option value={bound.id}>{initial.workflowName || '原流程'} · 已删除</option>}
           {workflowTemplates.map(item=><option key={item.id} value={item.id}>{item.name}{item.packId?' · '+(item.packName || item.packId):''}{item.packIssues?.length?' · 需要处理':''}</option>)}
@@ -122,6 +125,14 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
           onChange={e=>setVerify(e.target.checked)} data-testid="automation-verification-toggle"/>交付验收</label>
           {verify && <div id="automation-verification-fields"><ConditionFields draft={acceptance} onChange={setAcceptance} prefix="automation-verification"/></div>}
         </div></>}
+        <label className="automation-command-choice"><input type="checkbox" checked={saveDelivery} aria-controls="automation-delivery-directory-field"
+          onChange={e=>setSaveDelivery(e.target.checked)} data-testid="automation-save-delivery-toggle"/>自动保存交付记录</label>
+        {saveDelivery && <div className="field" id="automation-delivery-directory-field">
+          <label htmlFor="automation-delivery-directory">交付记录保存目录</label>
+          <div className="automation-project-field"><input id="automation-delivery-directory" readOnly value={draft.deliveryDirectory || ''} placeholder="请选择本机文件夹"
+            data-testid="automation-delivery-directory"/>
+            <button type="button" className="subtle" disabled={Boolean(pending)} onClick={()=>choose('deliveryDirectory')} data-testid="automation-choose-delivery-directory"><Icon name="folder" size={14}/>选择</button>
+          </div></div>}
         <label className="automation-command-choice"><input type="checkbox" checked={reserveCodex}
           onChange={e=>setReserveCodex(e.target.checked)} data-testid="automation-codex-reserve-toggle"/>保留 Codex 额度</label>
         {reserveCodex && <label className="field">保留百分比（%）<input type="number" min="0" max="100" step="any" required
@@ -142,7 +153,9 @@ function History({rule,onOpenThread,overview}) {
       <ol>{rule.history.map(entry=><li key={entry.occurrence}>
         <span className={'automation-history-dot state-'+entry.state} aria-hidden="true"/>
         <div className="automation-history-main"><div><strong>{states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
-          {entry.error && <p>{entry.error}</p>}<RecoveryLog recovery={entry.recovery || overview.find(item=>item.runId && item.runId===entry.runId)?.recovery} testId={'automation-history-recovery-'+(entry.runId || entry.occurrence)}/></div>
+          {entry.error && <p>{entry.error}</p>}
+          <DeliveryRecordStatus record={entry.deliveryRecord} testId={'automation-history-delivery-record-'+entry.runId}/>
+          <RecoveryLog recovery={entry.recovery || overview.find(item=>item.runId && item.runId===entry.runId)?.recovery} testId={'automation-history-recovery-'+(entry.runId || entry.occurrence)}/></div>
         {entry.threadId && <button type="button" className="automation-link" onClick={()=>onOpenThread?.(entry.threadId,entry.runId)} data-testid={'automation-open-'+entry.runId}>打开任务<Icon name="open" size={13}/></button>}
       </li>)}</ol>}
   </section>;
@@ -235,6 +248,7 @@ export default function Automations({automations,roles=[],project='',initialComm
           <div><dt>负责职位</dt><dd>{role?.name || '原职位已不存在'}{role?.enabled===false?' · 已停用':''}</dd></div>}
           <div><dt>触发方式</dt><dd>{triggerText(current.schedule)}</dd></div>
           {current.codexReservePercent!=null && <div><dt>保留 Codex 额度</dt><dd data-testid={'automation-codex-reserve-'+current.id}>{current.codexReservePercent}%</dd></div>}
+          {current.deliveryDirectory && <div className="automation-plugin-meta"><dt>交付记录保存目录</dt><dd>{current.deliveryDirectory}</dd></div>}
           <div><dt>下次运行</dt><dd data-testid={'automation-next-'+current.id}>{current.nextAt?timestamp(current.nextAt):current.enabled?'按需运行':'已暂停'}</dd></div>
           <div className="automation-plugin-meta"><dt>自动恢复</dt><dd data-testid={'automation-policy-'+current.id}><RecoveryPolicyText policy={current.recoveryPolicy}/></dd></div>
           {current.command && <div className="automation-plugin-meta"><dt>插件指令</dt><dd title={current.command.pluginId+' / '+current.command.commandId}>{current.command.pluginId} / {current.command.commandId}</dd></div>}

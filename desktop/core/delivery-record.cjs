@@ -1,9 +1,14 @@
 'use strict';
 
+const {createHash}=require('node:crypto');
+const fs=require('node:fs/promises');
+const path=require('node:path');
 const {validReviewFile}=require('./diff-lines.cjs');
 const {writeUtf8File}=require('./manifest-intake.cjs');
 const {finalDeliveryView,finalChanges,taskTitle,verificationKind,verificationStatus}=require('./final-delivery-view.cjs');
 const {isProjectTestScriptId}=require('./project-commands.cjs');
+const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {requiredTestError}=require('./project-verification.cjs');
 
 const timestamp=value=>Number.isFinite(value) && value>0 && Number.isFinite(new Date(value).getTime())
   ?new Date(value).toISOString():'';
@@ -100,4 +105,41 @@ async function saveDeliveryRecord(store,ref,choosePath) {
   return true;
 }
 
-module.exports={saveDeliveryRecord};
+function automationDeliveryPlan(thread,run) {
+  const source=run.source;
+  if(source?.kind!=='automation' || !source.deliveryDirectory || run.deliveryRecord ||
+    run.state!=='completed' || !timestamp(run.finishedAt) || run.deliveryCheckPending ||
+    !run.steps.every(step=>['completed','skipped'].includes(step.state)) ||
+    (acceptanceFor(run) && run.deliveryChecks?.at(-1)?.state!=='passed') || requiredTestError(run)) return null;
+  const reply=finalDeliveryView(run).saveableReply;
+  if(!reply?.id) return null;
+  const round=createHash('sha256').update(JSON.stringify([thread.id,run.id])).digest('hex').slice(0,32);
+  const label=Array.from(source.name || '交付记录').slice(0,40).join('');
+  const filename=suggestedFilename(label).slice(0,-3)+'-'+round+'.md';
+  return {filename,directory:source.deliveryDirectory,ref:{runId:run.id,stepId:reply.id,attempt:reply.attempt || 1}};
+}
+
+async function saveAutomationDeliveryRecord(thread,{filename,directory,ref}) {
+  try {
+    if(!path.isAbsolute(directory)) throw new Error('保存目录必须是本机绝对路径。');
+    const {body}=buildDeliveryRecord(thread,ref);
+    const file=path.join(directory,filename);
+    try {
+      await writeUtf8File(file,body,{exclusive:true});
+    } catch(error) {
+      if(error.code!=='EEXIST') throw error;
+      // The file may already exist if the app stopped after publication and before saving the receipt.
+      const stat=await fs.lstat(file);
+      if(!stat.isFile() || stat.size!==Buffer.byteLength(body) ||
+        !(await fs.readFile(file)).equals(Buffer.from(body,'utf8'))) {
+        throw new Error('同名路径已存在，内容与本轮交付不同。');
+      }
+    }
+    return {state:'saved',filename};
+  } catch(error) {
+    const reason=['ENOENT','ENOTDIR'].includes(error.code)?'保存目录不存在或不可用。':String(error.message || error).slice(0,1000);
+    return {state:'failed',filename,error:reason};
+  }
+}
+
+module.exports={saveDeliveryRecord,automationDeliveryPlan,saveAutomationDeliveryRecord};

@@ -65,6 +65,7 @@ async function main() {
       return spawnSync(electron, [script, '--user-data-dir=' + profile], { ...options, env: electronEnv });
     };
     await runSmoke('smoke-delivery-record-ui.cjs', runElectron('agentdeck-delivery-ui-'));
+    await runSmoke('smoke-automation-delivery-record-ui.cjs', runElectron('agentdeck-automation-delivery-ui-'));
     await runSmoke('smoke-history-search-ui.cjs', runElectron('agentdeck-search-ui-'));
     await runSmoke('smoke-codex-rate-limits.cjs', runElectron('agentdeck-codex-rate-ui-'));
     await runSmoke('smoke-diff-review.cjs', script => spawnSync(process.execPath, [script], { ...options, env }));

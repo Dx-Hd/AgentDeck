@@ -55,6 +55,12 @@ export function RecoveryPolicyText({policy}) {
   return '每轮最多 '+policy.maxRetries+' 次 · '+(policy.fallback?testedName(policy.fallback,providerName):'网络错误使用原模型');
 }
 
+export function DeliveryRecordStatus({record,testId}) {
+  if(!record) return null;
+  return <p data-testid={testId}>{record.state==='saved'?'交付记录已保存':'交付记录保存失败'} · {record.filename}
+    {record.error && <> · {record.error}</>}</p>;
+}
+
 export function RecoveryLog({recovery,policy,steps=[],testId}) {
   const providerName=useProviderName();
   const events=recovery?.events || [];
@@ -150,6 +156,7 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
               <time title={new Date(item.at).toLocaleString('zh-CN',{hour12:false})}>{stamp(item.at)}</time><span>{item.trigger==='schedule'?'定时':'手动'}</span>
               {item.roleName && <span>{item.roleName}</span>}</div>
             {item.error && <p className="overview-error">{item.error}</p>}
+              <DeliveryRecordStatus record={item.deliveryRecord} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>
           <div className="overview-links">

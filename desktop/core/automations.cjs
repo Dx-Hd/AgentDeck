@@ -140,7 +140,8 @@ class Automations {
     const run=this.getRun(entry.threadId,entry.runId);
     if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。'};
     const stepError=['failed','interrupted','cancelled'].includes(run.state)?run.steps?.find(step=>step.error)?.error:'';
-    return {...entry,state:run.state,error:run.error || stepError || '',finishedAt:run.finishedAt || null};
+    return {...entry,state:run.state,error:run.error || stepError || '',finishedAt:run.finishedAt || null,
+      ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{})};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {
@@ -187,6 +188,11 @@ class Automations {
     const command=commandOf(input.command);
     if (workflow && command) throw new Error('一条规则只能绑定一种任务来源。');
     const acceptance=workflow?null:normalizeAcceptance(Object.hasOwn(input,'acceptance')?input.acceptance:original?.acceptance);
+    const deliveryDirectory=Object.hasOwn(input,'deliveryDirectory')?input.deliveryDirectory:original?.deliveryDirectory;
+    if(deliveryDirectory!=null && (typeof deliveryDirectory!=='string' || !path.isAbsolute(deliveryDirectory) ||
+      deliveryDirectory.includes('\0') || process.platform==='win32' && !/^[a-z]:[\\/]/i.test(deliveryDirectory))) {
+      throw new Error('请选择交付记录的本机保存目录。');
+    }
     let project;
     if (!enabled && original && original.project===input.project) project=original.project;
     else project=await checkedProject(input.project);
@@ -201,6 +207,7 @@ class Automations {
     const stamp=this.now();
     const same=prior && prior.enabled===enabled && JSON.stringify(prior.schedule)===JSON.stringify(schedule);
     const rule={id:prior?.id || randomUUID(),createdAt:prior?.createdAt || stamp,updatedAt:stamp,name,project,roleId:workflow?'':input.roleId,text,command,acceptance,schedule,enabled,
+      ...(deliveryDirectory?{deliveryDirectory}:{}),
       ...(workflow?{workflow,workflowName}:{}),
       ...(recoveryPolicy?{recoveryPolicy}:{}),
       ...(codexReservePercent!==null?{codexReservePercent}:{}),
@@ -303,6 +310,7 @@ class Automations {
           const project=await checkedProject(pending.project);
           const {text,pluginVersion,commandName,workflow,packId,packVersion}=await this.resolve({...pending,project});
           const source={kind:'automation',id,name:pending.name,occurrence:pending.occurrence};
+          if (pending.deliveryDirectory) source.deliveryDirectory=pending.deliveryDirectory;
           if (pending.trigger) Object.assign(source,{trigger:pending.trigger,at:pending.at});
           if (pending.recoveryPolicy) source.recoveryPolicy=pending.recoveryPolicy;
           if (pending.command) Object.assign(source,{pluginId:pending.command.pluginId,commandId:pending.command.commandId,pluginVersion,commandName});
@@ -338,6 +346,7 @@ class Automations {
   reserve(rule,trigger,at,occurrence,nextAt=rule.nextAt) {
     const entry={occurrence,at,trigger,state:'dispatching',threadId:'',runId:'',error:''};
     const pending={occurrence,trigger,at,name:rule.name,project:rule.project,roleId:rule.roleId,text:rule.text,command:rule.command,acceptance:rule.acceptance || null,
+      ...(rule.deliveryDirectory?{deliveryDirectory:rule.deliveryDirectory}:{}),
       ...(rule.codexReservePercent!=null?{codexReservePercent:rule.codexReservePercent}:{}),
       ...(rule.workflow?{workflow:structuredClone(rule.workflow)}:{}),...(rule.recoveryPolicy?{recoveryPolicy:structuredClone(rule.recoveryPolicy)}:{})};
     // Keep the delivery key and its original inputs durable before the engine can create a thread.

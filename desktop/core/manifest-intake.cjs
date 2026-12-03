@@ -15,11 +15,22 @@ async function writeManifest(file,value,{maxBytes}={}) {
   await writeUtf8File(file,body);
 }
 
-async function writeUtf8File(file,body) {
+async function writeUtf8File(file,body,{exclusive=false}={}) {
   const staging=path.join(path.dirname(file),'.agentdeck-'+randomUUID()+'.tmp');
   const handle=await fs.open(staging,'wx');
   try {
     try {await handle.writeFile(body,'utf8');await handle.sync();} finally {await handle.close();}
+    if(exclusive) {
+      // Publish the complete file without replacing an existing directory entry.
+      try {await fs.link(staging,file);}
+      catch(error) {
+        // Windows exFAT can report an unsupported hard link as EISDIR (nodejs/node#65817).
+        const windowsUnsupportedLink=process.platform==='win32' && error.code==='EISDIR';
+        if(!windowsUnsupportedLink && !['ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(error.code)) throw error;
+        await fs.copyFile(staging,file,fs.constants.COPYFILE_EXCL);
+      }
+      return;
+    }
     // Windows can briefly hold the destination open while another reader closes its handle.
     for (let attempt=0;;attempt++) {
       try {await fs.rename(staging,file);break;}

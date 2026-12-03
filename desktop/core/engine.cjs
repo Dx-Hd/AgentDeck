@@ -26,6 +26,7 @@ const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
 const {settleRequiredTest,reviewContinuationError}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
+const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
 
 const live = state => state === 'running' || state === 'queued';
 const now = () => Date.now();
@@ -58,6 +59,7 @@ class Engine {
     this.proposals=proposals; this.commits=new Map();
     this.contextJobs=new Map();
     this.deliveryJobs=new Set();
+    this.deliveryRecordJobs=new Map();
     this.stepControls=new Map();
     this.observeVisual=observeVisual;
     this.connections=new ConnectionChecks(adapters,{initial:store.settings.get('connectionChecks'),overrides:()=>this.overrides,
@@ -214,6 +216,27 @@ class Engine {
     this.history.saved(thread);
     if(streams) this.onChange(thread.id,undefined,streams);
     else this.onChange(thread.id);
+    if(!streams) this.archiveAutomationDeliveries(thread);
+  }
+  archiveAutomationDeliveries(thread) {
+    if(this.closing) return;
+    for(const run of thread.runs) {
+      if(this.deliveryRecordJobs.has(run)) continue;
+      const plan=automationDeliveryPlan(thread,run);
+      if(!plan) continue;
+      const job=saveAutomationDeliveryRecord(thread,plan).then(receipt=>{
+        run.deliveryRecord=receipt;
+        this.persistThread(thread);
+      }).catch(error=>{
+        delete run.deliveryRecord;
+        console.error('交付记录回执保存失败：',errorText(error));
+      }).finally(()=>this.deliveryRecordJobs.delete(run));
+      this.deliveryRecordJobs.set(run,job);
+    }
+  }
+  async recoverAutomationDeliveryRecords() {
+    for(const thread of this.store.threads.values()) this.archiveAutomationDeliveries(thread);
+    await Promise.all(this.deliveryRecordJobs.values());
   }
   save(thread) {
     if (this.stopped) return;
@@ -1237,6 +1260,7 @@ class Engine {
     for(const active of this.active.values()) active.abort();
     const until=now()+6500;
     while(this.active.size && now()<until) await new Promise(r=>setTimeout(r,70));
+    await Promise.all(this.deliveryRecordJobs.values());
     for (const thread of this.store.threads.values()) {
       for (const run of thread.runs) {
         if (!this.active.has(run.id) || !live(run.state)) continue;

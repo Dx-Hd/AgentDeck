@@ -129,8 +129,9 @@ function readStartup() {
   return {supported:true,enabled:own?own.enabled:registered.openAtLogin};
 }
 
-async function chooseDirectory() {
-  const result=await dialog.showOpenDialog(window,{title:'选择项目文件夹',defaultPath:engine.project || undefined,properties:['openDirectory']});
+async function chooseDirectory(purpose?:string) {
+  const title=purpose==='deliveryRecord'?'选择交付记录保存目录':'选择项目文件夹';
+  const result=await dialog.showOpenDialog(window,{title,defaultPath:engine.project || undefined,properties:['openDirectory']});
   return result.canceled?null:result.filePaths[0];
 }
 
@@ -483,6 +484,7 @@ async function open() {
   window.on('closed',()=>{nativeTheme.removeListener('updated',appearanceChanged);window=null;});
   await Promise.all([engine.refreshTools(),window.loadFile(index)]);
   automations.start();
+  void engine.recoverAutomationDeliveryRecords();
   powerMonitor.on('resume',wakeScheduler);
   broadcast();
 }
