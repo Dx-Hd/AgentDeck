@@ -3,6 +3,7 @@
 const {modelSettings} = require('./store.cjs');
 const {createHash} = require('node:crypto');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
+const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
 
 function normalizeRecoveryPolicy(input, hasProvider) {
@@ -20,13 +21,6 @@ function normalizeRecoveryPolicy(input, hasProvider) {
   }
   const fallback=modelSettings({provider:choice.provider,model:'',effort:''},choice,hasProvider);
   return {maxRetries:input.maxRetries,fallback};
-}
-
-function startOfWeekWindow(now) {
-  const start=new Date(now);
-  start.setHours(0,0,0,0);
-  start.setDate(start.getDate()-6);
-  return start.getTime();
 }
 
 function category(state,automatic) {
@@ -59,7 +53,7 @@ function fromRule(rule,entry) {
 
 // A rejected dispatch or a skipped timer may have no chat to reconstruct it from.
 function preserveUnlinked(store,rule,now,entries=rule.history) {
-  const since=startOfWeekWindow(now);
+  const {since}=overviewTimeBounds('week',now);
   const newlyArchived=entries.filter(entry=>entry.at>=since && !entry.runId);
   if (!newlyArchived.length) return;
   const records=new Map((store.settings.get(retiredKey) || []).filter(item=>item.at>=since).map(item=>[item.key,item]));
@@ -71,7 +65,8 @@ function preserveUnlinked(store,rule,now,entries=rule.history) {
 }
 
 function overview(store,rules,now) {
-  const since=startOfWeekWindow(now), byId=new Map(rules.map(rule=>[rule.id,rule]));
+  const {since}=overviewTimeBounds('week',now);
+  const byId=new Map(rules.map(rule=>[rule.id,rule]));
   const entries=new Map();
   for (const stale of store.settings.get(retiredKey) || []) if(stale.at>=since) entries.set(stale.key,{...stale,ruleAvailable:byId.has(stale.ruleId)});
   for (const rule of rules) {
@@ -119,18 +114,17 @@ function overview(store,rules,now) {
 }
 
 function queryOverview(report,{range='week',project='',category:filter='all',offset=0,limit=60}={}) {
-  if (!['today','week'].includes(range) || typeof project!=='string' || project.length>4096 ||
+  if (!overviewRanges.includes(range) || typeof project!=='string' || project.length>4096 ||
       (filter!=='all' && !Object.hasOwn(report.counts,filter)) || !Number.isSafeInteger(offset) || offset<0 ||
       !Number.isInteger(limit) || limit<1 || limit>120) throw new Error('总览筛选条件或页码无效。');
-  const since=range==='today'?new Date(report.generatedAt).setHours(0,0,0,0):report.since;
-  const dayEnd=new Date(report.generatedAt).setHours(24,0,0,0);
+  const {since,through}=overviewTimeBounds(range,report.generatedAt,report.since);
   const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
   const selected=projectKey(project);
   const projects=new Map(), counts={delivered:0,recovered:0,attention:0,running:0,skipped:0};
   const entries=[];
   let total=0;
   for (const entry of report.entries) {
-    if (entry.at<since || entry.at>=dayEnd) continue;
+    if (!(entry.at>=since && entry.at<=through)) continue;
     const key=projectKey(entry.project);
     if (key && !projects.has(key)) projects.set(key,entry.project);
     if (selected && key!==selected) continue;

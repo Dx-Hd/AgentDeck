@@ -1,7 +1,7 @@
 import React,{useEffect,useMemo,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
-import {filterOverview,overviewProjects,recoveryCategories,recoveryReasons,recoveryStatuses} from './recovery-view.mjs';
+import {filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
 import './recovery.css';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -112,16 +112,17 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
   </details>;
 }
 
-function useLocalDay() {
+function useOverviewClock(range) {
   const [now,setNow]=useState(Date.now);
   useEffect(()=>{
     const refresh=()=>setNow(Date.now());
     const today=new Date(now);
     const midnight=new Date(today.getFullYear(),today.getMonth(),today.getDate()+1).getTime();
-    const timer=setTimeout(refresh,Math.max(20,midnight-Date.now()+20));
+    const untilMidnight=Math.max(20,midnight-Date.now()+20);
+    const timer=setTimeout(refresh,range==='day'?Math.min(60_000,untilMidnight):untilMidnight);
     window.addEventListener('focus',refresh);
     return ()=>{clearTimeout(timer);window.removeEventListener('focus',refresh);};
-  },[now]);
+  },[now,range]);
   return now;
 }
 
@@ -129,14 +130,19 @@ const pageSize=60;
 const noEntries=[];
 
 export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOnly=false}) {
-  const [query,setQuery]=useState(()=>({range:attentionOnly?'week':'today',project:'',category:attentionOnly?'attention':'all',offset:0,limit:pageSize}));
+  const [query,setQuery]=useState(()=>({...readOverviewFilters(attentionOnly),offset:0,limit:pageSize}));
   const [limit,setLimit]=useState(40);
   const [reply,setReply]=useState(null),[retry,setRetry]=useState(0);
-  const now=useLocalDay();
   const {range,project,category,offset}=query;
+  const now=useOverviewClock(range);
   const key=JSON.stringify(query),paged=Boolean(report?.truncated),revision=report?.revision;
   const entries=report?.entries || noEntries;
-  function filter(field,value) {setQuery(old=>({...old,[field]:value,offset:0}));setLimit(40);}
+  function filter(field,value) {
+    const next={...query,[field]:value,offset:0};
+    if(query[field]!==value) writeOverviewFilters(next);
+    setQuery(next);
+    setLimit(40);
+  }
   function page(value) {setQuery(old=>({...old,offset:value}));}
   useEffect(()=>{
     if(!paged) return;
@@ -148,23 +154,24 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
         if(query.offset && data.total<=query.offset) {
           const last=Math.max(0,Math.floor((data.total-1)/pageSize)*pageSize);
           setQuery(old=>old===query?{...old,offset:last}:old);
-        } else setReply({key,data});
+        } else setReply({key,range,data});
       } catch(problem) {
         if(current) setReply({key,error:String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'')});
       }
     },35);
     return ()=>{current=false;clearTimeout(timer);};
-  },[api,paged,revision,key,query,now,retry]);
-  const local=useMemo(()=>paged?null:filterOverview(entries,{range,project,category:category==='all'?'':category,now}),[entries,paged,range,project,category,now]);
+  },[api,paged,revision,key,query,range,now,retry]);
+  const local=useMemo(()=>paged?null:filterOverview(entries,{range,project,category:category==='all'?'':category}),[entries,paged,range,project,category,now]);
   const result=paged && reply?.key===key?reply:null;
   const data=result?.data;
   const loading=paged && !result;
   const counts=paged?(data?{...data.counts,all:Object.values(data.counts).reduce((sum,n)=>sum+n,0)}:{}):local.counts;
   const visible=paged?(data?.entries || noEntries):local.visible;
-  const projects=useMemo(()=>paged?overviewProjects((reply?.data?.projects || []).map(project=>({project})),project):local.projects,[paged,reply,local,project]);
+  const pageProjects=reply?.range===range?reply.data.projects:noEntries;
+  const projects=useMemo(()=>paged?overviewProjects(pageProjects.map(project=>({project})),project):local.projects,[paged,pageProjects,local,project]);
   return <section className="automation-overview" aria-label="自动化运行总览" data-testid="automation-overview">
     <div className="overview-filters">
-      <label className="field">时间范围<select value={range} data-testid="automation-overview-range" onChange={e=>filter('range',e.target.value)}><option value="today">今天</option><option value="week">最近 7 天</option></select></label>
+      <label className="field">时间范围<select value={range} data-testid="automation-overview-range" onChange={e=>filter('range',e.target.value)}><option value="today">今天</option><option value="day">最近 24 小时</option><option value="week">最近 7 天</option></select></label>
       <label className="field">项目<select value={project} data-testid="automation-overview-project" onChange={e=>filter('project',e.target.value)}><option value="">全部项目</option>{projects.map(path=><option key={path} value={path}>{path}</option>)}</select></label>
     </div>
     <div className="overview-categories" role="group" aria-label="按处理状态筛选">{['all','attention','running','recovered','delivered','skipped'].map(key=>

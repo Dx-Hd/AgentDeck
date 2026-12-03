@@ -3,6 +3,7 @@ import {createRoot} from 'react-dom/client';
 import {Icon, Mark, ProviderDirectoryContext, isActive, projectName, stateName} from './components.jsx';
 import {filterHistory, historyBlocks, historyTime, pageHistory, visibleHistory} from './sidebar-history.mjs';
 import {WorkspaceHistory} from './workspace-history.mjs';
+import {storageRead,storageWrite} from './preferences.mjs';
 import {projectTeamKey,projectRolesFor} from '../core/project-team.cjs';
 import Composer from './Composer.jsx';
 import {Inspector, StarterActions, Transcript} from './Conversation.jsx';
@@ -27,8 +28,6 @@ const api=window.agentDeck;
 const connectionApi={listModels:provider=>api.connectionModels(provider)};
 const nav=[['chat','messages','任务对话'],['board','stack','任务看板'],['search','search','搜索历史'],['roles','roles','职位管理'],['workflows','route','流程'],['automations','clock','自动化'],['plugins','stack','插件'],['tools','plug','工具连接']];
 
-function storageRead(key) { try { return localStorage.getItem(key); } catch { return null; } }
-function storageWrite(key,value) { try {localStorage.setItem(key,value);} catch {} }
 function briefError(err) {
   return String(err?.message || err || '操作未完成').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
 }

@@ -351,6 +351,7 @@ async function verify() {
   await wait('从规则打开实际失败日志',async()=>String(await read('verification-log-'+unverified.autoReview.recordId)).includes('rejected'));
   await click('nav-automations');
   await click('automation-overview-tab');
+  await click('automation-overview-attention');
   await wait('总览显示补测后仍待验证',async()=>String(await read('overview-auto-review-'+unverified.runId)).includes('仍待验证'));
   assert.equal(await read('overview-delivery-record-'+unverified.runId+'-open'),undefined);
   await click('automation-entry-task-'+unverified.runId);

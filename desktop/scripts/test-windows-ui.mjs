@@ -51,7 +51,7 @@ async function main() {
   try {
     const bundle = path.join(scratch, 'app');
     await stageApp(bundle);
-    const runElectron = prefix => async script => {
+    const runElectron = (prefix, reopen = false) => async script => {
       const root = path.join(scratch, prefix + randomUUID().replaceAll('-', ''));
       const profile = path.join(root, 'profile');
       await mkdir(root);
@@ -62,10 +62,14 @@ async function main() {
         AGENTDECK_SAMPLE_ROOT: path.join(root, 'samples'),
       };
       delete electronEnv.ELECTRON_RUN_AS_NODE;
-      return spawnSync(electron, [script, '--user-data-dir=' + profile], { ...options, env: electronEnv });
+      const args = [script, '--user-data-dir=' + profile];
+      const result = spawnSync(electron, args, { ...options, env: electronEnv });
+      if (!reopen || result.status !== 0) return result;
+      return spawnSync(electron, [...args, '--agentdeck-overview-reopened'], { ...options, env: electronEnv });
     };
     await runSmoke('smoke-delivery-record-ui.cjs', runElectron('agentdeck-delivery-ui-'));
     await runSmoke('smoke-automation-delivery-record-ui.cjs', runElectron('agentdeck-automation-delivery-ui-'));
+    await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', true));
     await runSmoke('smoke-history-search-ui.cjs', runElectron('agentdeck-search-ui-'));
     await runSmoke('smoke-codex-rate-limits.cjs', runElectron('agentdeck-codex-rate-ui-'));
     await runSmoke('smoke-diff-review.cjs', script => spawnSync(process.execPath, [script], { ...options, env }));

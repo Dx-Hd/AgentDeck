@@ -227,7 +227,7 @@ export default function Automations({automations,roles=[],project='',initialComm
         <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>}
     </div>
     {notice && <div className="automation-error" role="alert">{notice}<button type="button" className="icon-btn" onClick={()=>setNotice('')} aria-label="关闭提示"><Icon name="close" size={14}/></button></div>}
-    {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview report={automations?.overview} api={api} onOpenTask={onOpenThread} onOpenRule={openRule} attentionOnly={attentionOnly}/></div>:
+    {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview key={attentionOnly?'attention':'overview'} report={automations?.overview} api={api} onOpenTask={onOpenThread} onOpenRule={openRule} attentionOnly={attentionOnly}/></div>:
       <div role="tabpanel" id="automation-rules-panel" aria-labelledby="automation-rules-tab">
     {!rules.length?<section className="automation-starters" aria-labelledby="automation-starter-title">
       <h3 id="automation-starter-title">从常用任务开始</h3>
