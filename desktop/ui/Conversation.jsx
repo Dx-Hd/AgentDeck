@@ -188,10 +188,19 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       const verification=run.verifications?.at(-1);
       const selected=hit?.runId===run.id?hit:null;
       const runHit=selected?.scope==='run'?selected:null;
+      const ciRepair=run.source?.kind==='ci-repair';
+      const promptHit=runHit?.valuePath?.at(-1)==='prompt';
+      const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
       return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
         <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
         {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" onClick={()=>onInspect(run.source.runId,run.source.stepId)}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine} 行返工</button></div>}
-        <div className="user-message"><div className="user-meta">{run.source?.kind==='automation'?'规则派发':'你'}<span>{timeText(run.createdAt)}</span></div><div className="user-bubble">{runHit?.valuePath?.at(-1)==='prompt'?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt}</div></div>
+        <div className="user-message">
+          <div className="user-meta">{ciRepair?'GitHub 检查返工':run.source?.kind==='automation'?'规则派发':'你'}<span>{timeText(run.createdAt)}</span></div>
+          <div className="user-bubble">{ciRepair?<details className="text-fold" open={promptHit?true:undefined}>
+            <summary>修复 PR #{run.source.prNumber} 的检查「{run.source.check}」</summary>
+            <pre>{prompt}</pre>
+          </details>:prompt}</div>
+        </div>
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
         <div className="responses">{steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id).map(step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
           <Avatar role={step} small/>

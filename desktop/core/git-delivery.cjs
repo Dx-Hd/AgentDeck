@@ -325,18 +325,37 @@ class GitDelivery {
 
   async pullRequestStatus(input) {
     const context=await this.ghContext(input),pr=await this.findPR(context,input.receipt);
-    const artifacts=[],runs=new Set(pr?.checks.filter(c=>c.state==='SUCCESS' && c.runId).map(c=>c.runId));
+    const runsPath=`repos/${context.repository.slice('github.com/'.length)}/actions/runs`;
+    const candidates=[],runs=new Set(pr?.checks.filter(c=>c.state==='SUCCESS' && c.runId).map(c=>c.runId));
     let artifactError='';
     for(const id of [...runs].slice(0,12)) {
       try {
-        const repo=context.repository.slice('github.com/'.length);
-        const {stdout}=await this.ghCommand(context.root,['api',`repos/${repo}/actions/runs/${id}/artifacts?per_page=100`]);
+        const {stdout}=await this.ghCommand(context.root,['api',`${runsPath}/${id}/artifacts?per_page=100`]);
         for(const item of JSON.parse(clean(stdout)).artifacts || []) {
           if(item.expired || !Number.isSafeInteger(item.id) || item.workflow_run?.head_sha && item.workflow_run.head_sha!==input.receipt.commit) continue;
-          artifacts.push({id:String(item.id),name:String(item.name).slice(0,160),url:`https://${context.repository}/actions/runs/${id}/artifacts/${item.id}`});
+          const name=String(item.name);
+          const artifact={id:String(item.id),name:name.slice(0,160),url:`https://${context.repository}/actions/runs/${id}/artifacts/${item.id}`};
+          candidates.push({runId:id,name,artifact});
         }
       } catch {artifactError='暂时无法读取部分构建产物，可刷新重试。';}
     }
+    const duplicateRuns=new Set([...Map.groupBy(candidates,item=>item.name).values()]
+      .filter(group=>group.length>1)
+      .flatMap(group=>group.map(item=>item.runId)));
+    const events=new Map(await Promise.all([...duplicateRuns].map(async id=>{
+      try {
+        const {stdout}=await this.ghCommand(context.root,['api',`${runsPath}/${id}`]);
+        const run=JSON.parse(clean(stdout));
+        return [id,run?.head_sha===input.receipt.commit?run.event:null];
+      } catch {
+        artifactError ||= '暂时无法确认部分构建产物的来源，可刷新重试。';
+        return [id,null];
+      }
+    })));
+    const pullRequestNames=new Set(candidates.filter(item=>events.get(item.runId)==='pull_request').map(item=>item.name));
+    const artifacts=candidates
+      .filter(item=>events.get(item.runId)!=='push' || !pullRequestNames.has(item.name))
+      .map(item=>item.artifact);
     const failure=pr?.state==='OPEN' && pr.checks.some(c=>c.jobId===input.receipt.failure?.jobId && ['FAILURE','TIMED_OUT','ACTION_REQUIRED'].includes(c.state))?input.receipt.failure:null;
     return {...input.receipt,pr,prCheckedAt:Date.now(),failure,artifacts,artifactError};
   }
