@@ -140,7 +140,7 @@ async function run(def,{role,project,prompt,sessionId,signal,onUpdate=()=>{},sch
   const result=await request(def,'run',{project:root,prompt,role:{id:role.id,name:role.name},access:role.access,
     model:role.model || '',effort:role.effort || '',sessionId:sessionId || '',outputSchema:schema ?? null},root,signal,onLifecycle);
   if (result.access!==role.access) throw new Error('CLI 未确认本轮要求的文件权限。');
-  if (!validText(result.model,120) || typeof result.text!=='string' || !result.text.trim()) throw new Error('CLI 未提供已使用的模型或有效正文。');
+  if (!validText(result.model,120) || typeof result.text!=='string') throw new Error('CLI 未提供已使用的模型或有效正文。');
   if (role.model && result.model!==role.model) throw new Error('CLI 回报的模型与所选模型不符。');
   if (result.effort && !effortId(result.effort)) throw new Error('CLI 回报的思考强度无效。');
   if (role.effort && result.effort!==role.effort) throw new Error('CLI 回报的思考强度与所选档位不符。');
@@ -149,6 +149,10 @@ async function run(def,{role,project,prompt,sessionId,signal,onUpdate=()=>{},sch
       result.files.some(f=>!validText(f,2048) || path.isAbsolute(f) || f.split(/[\\/]/).includes('..')))) throw new Error('CLI 改动文件清单须使用项目内相对路径。');
   if (result.diff!==undefined && typeof result.diff!=='string') throw new Error('CLI 回报的文件差异无效。');
   if (role.access==='read' && (result.files?.length || result.diff)) throw new Error('CLI 在只读任务中回报了文件改动。');
+  if (!result.text.trim()) {
+    onUpdate({model:result.model,effort:result.effort,sessionId:result.sessionId});
+    throw new Error('工具没有返回有效正文。');
+  }
   return {text:result.text,model:result.model,effort:result.effort || '',sessionId:result.sessionId || '',
     contextUsage:measuredUsage(result.contextUsage),canCompact:false,files:result.files || [],diff:result.diff || ''};
 }

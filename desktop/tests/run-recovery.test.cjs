@@ -43,6 +43,183 @@ function gate() {
   return {promise,resolve};
 }
 
+const codexEmpty='Codex 已结束，但未返回最终答复。';
+const agyEmpty='Antigravity 已结束，但未返回文本答复。';
+
+async function configureReviewFallback(f,reviewFallback=fallback) {
+  return f.engine.saveProjectTeam(f.first,{roleIds:['developer','reviewer','designer'],reviewFallback});
+}
+
+for(const delegated of [false,true]) {
+  test('project fallback reuses the original read-only review position: '+(delegated?'delegation work':'explicit review'),async t=>{
+    const calls=[],checkpoints={};
+    const primary=delegated?'antigravity':'codex',primaryError=delegated?agyEmpty:codexEmpty;
+    const backup=delegated?{...fallback,provider:'codex'}:fallback;
+    const f=await fixture(t,async call=>{
+      calls.push([call.role.id,call.role.access,call.role.provider,call.sessionId]);
+      if(call.role.id==='developer' && call.role.access==='write') {
+        await fs.writeFile(path.join(call.project,'receipt.md'),'verified');
+        const {protocol,stepId}=call.schema.properties;
+        return {text:JSON.stringify({protocol:protocol.enum[0],stepId:stepId.enum[0],action:delegated?'delegate':'review',
+          targetRoleId:'reviewer',goal:'独立读取 receipt.md 并核对内容。',reply:'WRITER-DELIVERY'}),sessionId:'writer-session'};
+      }
+      if(call.role.id==='reviewer') {
+        if(call.role.provider===primary) {
+          call.onUpdate({sessionId:'failed-review',model:'actual-primary',text:'已开始核对'});
+          throw new Error(primaryError);
+        }
+        assert.equal(call.role.model,'backup');
+        assert.equal(call.role.effort,'low');
+        assert.equal(call.role.access,'read');
+        assert.equal(call.sessionId,undefined);
+        assert.match(call.prompt,/WRITER-DELIVERY/);
+        assert.match(call.prompt,/receipt\.md/);
+        assert.equal(await fs.readFile(path.join(call.project,'receipt.md'),'utf8'),'verified');
+        if(delegated) return {text:' \n ',model:'backup'};
+        return {text:JSON.stringify({verdict:'pass',summary:'备用审查通过',checks:['已读取交付文件']}),sessionId:'backup-session'};
+      }
+      assert.match(call.prompt,/备用审查通过/);
+      return {text:'已完成验收'};
+    });
+    await configureReviewFallback(f,backup);
+    f.engine.onChange=()=>{
+      const event=[...f.store.threads.values()][0]?.runs[0].recovery?.events[0];
+      if(delegated || !event || !['reserved','running'].includes(event.status) || checkpoints[event.status]) return;
+      checkpoints[event.status]=path.join(f.root,event.status+'.sqlite');
+      f.store.db.prepare('VACUUM INTO ?').run(checkpoints[event.status]);
+    };
+    const ids=await f.engine.send({text:'@开发工程师 请写入 receipt.md 并交给审查员独立核对。',modelOverrides:{reviewer:{provider:primary}}});
+    const run=await settle(f.engine,ids), [write,review,continuation]=run.steps;
+    assert.equal(run.state,delegated?'failed':'completed',run.error);
+    assert.deepEqual(calls,[
+      ['developer','write','codex',undefined],['reviewer','read',primary,undefined],['reviewer','read',backup.provider,undefined],
+      ...(!delegated?[['developer','read','codex',undefined]]:[]),
+    ]);
+    assert.deepEqual([write.state,write.attempt,write.files],['completed',1,['receipt.md']]);
+    assert.equal(review.kind,delegated?'work':'review');
+    assert.deepEqual(review.dependsOn,[write.id]);
+    assert.deepEqual(continuation.dependsOn,[review.id]);
+    assert.equal(review.attempt,2);
+    assert.equal(review.attemptHistory.length,1);
+    const [original]=review.attemptHistory;
+    assert.deepEqual([original.state,original.error,original.sessionId,original.model],['failed',primaryError,'failed-review','actual-primary']);
+    assert.equal(original.failure.kind,'empty');
+    assert.equal(original.rawOutput,'已开始核对');
+    assert.equal(run.recovery.scope,'project-review');
+    assert.equal(run.recovery.used,1);
+    assert.equal(run.recovery.events.length,1);
+    const [event]=run.recovery.events;
+    assert.deepEqual([event.stepId,event.reason,event.status,event.to],[review.id,'empty',delegated?'failed':'completed',backup]);
+    if(delegated) {
+      assert.equal(review.error,'工具没有返回有效正文。');
+      assert.equal(continuation.state,'queued');
+    } else {
+      assert.equal(review.sessionId,'backup-session');
+    }
+
+    for(const [status,file] of Object.entries(checkpoints)) {
+      const store=new Store(file),resumedCalls=[];
+      const engine=new Engine(store,{listModels:async()=>catalog,runStep:async call=>{
+        resumedCalls.push([call.role.id,call.role.provider,call.role.access,call.sessionId]);
+        if(call.role.id==='reviewer') {
+          assert.match(call.prompt,/WRITER-DELIVERY/);
+          return {text:JSON.stringify({verdict:'pass',summary:'重启后验收通过',checks:[]})};
+        }
+        return {text:'已完成验收'};
+      }});
+      try {
+        assert.deepEqual(store.projectTeam(f.first).reviewFallback,fallback);
+        assert.equal(engine.recoverAutomationRuns(),status==='reserved'?1:0);
+        assert.equal(engine.recoverAutomationRuns(),0);
+        const resumed=await settle(engine,ids);
+        assert.equal(resumed.recovery.events.length,1);
+        if(status==='reserved') {
+          assert.equal(resumed.state,'completed',resumed.error);
+          assert.deepEqual(resumedCalls,[['reviewer','antigravity','read',undefined],['developer','codex','read',undefined]]);
+        } else {
+          assert.equal(resumed.state,'interrupted');
+          assert.equal(resumed.recovery.events[0].status,'interrupted');
+          assert.deepEqual(resumedCalls,[]);
+        }
+      } finally {await engine.stop();store.close();}
+    }
+    if(!delegated) assert.deepEqual(Object.keys(checkpoints),['reserved','running']);
+  });
+}
+
+test('project review fallback stays idle for ineligible failures and an automation with its own policy',async t=>{
+  let failure=codexEmpty;
+  const calls=[];
+  const f=await fixture(t,async call=>{
+    calls.push([call.role.id,call.role.provider]);
+    throw new Error(failure);
+  });
+  const send=role=>f.engine.send({text:'@'+role+' 请完成此项任务。'});
+  let run=await settle(f.engine,await send('审查员'));
+  assert.equal(run.recovery,undefined);
+  assert.deepEqual(calls.splice(0),[['reviewer','codex']]);
+  await configureReviewFallback(f,{provider:'codex',model:'backup',effort:'low'});
+  run=await settle(f.engine,await send('审查员'));
+  assert.equal(run.recovery,undefined);
+  assert.deepEqual(calls.splice(0),[['reviewer','codex']]);
+  await configureReviewFallback(f);
+  for(const [role,id,error] of [
+    ['开发工程师','developer',codexEmpty],
+    ['审查员','reviewer','ECONNRESET socket disconnected'],
+    ['审查员','reviewer','请求超时'],
+    ['审查员','reviewer','EACCES permission denied'],
+    ['审查员','reviewer','前序任务说：'+codexEmpty],
+  ]) {
+    failure=error;
+    run=await settle(f.engine,await send(role));
+    assert.equal(run.state,'failed');
+    assert.equal(run.recovery,undefined);
+    assert.deepEqual(calls.splice(0),[[id,'codex']]);
+  }
+  failure=codexEmpty;
+  run=await settle(f.engine,await sendRule(f,policy()));
+  assert.equal(run.recovery.used,0);
+  assert.deepEqual(calls.splice(0),[['reviewer','codex']]);
+  f.store.set('cliAdaptersV1',[{id:'write-only',access:['write']}]);
+  await assert.rejects(configureReviewFallback(f,{provider:'write-only',model:'backup'}),/文件权限/);
+  await assert.rejects(configureReviewFallback(f,{provider:'antigravity',model:''}),/备用审查模型/);
+  await configureReviewFallback(f,null);
+  assert.equal(f.store.projectTeam(f.first).reviewFallback,undefined);
+});
+
+test('nonempty review rejections do not trigger project fallback and revoking a reservation prevents dispatch',async t=>{
+  let empty=false;
+  const calls=[];
+  const f=await fixture(t,async call=>{
+    calls.push([call.role.id,call.role.provider]);
+    if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'执行',tasks:[
+      {key:'writer',role:'developer',goal:'准备文件',after:[]},{key:'review',role:'reviewer',goal:'核对输出',after:['writer']},
+    ]})};
+    if(call.role.id==='developer') return {text:'写作完成'};
+    if(empty) throw new Error(codexEmpty);
+    return {text:JSON.stringify({verdict:'unverified',summary:codexEmpty,checks:[]})};
+  });
+  await configureReviewFallback(f);
+  const send=()=>f.engine.send({text:'请分工准备文件并交给审查员核对。'});
+  let run=await settle(f.engine,await send());
+  assert.equal(run.state,'failed');
+  assert.equal(run.steps.find(step=>step.kind==='review').verdict,'unverified');
+  assert.equal(run.recovery,undefined);
+  const original=[['manager','codex'],['developer','codex'],['reviewer','codex']];
+  assert.deepEqual(calls.splice(0),original);
+  empty=true;
+  f.engine.onChange=()=>{
+    if([...f.store.threads.values()].some(thread=>thread.runs.at(-1)?.recovery?.events[0]?.status==='reserved')) {
+      f.store.saveProjectTeam(f.first,{roleIds:['developer'],reviewFallback:fallback});
+    }
+  };
+  run=await settle(f.engine,await send());
+  assert.equal(run.state,'failed');
+  assert.equal(run.recovery.events[0].status,'cancelled');
+  assert.equal(run.recovery.lastStop.reason,'permission');
+  assert.deepEqual(calls,original);
+});
+
 test('fixed-workflow automation switches only the failed writer and gives the replacement fresh upstream, partial files and a fresh native session',async t=>{
   const calls=[];
   const f=await fixture(t,async call=>{

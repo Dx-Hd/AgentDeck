@@ -222,6 +222,11 @@ class Store {
     this.assertProviderAccess(profile.provider,role.access);
     return profile;
   }
+  checkedReviewFallback(choice) {
+    const profile=this.checkedTeamProfile({access:'read'},choice);
+    if (!profile.model) throw new Error('请选择明确的备用审查模型。');
+    return profile;
+  }
   readProjectTeam(saved) {
     if (!plainRecord(saved) || !Array.isArray(saved.roleIds)) return null;
     const members=new Set(['manager',...saved.roleIds]);
@@ -232,8 +237,13 @@ class Store {
       try { profiles.push([role.id,this.checkedTeamProfile(role,choices[role.id])]); }
       catch { /* A removed provider or changed role returns to the current global profile. */ }
     }
-    return {roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
+    const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
       ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{})};
+    if (saved.reviewFallback) {
+      try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
+      catch { /* A removed provider or one without read access cannot serve as a fallback. */ }
+    }
+    return team;
   }
   projectTeam(project) {
     const key=projectKey(project),records=this.settings.get(projectTeamsKey);
@@ -264,7 +274,7 @@ class Store {
       this.set(projectTeamsKey,records);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','reviewFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -281,6 +291,7 @@ class Store {
     if(requiredTest!=='' && !isRequiredTestId(requiredTest)) throw new Error('请选择本项目清单中的必跑测试。');
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles,
       ...(requiredTest?{requiredTest}:{})};
+    if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
     this.set(projectTeamsKey,{...records,[key]:team});
     return structuredClone(team);
   }

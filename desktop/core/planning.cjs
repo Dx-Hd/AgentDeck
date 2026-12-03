@@ -87,7 +87,8 @@ function retryContext(step,run) {
   const previous=step.attemptHistory?.at(-1);
   const parts=[];
   if(run?.recovery?.events.some(event=>event.stepId===step.id && event.attempt===step.attempt)) {
-    parts.push('这是自动化的限次重试。上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
+    const reason=run.recovery.scope==='project-review'?'本次由项目的备用模型接手续做审查。':'这是自动化的限次重试。';
+    parts.push(reason+'上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
   }
   if(previous) parts.push(`上次由 ${previous.provider}（${previous.model || 'CLI 默认'}）执行到中断处。`);
   if(step.lastError) parts.push('上次未完成的原因：'+bounded(step.lastError,900));

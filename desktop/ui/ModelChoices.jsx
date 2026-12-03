@@ -83,12 +83,12 @@ export function modelName(entry=idle,id) {
   return active?.label || active?.id || id || entry.defaultModel || 'CLI 默认';
 }
 
-export function ModelField({entry=idle,current,configured=[],onChange,onRetry,testId,label='模型'}) {
+export function ModelField({entry=idle,current,configured=[],onChange,onRetry,testId,label='模型',requireExplicit=false}) {
   const missing=[...new Set([...configured,current])].filter(id=>id && !entry.models.some(m=>m.id===id));
   return <div className="model-field">
     <label className="field">{label}
       <select value={current || ''} onChange={e=>onChange(e.target.value)} data-testid={testId}>
-        <option value="">{entry.defaultModel?'CLI 默认（'+modelName(entry,'')+'）':'CLI 默认'}</option>
+        <option value="" disabled={requireExplicit}>{requireExplicit?'请选择模型':entry.defaultModel?'CLI 默认（'+modelName(entry,'')+'）':'CLI 默认'}</option>
         {entry.models.map(m=><option key={m.id} value={m.id} title={m.id}>{m.label && m.label.toLowerCase()!==m.id.toLowerCase()?m.label+' · '+m.id:m.label || m.id}</option>)}
         {missing.map(id=><option key={id} value={id}>{id}（已配置）</option>)}
       </select>

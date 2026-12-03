@@ -915,7 +915,7 @@ class Engine {
         seen.add(s.roleId);return true;
       }).slice(0,3);
       await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project)));
-      if(run.recovery) {
+      if(run.recovery || group.some(step=>step.failure?.recoverableKind==='empty')) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
@@ -1034,7 +1034,7 @@ class Engine {
     if(step.branchAcceptance) {delete step.branchProviderAttempt;delete step.branchCheckPending;}
     const previousDiff=step.diff || '', previousFiles=step.files || [];
     this.save(thread);
-    let baseline,inProviderCall=false;
+    let baseline,inProviderCall=false,emptyReceipt=false;
     try {
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
@@ -1074,7 +1074,11 @@ class Engine {
           this.stream(thread,run,step);
         }
       };
-      recovery.startReserved(this,thread,run,step,signal);
+      const reserved=recovery.eventFor(run,step);
+      if(reserved?.status==='reserved') {
+        const modelAvailable=!reserved.resumedAt || await recovery.recheckReservedModel(this,thread,run,step,signal);
+        recovery.startReserved(this,thread,run,step,signal,modelAvailable);
+      }
       signal.throwIfAborted();
       inProviderCall=true;
       const operation=this.adapters.runStep(options);
@@ -1085,12 +1089,14 @@ class Engine {
       const response=await operation;
       inProviderCall=false;
       if(signal.aborted) throw new Error('已停止。');
-      if(!response?.text?.trim()) throw new Error('工具没有返回有效正文。');
-      recordSupplementSubmission();
+      if(typeof response?.text!=='string') throw new Error('工具没有返回有效正文。');
       step.sessionId=response.sessionId || step.sessionId;
       observeContext(thread,run,step,response);
       step.model=response.model || step.model;
       if(response.effort!==undefined) step.effort=response.effort;
+      emptyReceipt=!response.text.trim();
+      if(emptyReceipt) throw new Error('工具没有返回有效正文。');
+      recordSupplementSubmission();
       step.files=Array.from(new Set([...step.files,...(response.files || [])])).slice(0,160);
       if(response.diff) step.diff=P.bounded(response.diff,75000);
       step.output=P.bounded(response.text,160000);step.detail='已收到工具的完成回执';
@@ -1120,7 +1126,10 @@ class Engine {
       step.state=signal.aborted?'cancelled':'failed';step.error=signal.aborted?'已停止。':errorText(err);
       if(!signal.aborted) {
         step.failure=providerFailure(err);
-        if(inProviderCall && run.recovery) {
+        if(step.failure.kind==='empty' && (emptyReceipt || inProviderCall && err.name!=='AbortError' && err.code!=='ABORT_ERR')) {
+          step.failure.recoverableKind='empty';
+          step.rawOutput ||= control.partialText || '';
+        } else if(inProviderCall && run.recovery && run.recovery.scope!=='project-review') {
           const kind=recovery.recoverableFailure(err,step.failure.kind);
           if(kind) step.failure.recoverableKind=kind;
         }

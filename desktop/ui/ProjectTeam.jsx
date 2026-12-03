@@ -11,11 +11,16 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   const [selected,setSelected]=useState(()=>team?.roleIds || roles.filter(role=>role.enabled!==false).map(role=>role.id));
   const [profiles,setProfiles]=useState(()=>team?.profiles || {});
   const [requiredTest,setRequiredTest]=useState(()=>team?.requiredTest || '');
+  const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
-  useVisibleCatalogs(catalogs,selected.map(id=>profiles[id]?.provider).filter(Boolean));
+  const fallbackTools=catalogs.providers.filter(tool=>tool.available && (!tool.access || tool.access.includes('read')));
+  const fallbackProvider=reviewFallback?.provider || '';
+  const fallbackTool=fallbackTools.find(tool=>tool.id===fallbackProvider);
+  const fallbackCatalog=catalogs.entries[fallbackProvider];
+  useVisibleCatalogs(catalogs,[...selected.map(id=>profiles[id]?.provider),fallbackTool?.id].filter(Boolean));
 
   useEffect(()=>{
     if(!fetchVerification) return;
@@ -49,9 +54,15 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
     setBusy(true);
     setError('');
     try {
+      if(!reset && reviewFallback && reviewFallback!==team?.reviewFallback) {
+        const model=fallbackCatalog?.models.find(item=>item.id===reviewFallback.model);
+        if(!fallbackTool || fallbackCatalog?.status!=='ready' || !model || (reviewFallback.effort && !model.efforts?.includes(reviewFallback.effort))) {
+          throw new Error('请从已连接的工具中选择可用的备用审查模型。');
+        }
+      }
       const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
-      const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{})};
+      const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),...(reviewFallback?{reviewFallback}:{})};
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
@@ -59,7 +70,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={busy} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.reviewFallback?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={busy} onClick={onClose}>取消</button>
     <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
@@ -89,6 +100,26 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
         </div>}
       </section>;
     })}</div>
+    <section className="team-test">
+      <label className="field">备用审查工具
+        <select value={fallbackProvider} disabled={busy} data-testid="project-team-review-fallback-provider" onChange={event=>{
+          const provider=event.target.value;
+          setReviewFallback(provider?{provider,model:'',effort:''}:null);
+        }}>
+          <option value="">关闭</option>
+          {fallbackProvider && !fallbackTool && <option value={fallbackProvider} disabled>{providerName(fallbackProvider)} · 当前不可用</option>}
+          {fallbackTools.map(tool=><option key={tool.id} value={tool.id}>{providerName(tool.id)}</option>)}
+        </select>
+      </label>
+      {fallbackTool && <div className="team-role-model">
+        <ModelField entry={fallbackCatalog} current={reviewFallback.model} requireExplicit label="备用模型"
+          onChange={model=>setReviewFallback({...reviewFallback,model,effort:''})} onRetry={()=>catalogs.load(fallbackProvider,true)}
+          testId="project-team-review-fallback-model"/>
+        <EffortField entry={fallbackCatalog} model={reviewFallback.model} value={reviewFallback.effort}
+          onChange={effort=>setReviewFallback({...reviewFallback,effort})} testId="project-team-review-fallback-effort"/>
+      </div>}
+      <p>只读审查结束却没有答复时，备用模型在原步骤接手，每轮最多一次。</p>
+    </section>
     {fetchVerification && <section className="team-test">
       <label className="field">结项前必跑测试
         <select value={requiredTest} disabled={busy || !verification} data-testid="project-team-required-test" onChange={event=>setRequiredTest(event.target.value)}>

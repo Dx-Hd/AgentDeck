@@ -1,6 +1,6 @@
 'use strict';
 
-const {requestedProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
+const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 
 function initialRecovery(source) {
   const limit=source?.recoveryPolicy?.maxRetries;
@@ -26,7 +26,7 @@ function note(run,step,reason,detail) {
 }
 
 function paused(engine,run) {
-  return Boolean(engine.isAutomationPaused?.(run.source.id));
+  return run.source?.kind==='automation' && Boolean(engine.isAutomationPaused?.(run.source.id));
 }
 
 function rolePermitted(engine,step) {
@@ -43,8 +43,14 @@ function toolPermitted(engine,id,access) {
   return true;
 }
 
-async function fallbackFor(engine,thread,run,step,signal) {
-  const input=run.source.recoveryPolicy.fallback;
+async function availableModel(engine,thread,choice,signal) {
+  // A catalogue/adapter handshake does not send a model task or open a login flow.
+  const catalog=await engine.adapters.listModels({provider:choice.provider,project:thread.project,overrides:engine.overrides,signal});
+  const model=catalog?.models?.find(item=>item.id===(choice.model || catalog.defaultModel));
+  return model && (!choice.effort || model.efforts?.includes(choice.effort))?{model,defaultModel:catalog.defaultModel}:null;
+}
+
+async function fallbackFor(engine,thread,step,input,signal) {
   if(!input) return null;
   try {
     const choice=retryChoice(step,input,id=>engine.store.hasProvider(id));
@@ -52,12 +58,10 @@ async function fallbackFor(engine,thread,run,step,signal) {
     const current=requestedProfile(step);
     if(step.failure?.recoverableKind==='verification' && current.provider===choice.provider) return null;
     if(current.provider===choice.provider && current.model===choice.model) return null;
-    // A catalogue/adapter handshake does not send a model task or open a login flow.
-    const catalog=await engine.adapters.listModels({provider:choice.provider,project:thread.project,overrides:engine.overrides,signal});
-    const model=catalog?.models?.find(item=>item.id===(choice.model || catalog.defaultModel));
-    if(!model || (choice.effort && !model.efforts?.includes(choice.effort))) return null;
-    const currentModel=step.model || current.model || catalog.defaultModel;
-    if(current.provider===choice.provider && model.id===currentModel) return null;
+    const available=await availableModel(engine,thread,choice,signal);
+    if(!available) return null;
+    const currentModel=step.model || current.model || available.defaultModel;
+    if(current.provider===choice.provider && available.model.id===currentModel) return null;
     return choice;
   } catch {return null;}
 }
@@ -68,17 +72,19 @@ function observedProfile(step) {
 }
 
 async function reserveRetry(engine,thread,run,step,signal) {
+  const reason=step.failure?.recoverableKind;
+  if(signal.aborted || engine.closing || !reason || step.state!=='failed') return false;
   const budget=run.recovery;
-  if(!budget || signal.aborted || engine.closing || !step.failure?.recoverableKind || step.state!=='failed') return false;
-  const reason=step.failure.recoverableKind;
+  if(!budget) return reserveProjectReview(engine,thread,run,step,reason,signal);
+  if(budget.scope==='project-review' || reason==='empty') return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
   if(!rolePermitted(engine,step)) return note(run,step,'permission','原职位已停用、移除或不再具有本步骤的权限。');
   if(Math.max(budget.used,budget.events.length)>=budget.maxRetries) return note(run,step,'budget','本轮自动重试次数已用完。');
-  const current=requestedProfile(step),from=observedProfile(step);
+  const current=requestedProfile(step);
   const prior=budget.events.findLast(event=>event.stepId===step.id && event.attempt===step.attempt);
   const sameAvailable=toolPermitted(engine,current.provider,step.access);
   let replacement=null;
-  if(reason!=='network' || !sameAvailable || prior?.reason==='network') replacement=await fallbackFor(engine,thread,run,step,signal);
+  if(reason!=='network' || !sameAvailable || prior?.reason==='network') replacement=await fallbackFor(engine,thread,step,run.source.recoveryPolicy.fallback,signal);
   if(signal.aborted || engine.closing) return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
   if(!rolePermitted(engine,step)) return note(run,step,'permission','原职位已停用、移除或不再具有本步骤的权限。');
@@ -86,6 +92,32 @@ async function reserveRetry(engine,thread,run,step,signal) {
   if(!replacement && (reason!=='network' || !toolPermitted(engine,current.provider,step.access))) {
     return note(run,step,'no-fallback','没有已选择且可用的其他工具或模型能以本步骤原权限继续。');
   }
+  return reserve(engine,thread,run,step,replacement,reason);
+}
+
+function projectReviewChoice(engine,thread,step) {
+  if(step.access!=='read' || (step.kind!=='review' && step.roleId!=='reviewer')) return null;
+  const team=engine.store.projectTeam(thread.project);
+  return team?.roleIds.includes(step.roleId) && rolePermitted(engine,step)?team.reviewFallback:null;
+}
+
+async function reserveProjectReview(engine,thread,run,step,reason,signal) {
+  if(reason!=='empty' || run.parallel || paused(engine,run)) return false;
+  const input=projectReviewChoice(engine,thread,step);
+  const replacement=await fallbackFor(engine,thread,step,input,signal);
+  if(!replacement || signal.aborted || engine.closing || paused(engine,run) || run.recovery ||
+      !projectReviewPermitted(engine,thread,step,replacement)) return false;
+  run.recovery={scope:'project-review',maxRetries:1,used:0,events:[]};
+  return reserve(engine,thread,run,step,replacement,reason);
+}
+
+function projectReviewPermitted(engine,thread,step,choice) {
+  const current=projectReviewChoice(engine,thread,step);
+  return current && sameProfile(current,choice) && toolPermitted(engine,choice.provider,step.access);
+}
+
+function reserve(engine,thread,run,step,replacement,reason) {
+  const budget=run.recovery,from=observedProfile(step);
   requeueStep(step,replacement);
   const event={at:Date.now(),stepId:step.id,roleName:step.roleName,attempt:step.attempt,from,to:requestedProfile(step),reason,status:'reserved'};
   budget.events.push(event);budget.used=budget.events.length;delete budget.lastStop;
@@ -94,13 +126,24 @@ async function reserveRetry(engine,thread,run,step,signal) {
   return true;
 }
 
-function startReserved(engine,thread,run,step,signal) {
+async function recheckReservedModel(engine,thread,run,step,signal) {
+  const event=eventFor(run,step);
+  if(signal.aborted || engine.closing || paused(engine,run) ||
+      !projectReviewPermitted(engine,thread,step,event.to)) return false;
+  try {return Boolean(await availableModel(engine,thread,event.to,signal));}
+  catch {return false;}
+}
+
+function startReserved(engine,thread,run,step,signal,modelAvailable=true) {
   const event=eventFor(run,step);
   if(!event || event.status!=='reserved') return;
+  const projectReview=run.recovery.scope==='project-review';
   if(signal.aborted || engine.closing) throw new Error('自动重试已停止。');
-  if(paused(engine,run) || !rolePermitted(engine,step) || !toolPermitted(engine,step.provider,step.access)) {
+  if(paused(engine,run) || !rolePermitted(engine,step) || !toolPermitted(engine,step.provider,step.access) ||
+      (projectReview && (!modelAvailable || !projectReviewPermitted(engine,thread,step,event.to)))) {
     const stopped=paused(engine,run);
-    const detail=stopped?'自动化已暂停或删除，未发出这次请求。':'职位或 CLI 的可用权限已变化，未发出这次请求。';
+    const detail=stopped?'自动化已暂停或删除，未发出这次请求。':projectReview?
+      '备用审查设置、模型可用性或职位权限已变化，未发出这次请求。':'职位或 CLI 的可用权限已变化，未发出这次请求。';
     note(run,step,stopped?'paused':'permission',detail);
     event.status='cancelled';event.finishedAt=Date.now();
     throw new Error(detail);
@@ -121,7 +164,8 @@ function finishEvent(run,step) {
 function recoverReservations(engine) {
   let enqueued=0;
   for(const thread of engine.store.threads.values()) for(const run of thread.runs) {
-    if(!run.recovery || run.source?.kind!=='automation' || engine.active.has(run.id) || engine.pending.some(item=>item.run.id===run.id)) continue;
+    const projectReview=run.recovery?.scope==='project-review';
+    if(!run.recovery || (!projectReview && run.source?.kind!=='automation') || engine.active.has(run.id) || engine.pending.some(item=>item.run.id===run.id)) continue;
     let changed=false,resume=false;
     for(const event of run.recovery.events) {
       if(!['reserved','running'].includes(event.status)) continue;
@@ -130,8 +174,11 @@ function recoverReservations(engine) {
       if(step && ['completed','failed','cancelled'].includes(step.state)) {finishEvent(run,step);continue;}
       const safe=step && event.status==='reserved' && !event.startedAt && ['queued','interrupted','running'].includes(step.state) &&
         ['queued','interrupted','running'].includes(run.state) && thread.runs.at(-1)===run && !engine.closing && !paused(engine,run) &&
-        rolePermitted(engine,step) && toolPermitted(engine,step.provider,step.access);
+        rolePermitted(engine,step) && toolPermitted(engine,step.provider,step.access) &&
+        (!projectReview || (projectReviewPermitted(engine,thread,step,event.to) &&
+          step.dependsOn.every(id=>run.steps.some(other=>other.id===id && other.state==='completed'))));
       if(safe) {
+        if(projectReview) event.resumedAt=Date.now();
         Object.assign(step,{state:'queued',startedAt:undefined,finishedAt:undefined,error:'',detail:'继续上次已预留的重试'});
         resume=true;continue;
       }
@@ -148,4 +195,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,reserveRetry,startReserved,finishEvent,recoverReservations,eventFor};
+module.exports={initialRecovery,recoverableFailure,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};

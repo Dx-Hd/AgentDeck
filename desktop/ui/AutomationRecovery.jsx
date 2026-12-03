@@ -62,7 +62,7 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
   const max=recovery?.maxRetries || policy?.maxRetries;
   if(!used && !events.length && !max && !recovery?.lastStop) return null;
   return <details className="automation-recovery-log" data-testid={testId}><summary><Icon name="retry" size={12}/>
-    自动恢复 {used}{max?' / '+max:''} 次</summary>
+    {recovery?.scope==='project-review'?'备用审查':'自动恢复'} {used}{max?' / '+max:''} 次</summary>
     {recovery?.lastStop?.detail && <p>{recovery.lastStop.detail}</p>}
     {recovery?.manualContinuationAt && <p>随后已手动继续 · {stamp(recovery.manualContinuationAt)}</p>}
     {!events.length?(!recovery?.lastStop?.detail && <p>本轮没有自动重试记录。</p>):<ol>{events.map((event,index)=>{

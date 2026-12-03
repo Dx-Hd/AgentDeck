@@ -26,6 +26,9 @@ function providerFailure(error) {
   if(message==='Antigravity 已结束，但未返回文本答复。') {
     return {kind:'empty',title:'Antigravity 未返回正文',hint:'可以重试当前步骤，也可以换模型继续。'};
   }
+  if(message==='Codex 已结束，但未返回最终答复。' || message==='工具没有返回有效正文。') {
+    return {kind:'empty',title:'工具未返回最终答复',hint:'可以重试当前步骤，也可以换模型继续。'};
+  }
   return {kind:'other',title:'请求未完成',hint:'展开服务返回的信息核对原因，处理后可重新实测或重试当前步骤。'};
 }
 
