@@ -8,7 +8,7 @@ import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
-import {collaborationView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
+import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -227,15 +227,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
     {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
       const steps=run.steps || [];
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
-      const verification=run.verifications?.findLast(record=>record?.state);
-      const browser=run.verifications?.findLast(record=>record?.kind==='browser');
-      const test=run.verifications?.findLast(record=>record?.kind==='test');
+      const {collaboration,finalReply,saveableReply,browser,test,verification}=finalDeliveryView(run);
       const selected=hit?.runId===run.id?hit:null;
       const runHit=selected?.scope==='run'?selected:null;
       const ciRepair=run.source?.kind==='ci-repair';
       const promptHit=runHit?.valuePath?.at(-1)==='prompt';
       const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
-      const collaboration=collaborationView(run,steps,browser,test,verification);
       const {running,result,issues,failedDelivery,attentionChecks}=collaboration || {};
       const verificationReview=run===thread.runs.at(-1) && run.state!=='cancelled' &&
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
@@ -246,7 +243,6 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         return !latest || record.finishedAt>=latest.finishedAt?record:latest;
       },null);
       const replies=steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id);
-      const finalReply=!result && run.state==='completed' && replies.findLast(step=>step.state==='completed' && step.output?.trim());
       const process=collaboration?replies.filter(step=>step!==result && !issues?.includes(step) && !running?.includes(step)):[];
       const runError=(runHit?.field==='error' || run.error && !failedDelivery &&
         run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
@@ -266,10 +262,16 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {label}{verificationStatus[record?.state] || ''}</button>;
       const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
       const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
+      const saveDelivery=onSaveDelivery && saveableReply?.id && <button type="button" className="workflow-capture" disabled={pending}
+        data-testid={'save-delivery-'+run.id}
+        onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
+        <Icon name="file" size={13}/>保存交付记录</button>;
       const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
           <Avatar role={step} small/>
           <div className="response-content">
-            <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button></div>
+            <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
+              {!result && step===saveableReply && saveDelivery}
+            </div>
             <Delivery step={step} run={run} onInspect={onInspect}/>
             <VisibleReply step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
@@ -307,10 +309,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             <h3>最终交付</h3>
             {gitInHeading && gitEntry}
             {finalChecks.map(archivedVerification)}
-            {onSaveDelivery && result.id && <button type="button" className="workflow-capture" disabled={pending}
-              data-testid={'save-delivery-'+run.id}
-              onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:result.id,attempt:result.attempt || 1})}>
-              <Icon name="file" size={13}/>保存交付记录</button>}
+            {saveDelivery}
           </div>
           <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
           {reply(result)}

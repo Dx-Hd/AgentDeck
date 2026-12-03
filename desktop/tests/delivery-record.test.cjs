@@ -38,6 +38,9 @@ const first={
 const second={id:'new',prompt:'第二轮',state:'completed',finishedAt:completedAt+100,
   steps:[{id:'new-work',roleId:'writer',state:'completed',output:'自称全部通过',files:['无证据.md']},
     {id:'new-final',roleId:'manager',kind:'summary',state:'completed',output:'第二轮原话'}]};
+const directReply='  开发工程师直接回复 🧭\r\n\r\n- 保留原话  \r\n';
+const direct={id:'direct',prompt:'单职位旧轮',state:'completed',finishedAt:completedAt-1000,
+  steps:[{id:'direct-work',kind:'work',roleName:'开发工程师',state:'completed',output:directReply}]};
 const ref={threadId:'conversation',runId:'old',stepId:'summary',attempt:1};
 
 async function fixture(t) {
@@ -50,7 +53,7 @@ async function fixture(t) {
   });
   const database=path.join(root,'workspace.sqlite');
   const store=new Store(database);
-  const thread={id:ref.threadId,title:'对话标题',project:root,createdAt:completedAt-1000,updatedAt:completedAt+100,runs:[first,second]};
+  const thread={id:ref.threadId,title:'对话标题',project:root,createdAt:completedAt-1000,updatedAt:completedAt+100,runs:[first,direct,second]};
   store.save(thread);
   store.close();
   archive=new Store(database);
@@ -89,6 +92,39 @@ test('没有证据时只写任务、完成时间和最终回复',async t=>{
   const saved=await saveDeliveryRecord(archive,{...ref,runId:'new',stepId:'new-final'},async()=>({filePath:output}));
   assert.equal(saved,true);
   assert.equal(await fs.readFile(output,'utf8'),'# 第二轮\n\n完成时间 · 2026-12-03T09:00:00.100Z\n\n## 最终回复原文\n\n第二轮原话');
+});
+
+test('保存单职位旧轮的归档原话，兼容缺少尝试号和交付凭据的记录',async t=>{
+  const {root,archive}=await fixture(t);
+  const output=path.join(root,'单职位.md');
+  archive.threads.get(ref.threadId).runs[1].steps[0].output='尚未归档的回复';
+  assert.equal(await saveDeliveryRecord(archive,{...ref,runId:'direct',stepId:'direct-work'},
+    async()=>({filePath:output})),true);
+  assert.equal(await fs.readFile(output,'utf8'),
+    '# 单职位旧轮\n\n完成时间 · 2026-12-03T08:59:59.000Z\n\n## 最终回复原文\n\n'+directReply);
+});
+
+test('单职位只接受该轮最终正文的实际尝试',async t=>{
+  const {root,archive,thread}=await fixture(t);
+  const final={...direct.steps[0],attempt:2,attemptHistory:[{attempt:1,state:'failed',output:'失败的尝试'}]};
+  const handoff={...final,id:'handoff',handoff:{kind:'review'},output:'协作过程意见'};
+  const run={...direct,steps:[handoff,final]};
+  archive.save({...thread,runs:[run,second]});
+  const current={...ref,runId:direct.id,stepId:final.id,attempt:2};
+  const never=async()=>assert.fail('不应打开保存对话框');
+  const output=path.join(root,'重试交付.md');
+  assert.equal(await saveDeliveryRecord(archive,current,async()=>({filePath:output})),true);
+  const content=await fs.readFile(output,'utf8');
+  assert.equal(content.split('## 最终回复原文\n\n')[1],directReply);
+  assert.doesNotMatch(content,/失败的尝试|协作过程意见/);
+  for(const invalid of [{attempt:1},{stepId:handoff.id},{runId:second.id}]) {
+    await assert.rejects(saveDeliveryRecord(archive,{...current,...invalid},never),/不可保存/);
+  }
+  for(const changes of [{state:'running'},{state:'failed'},{state:'cancelled'},
+    {parallel:{state:'ready'}},{proposalId:'draft'},{steps:[{...handoff,id:final.id}]}]) {
+    archive.save({...thread,runs:[{...run,...changes}]});
+    await assert.rejects(saveDeliveryRecord(archive,current,never),/不可保存/);
+  }
 });
 
 test('只接受可见最终步骤，取消后保持归档和文件不变',async t=>{

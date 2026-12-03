@@ -2,7 +2,7 @@
 
 const {validReviewFile}=require('./diff-lines.cjs');
 const {writeUtf8File}=require('./manifest-intake.cjs');
-const {collaborationView,finalChanges,taskTitle,verificationKind,verificationStatus}=require('./final-delivery-view.cjs');
+const {finalDeliveryView,finalChanges,taskTitle,verificationKind,verificationStatus}=require('./final-delivery-view.cjs');
 const {isProjectTestScriptId}=require('./project-commands.cjs');
 
 const timestamp=value=>Number.isFinite(value) && value>0 && Number.isFinite(new Date(value).getTime())
@@ -61,9 +61,7 @@ function verificationLines(run) {
 
 function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
   const run=thread?.runs.find(item=>item.id===runId);
-  const records=run?.verifications;
-  const result=run && collaborationView(run,run.steps,records?.findLast(record=>record?.kind==='browser'),
-    records?.findLast(record=>record?.kind==='test'),records?.findLast(record=>record?.state))?.result;
+  const result=run && finalDeliveryView(run).saveableReply;
   if(!result?.id || result.id!==stepId || (result.attempt || 1)!==attempt) {
     throw new Error('这轮最终交付已变化或不可保存，请重新打开任务。');
   }

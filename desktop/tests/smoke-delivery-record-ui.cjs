@@ -17,12 +17,14 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-delivery-ui-[a
 const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP);
 const project=path.join(root,'project'),exportsDir=path.join(root,'exports');
 const destination=path.join(exportsDir,'另存的交付.md');
+const directDestination=path.join(exportsDir,'单职位交付.md');
 process.env.AGENTDECK_DATA_DIR=profile;
 process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 for(const folder of [project,exportsDir]) fs.mkdirSync(folder);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const store=new Store(path.join(profile,'workspace.sqlite'));
 const now=Date.now(),threadId='delivery-chat',title='首轮界面交付',reply='  中文原话 🧭\r\n\r\n- 可打开的 Markdown  \r\n';
+const directTitle='单职位旧轮交付',directReply='  开发工程师直接完成 🧭\r\n\r\n- 保留原文  \r\n';
 const commit='a'.repeat(40);
 const round=(id,prompt,output,properties={})=>({id,prompt,createdAt:now-5000,finishedAt:now-1000,state:'completed',steps:[
   {id:id+'-work',roleId:'developer',roleName:'开发工程师',access:'write',state:'completed',output:'实施过程',
@@ -38,7 +40,10 @@ try {
       {id:'early-browser',kind:'browser',state:'passed',results:[{state:'passed'}]},
     ],
     gitDelivery:{commit,pr:{number:22,isDraft:true,url:'https://github.com/example/app/pull/22'}}}),
-    round('later','第二轮界面交付','第二轮回复'),
+    {id:'direct',prompt:directTitle,createdAt:now-4200,finishedAt:now-2100,state:'completed',steps:[
+      {id:'direct-work',roleId:'developer',roleName:'开发工程师',kind:'work',access:'write',state:'completed',attempt:1,output:directReply},
+    ]},
+    round('later','后续界面交付','后续回复'),
     round('unfinished','未完成','未交付',{state:'failed'}),
     round('parallel','并行待采纳','待采纳',{parallel:{state:'ready',branches:[],checks:[]}}),
     round('proposal','网页草稿','草稿回复',{proposalId:'draft'}),
@@ -75,6 +80,10 @@ async function verify() {
   await wait('首轮保存入口',()=>read(entry));
   assert.equal(await dom(()=>document.querySelector('[data-testid="final-result-early"] [data-testid="save-delivery-early"]')?.textContent),'保存交付记录');
   assert.equal(await read('save-delivery-later'),'保存交付记录');
+  const directEntry='save-delivery-direct';
+  assert.equal(await dom(()=>document.querySelector('[data-testid="reply-direct-work"][data-final-delivery] [data-testid="save-delivery-direct"]')?.textContent),'保存交付记录');
+  assert.equal(await dom(()=>document.querySelectorAll('[data-testid="run-direct"] [data-testid^="save-delivery-"]').length),1);
+  assert.equal(await read('final-result-direct'),undefined);
   for(const id of ['unfinished','parallel','proposal']) assert.equal(await read('save-delivery-'+id),undefined);
 
   const originalShowSaveDialog=dialog.showSaveDialog;
@@ -85,19 +94,19 @@ async function verify() {
     return response.promise;
   };
 
-  async function chooseSavePath(callNumber,result) {
-    await click(entry);
+  async function chooseSavePath(callNumber,result,button=entry,taskTitle=title) {
+    await click(button);
     const request=await wait('保存对话框请求 '+callNumber,()=>requests[callNumber-1]);
     assert.equal(requests.length,callNumber);
     assert.equal(request.parent,win);
     assert.deepEqual(request.options,{
       title:'保存交付记录',
-      defaultPath:title+'.md',
+      defaultPath:taskTitle+'.md',
       filters:[{name:'Markdown',extensions:['md']}],
     });
-    await wait('保存请求等待路径选择',()=>read(entry,'disabled'));
+    await wait('保存请求等待路径选择',()=>read(button,'disabled'));
     request.resolve(result);
-    await wait('保存请求结束后按钮恢复',async()=>await read(entry,'disabled')===false);
+    await wait('保存请求结束后按钮恢复',async()=>await read(button,'disabled')===false);
   }
 
   try {
@@ -109,7 +118,7 @@ async function verify() {
 
     await chooseSavePath(2,{canceled:false,filePath:destination});
     await wait('保存成功提示',()=>dom(()=>document.querySelector('.notice[role="status"]')?.textContent==='交付记录已保存。'));
-    assert.equal(requests.length,2);
+    await chooseSavePath(3,{canceled:false,filePath:directDestination},directEntry,directTitle);
   } finally {
     dialog.showSaveDialog=originalShowSaveDialog;
   }
@@ -122,8 +131,11 @@ async function verify() {
   assert.deepEqual(bytes.subarray(-Buffer.byteLength(reply)),Buffer.from(reply,'utf8'));
   for(const expected of [title,new Date(now-1000).toISOString(),'docs/记录.md','项目测试（npm test） · 通过 · 退出码 0',
     '浏览器验证 · 通过 · 1 项通过',commit,'草稿 PR #22']) assert.ok(meta.includes(expected),expected);
-  assert.doesNotMatch(content,/第二轮|内部原文|实施过程|运行日志内容/);
-  assert.deepEqual(fs.readdirSync(exportsDir),[path.basename(destination)]);
+  assert.doesNotMatch(content,/后续回复|内部原文|实施过程|运行日志内容/);
+  assert.deepEqual(fs.readFileSync(directDestination),Buffer.from(
+    '# '+directTitle+'\n\n完成时间 · '+new Date(now-2100).toISOString()+'\n\n## 最终回复原文\n\n'+directReply,'utf8'));
+  assert.deepEqual(fs.readdirSync(exportsDir).sort(),[path.basename(destination),path.basename(directDestination)].sort());
+  console.log('PASS 单职位旧轮最终正文仅显示一个保存按钮，DOM 点击经 IPC 实际写入完整 UTF-8 Markdown。');
   console.log('PASS Electron 交付记录 DOM 点击与 IPC，保存对话框参数、取消无写入、隔离目录实际写入、旧轮 UTF-8 原文及证据、成功反馈。');
 }
 
