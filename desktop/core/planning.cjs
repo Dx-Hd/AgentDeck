@@ -20,16 +20,27 @@ function mentions(text,roles) {
   return result;
 }
 
-function reviewOnly(text) {
-  // A final reviewer can be read-only after an explicitly requested edit.
-  // Keep restrictions outside the matched review instructions intact.
-  let scoped=text.replace(/(?:最后|然后|随后|完成后|再请|再让|再找|并请|交给)[，,]?[^。！？；;，,\n]{0,80}?(?:只读(?:审查|验收|检查|核对|验证|复核)|(?:审查|验收|检查|核对|验证|复核)[^。！？；;，,\n]{0,12}?(?:只读|不改文件))/gu,(clause,index)=>
-    /修复|实施|实现|修改|改动|写入|写到|写进|编辑|新增|创建|更新|落盘/.test(text.slice(0,index))?'':clause);
+function explicitlyRequestsEdit(text) {
+  const instruction=text.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"\r\n]*"/gu,' ');
+  return /(?:^|[。！？；;\n]|[，,](?=\s*请))\s*(?:请\s*)?(?:[@＠][\p{L}\p{N}_-]+[\s、，,]+)*(?:请\s*)?(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*)?(?:(?:先|直接|实际)\s*)*(?:修复|实施|实现|修改|写入|写到|写进|编辑|新增|创建|更新|添加|给(?:[^。！？；;，,\r\n]{1,40}?(?:添加|新增)|[^。！？；;\r\n]{1,160}?补(?:上)?(?:一个|个)?\s*入口))/u.test(instruction)
+    || /请[^。！？；;，,\r\n]{1,60}?并(?:写入|写到|写进|落盘)/u.test(instruction);
+}
 
-  const explicitEdit=/^\s*(?:[@＠][\p{L}\p{N}_-]+\s+)?(?:[^。！？；;\r\n]{1,80}[。！？]\s*请\s*|(?:请\s*)?)(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*)?(?:(?:直接|实际)\s*)?(?:修复|实施|实现|修改|写入|编辑|新增|创建|更新|添加|给[^。！？；;，,\n]{1,40}?(?:添加|新增))/u;
-  if (explicitEdit.test(text)) {
+function reviewOnly(text) {
+  // Explicit prohibitions take precedence over an edit or a scoped review.
+  if (/(?:不要|不得|禁止|不用|暂不|不允许|不能|不准|(?<![分特个识辨鉴甄区类级性差])别)(?:现在|当前|直接|实际|任何|一切|\s)*(?:修改|改动|变更|更改|编辑|写入|实施|落盘|(?:改|动|写)(?:(?:任何|项目|源代码?|代码)?文件|代码)|对(?:当前|本|此|任何|项目|源代码?|代码)*文件(?:做|作|进行)(?:任何|一切)?(?:修改|改动|变更|更改|编辑))/u.test(text)
+    || /(?:本轮|本次|这次|当前|现在|全程)\s*不(?:再)?写(?:入)?(?:任何|项目|源代码?|代码)*文件/u.test(text)) return true;
+
+  // Keep the surrounding instruction visible to the round-wide restrictions.
+  let scoped=text.replace(/((?:最后|然后|随后|完成后|再请|再让|再找|并请|交给)[，,]?\s*(?:请|让|找)?\s*(?:[@＠]?[\p{L}\p{N}_-]{0,24}(?:同事|审查员|验收员|质检员))?\s*)(只读(?=审查|验收|检查|核对|验证|复核)|(?:审查|验收|检查|核对|验证|复核)\s*(?:只读|不改文件))/gu,(phrase,lead,restriction,index)=>
+    explicitlyRequestsEdit(text.slice(0,index)) ? lead+restriction.replace(/只读|不改文件/u,' ') : phrase);
+  if (explicitlyRequestsEdit(text)) {
     // Mask only the read-only wording attached to a feature or reviewer.
     scoped=scoped
+      .replace(/(原有|既有|原)只读(审查(?:步骤)?["”」』]?\s*(?:仍为|仍是|仍保持|继续保持|保持)\s*(?:同一|原))/gu,'$1$2')
+      .replace(/((?:^|[。！？；;，,：:\r\n「『“"])\s*(?:审查|验收)(?:阶段|步骤)\s*)(?:仅查看(?:\s*[/／]\s*只读)?|只读)(?=\s*(?:[。！？；;，,、\r\n」』”"]|$))/gu,'$1 ')
+      .replace(/((?:原有|既有|原|主|备用|后续)?(?:审查|验收)(?:角色|员)?\s*(?:(?:仍|继续)\s*|(?:仍|继续)?\s*(?:保持|使用|沿用|保留|维持|按|是)\s*)(?:原有|既有|原)?)(?:只读权限|查看权限|只读(?=\s*[。！？；;，,、\r\n」』”"）)]|\s*$))/gu,'$1 ')
+      .replace(/([@＠]审查员\s*(?:请\s*)?)(?:只读|(?:只|仅)(?:做|进行)?)(?=检查|核对|查看|审查|验收|验证|复核)/gu,'$1 ')
       .replace(/(?:备用(?:工具|模型)?|待审查角色|(?:审查|验收)(?:角色|员)?)以(?:原有|既有|原)?只读权限/gu,phrase=>phrase.replace('只读',''))
       .replace(/(?:有|具有|具备|支持)只读(?:能力|权限)的(?:备用)?(?:工具|模型)|备用(?:工具|模型)(?:有|具有|具备|支持)只读(?:能力|权限)/gu,phrase=>phrase.replace('只读',''))
       .replace(/(?:『只读模式』|「只读模式」|“只读模式”|"只读模式")(?=的?(?:设置|选项|开关))/gu,label=>label.replace('只读',''));
@@ -41,8 +52,8 @@ function reviewOnly(text) {
     }
   }
 
-  if (/(?:只读|(?<!不)只分析|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何)?文件|(?:不要|不得|禁止|不用|暂不|(?<![分特个识辨鉴甄区类级性差])别)(?:直接|实际)?(?:(?:改|修改|编辑)任何文件|修改|改动|编辑|写入|写文件|改代码|改文件|实施|动代码|动文件|落盘)|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看)|\bread.only\b|\bdo not (?:edit|write|modify) (?:any )?files\b)/iu.test(scoped)) return true;
-  return /先(?:出|给|写|做).{0,6}(?:方案|计划)/u.test(scoped) && !/(?:然后|接着|随后|再).{0,10}(?:实施|开发|改|执行|做完)/u.test(scoped);
+  if (/(?:只读|保持查看权限|(?<!不)只分析|(?<!不)(?:只|仅)(?:允许|需要|需|做|进行)?(?:检查|核对|查看|复核)|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何|项目)*文件|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看|再决定)|\bread.only\b|\bdo not (?:edit|write|modify) (?:any )?files\b)/iu.test(scoped)) return true;
+  return /先(?:出|给|写|做|提交|提供).{0,6}(?:方案|计划)/u.test(scoped) && !/(?:然后|接着|随后|再).{0,10}(?:实施|开发|改|执行|做完)/u.test(scoped);
 }
 
 function noDelegation(text) {

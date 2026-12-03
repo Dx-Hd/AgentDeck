@@ -173,6 +173,59 @@ test('the historical project fallback request dispatches the developer with writ
   assert.equal(run.steps.length, 1);
 });
 
+test('a request to restore the original review entry keeps both named workers within the user’s current scope', async t => {
+  const calls=[];
+  const {engine,dir}=await fixture(t,async ({role,schema,project})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'已分工',tasks:[
+      {key:'edit',role:'developer',goal:'写入交付',access:'write',after:[]},
+      {key:'check',role:'reviewer',goal:'核对交付',access:'write',after:['edit']},
+    ]})};
+    if(role.id==='manager') return {text:'已汇总'};
+    calls.push([role.id,role.access]);
+    if(role.access==='write') await fs.appendFile(path.join(project,'delivery.txt'),role.id+'\n');
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    assert.equal(schema,undefined);
+    return {text:'已完成'};
+  });
+  const named='@开发工程师 @审查员 ';
+  const historical='这是 AgentDeck 自开发第 33 轮。给一个真实测试已通过、但还没把这份结果送回原待验证审查的任务补一个『用这次结果继续审查』入口。原只读审查仍为同一步同一次待验证。';
+  const repair='请修复任务结果入口，原只读审查仍是同一步。';
+  const cases=[
+    [historical,'write'],
+    [repair+'审查阶段仅查看/只读。','write'],
+    ['请修复入口，最后请质检同事只读验收。','write'],
+    ['新增备用设置，规则为「备用审查保持查看权限」。','write'],
+    [historical+'当前只分析。','read'],
+    ['请仅核对入口。','read'],
+    ['讨论「备用审查保持查看权限」，看一下是否要实现。','read'],
+    ['检查是否需要修改入口，最后只读核对。','read'],
+    ['请修复入口，但只允许审查阶段只读。','read'],
+    ['请新增入口，但先提交方案。','read'],
+    ['请修复入口，审查阶段只读，但当前禁止写任何文件。','read'],
+    ['请修复入口，最后请质检同事只读验收，但本轮全程只读。','read'],
+    ['请修复入口，本轮不写任何文件，最后请质检同事只读验收。','read'],
+    ...['现在不允许任何修改。','别动任何文件。','当前禁止写任何文件。','禁止现在写任何文件。',
+      '禁止变更项目文件。','本轮不写任何文件。','本轮禁止对项目文件做任何修改。'].map(limit=>[repair+limit,'read']),
+  ];
+  const delivery=path.join(dir,'delivery.txt');
+  let content='已有交付\n';
+  await fs.writeFile(delivery,content);
+  for(const [instruction,access] of cases) {
+    const text=named+instruction+'禁止二次委派。';
+    assert.equal(reviewOnly(text),access==='read',instruction);
+    const from=calls.length;
+    const ids=await engine.send({text}),{run}=engine.resolve(ids);
+    await waitFor(()=>done(run));
+    assert.equal(run.state,'completed',run.error);
+    assert.equal(run.noDelegation,true);
+    const expected=[['developer',access],['reviewer','read']];
+    assert.deepEqual(run.steps.filter(step=>step.roleId!=='manager').map(step=>[step.roleId,step.access]),expected,instruction);
+    assert.deepEqual(calls.slice(from),expected,instruction);
+    if(access==='write') content+='developer\n';
+    assert.equal(await fs.readFile(delivery,'utf8'),content,instruction);
+  }
+});
+
 for (const text of [
   '请实际实现项目的备用模型。验收：仅在只读审查步骤中启用，审查以原只读权限执行。',
   '给页面添加『只读模式』设置，并写入现有配置',
