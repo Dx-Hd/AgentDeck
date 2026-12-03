@@ -216,6 +216,7 @@ function registerHandlers() {
     saveDeliveryRecord:(ref:RunRef & {stepId:string;attempt:number})=>
       saveDeliveryRecord(store,ref,options=>dialog.showSaveDialog(window,options)),
     openAutomationDeliveryRecord:(ref:RunRef)=>openAutomationDeliveryRecord(store,ref,file=>shell.openPath(file)),
+    retryAutomationDeliveryRecord:(ref:RunRef)=>engine.retryAutomationDeliveryRecord(ref),
     gitDeliveryCommit:(ref:RunRef & {files:string[];reviewKey:string;message:string})=>engine.gitDeliveryAction('commit',ref),
     gitDeliveryPush:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('push',ref),
     gitDeliveryPullRequest:(ref:RunRef & {remote:string;title:string})=>engine.gitDeliveryAction('pullRequest',ref),

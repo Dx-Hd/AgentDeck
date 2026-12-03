@@ -399,6 +399,7 @@ test('scheduled multi-role flow saves the selected final reply, and independent 
     const probe={...colliding.run,state:'completed',finishedAt:Date.now(),
       steps:colliding.run.steps.map(step=>({...step,state:'completed',output:reply}))};
     const plan=automationDeliveryPlan(colliding.thread,probe);
+    assert.equal(automationDeliveryPlan(colliding.thread,probe,{retry:true}),null);
     const existing=path.join(destination,plan.filename);
     await fs.writeFile(existing,'原有文件');
     blocked.resolve();
@@ -409,6 +410,10 @@ test('scheduled multi-role flow saves the selected final reply, and independent 
     assert.equal(await fs.readFile(existing,'utf8'),'原有文件');
     assert.deepEqual(calls,['reviewer','manager','reviewer','reviewer']);
     assert.notEqual(run.deliveryRecord.filename,colliding.run.deliveryRecord.filename);
+    const legacy={...missing.run};
+    delete legacy.deliveryRecordBody;
+    assert.ok(automationDeliveryPlan(missing.thread,legacy,{retry:true}));
+    assert.equal(automationDeliveryPlan(missing.thread,{...legacy,state:'running'},{retry:true}),null);
   } finally {await engine.stop();store.close();}
 });
 
@@ -429,6 +434,83 @@ test('exclusive copy preserves a conflicting file when the directory does not su
   assert.match(receipt.error,/同名路径/);
   assert.equal(await fs.readFile(file,'utf8'),'原有文件');
   assert.deepEqual(await fs.readdir(destination),[plan.filename]);
+});
+
+test('retry writes only the original completed delivery after a rule change, deletion and restart',async t=>{
+  const {project,destination,other,database}=await setup(t);
+  let store=new Store(database),modelCalls=0;
+  const adapters={runStep:async()=>{modelCalls++;return {text:reply};}};
+  let engine=new Engine(store,adapters);
+  const scheduler=()=>new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+  let automations=scheduler();
+  try {
+    const rule=await automations.save({...defaults,project,deliveryDirectory:destination});
+    await fs.rmdir(destination);
+    const ids=await automations.run(rule.id);
+    const {run}=engine.resolve(ids);
+    const original=await waitFor(()=>run.deliveryRecord);
+    const originalBody=run.deliveryRecordBody;
+    assert.match(original.error,/目录不存在/);
+    assert.match(originalBody,/最终回复原文/);
+    assert.equal(automations.snapshot().rules[0].history[0].canRetryDelivery,true);
+    const attention=()=>automations.readOverview({category:'attention'});
+    const before=attention();
+    assert.equal(before.counts.attention,1);
+    assert.equal(before.entries[0].state,'completed');
+
+    await automations.save({...rule,deliveryDirectory:other});
+    await fs.symlink(other,destination,process.platform==='win32'?'junction':'dir');
+    try {
+      const redirected=await engine.retryAutomationDeliveryRecord(ids);
+      assert.match(redirected.retryError,/原保存目录已指向其他位置/);
+      assert.deepEqual(await fs.readdir(other),[]);
+    } finally {await fs.unlink(destination);}
+    await fs.mkdir(destination);
+    const file=path.join(destination,original.filename);
+    await fs.writeFile(file,'原有内容');
+    const collision=await engine.retryAutomationDeliveryRecord(ids);
+    assert.equal(collision.error,original.error);
+    assert.match(collision.retryError,/同名路径/);
+    assert.equal(await fs.readFile(file,'utf8'),'原有内容');
+    await fs.unlink(file);
+
+    run.verifications=[{kind:'test',state:'passed',scriptId:'node:test',exitCode:0}];
+    engine.save(engine.resolve(ids).thread);
+    automations.remove(rule.id);
+    await engine.stop();
+    store.close();
+    store=new Store(database);
+    engine=new Engine(store,adapters);
+    automations=scheduler();
+    await engine.recoverAutomationDeliveryRecords();
+    assert.deepEqual(await fs.readdir(destination),[]);
+    assert.equal(attention().entries[0].ruleAvailable,false);
+    assert.deepEqual(attention().entries[0].deliveryRecord,collision);
+
+    const link=t.mock.method(fs,'link');
+    const first=engine.retryAutomationDeliveryRecord(ids);
+    const second=engine.retryAutomationDeliveryRecord(ids);
+    assert.equal(first,second);
+    const saved=await first;
+    assert.equal(saved.state,'saved');
+    assert.equal(saved.filename,original.filename);
+    assert.equal(saved.originalError,original.error);
+    assert.deepEqual(await engine.retryAutomationDeliveryRecord(ids),saved);
+    assert.equal(link.mock.callCount(),1);
+    assert.deepEqual(await fs.readdir(destination),[original.filename]);
+    assert.equal(await fs.readFile(file,'utf8'),originalBody);
+    assert.deepEqual(await fs.readdir(other),[]);
+    assert.equal(attention().total,0);
+    assert.equal(attention().counts.attention,0);
+    assert.equal(automations.readOverview({category:'delivered'}).entries[0].canRetryDelivery,false);
+    assert.equal(engine.resolve(ids).run.state,'completed');
+    assert.equal(modelCalls,1);
+    assert.equal(store.threads.size,1);
+    assert.equal(store.threads.get(ids.threadId).runs.length,1);
+    const opened=[];
+    await openAutomationDeliveryRecord(store,ids,async target=>{opened.push(target);return '';});
+    assert.deepEqual(opened,[await fs.realpath(file)]);
+  } finally {await engine.stop();store.close();}
 });
 
 test('Windows EISDIR falls back to exclusive copy and preserves existing files and directories',{skip:process.platform!=='win32'},async t=>{

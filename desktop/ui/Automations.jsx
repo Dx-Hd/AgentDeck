@@ -156,7 +156,7 @@ function History({rule,onOpenThread,overview,api}) {
           {entry.error && <p>{entry.error}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
-          <DeliveryRecordStatus record={entry.deliveryRecord} threadId={entry.threadId} runId={entry.runId}
+          <DeliveryRecordStatus record={entry.deliveryRecord} canRetry={entry.canRetryDelivery} threadId={entry.threadId} runId={entry.runId}
             api={api} testId={'automation-history-delivery-record-'+entry.runId}/>
           <RecoveryLog recovery={entry.recovery || overview.find(item=>item.runId && item.runId===entry.runId)?.recovery} testId={'automation-history-recovery-'+(entry.runId || entry.occurrence)}/></div>
         {entry.threadId && <button type="button" className="automation-link" onClick={()=>onOpenThread?.(entry.threadId,entry.runId)} data-testid={'automation-open-'+entry.runId}>打开任务<Icon name="open" size={13}/></button>}

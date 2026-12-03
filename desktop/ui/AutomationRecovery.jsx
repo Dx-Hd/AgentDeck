@@ -55,23 +55,28 @@ export function RecoveryPolicyText({policy}) {
   return '每轮最多 '+policy.maxRetries+' 次 · '+(policy.fallback?testedName(policy.fallback,providerName):'网络错误使用原模型');
 }
 
-export function DeliveryRecordStatus({record,threadId,runId,api,testId}) {
-  const [opening,setOpening]=useState(false);
+export function DeliveryRecordStatus({record,canRetry,threadId,runId,api,testId}) {
+  const [pending,setPending]=useState(false);
   const [error,setError]=useState('');
   if(!record) return null;
-  async function open() {
-    setOpening(true);
+  async function act(action) {
+    setPending(true);
     setError('');
-    try {await api.openAutomationDeliveryRecord({threadId,runId});}
+    try {await action({threadId,runId});}
     catch(problem) {
       setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));
-    } finally {setOpening(false);}
+    } finally {setPending(false);}
   }
   return <p className="delivery-record-status"><span data-testid={testId}>{record.state==='saved'?'交付记录已保存':'交付记录保存失败'} · {record.filename}
     {record.error && <> · {record.error}</>}</span>
+    {record.retryError && record.retryError!==record.error &&
+      <span className="delivery-record-open-error" role="alert" data-testid={testId+'-retry-error'}> · 重新保存失败 · {record.retryError}</span>}
     {record.state==='saved' && threadId && runId && <> · <button type="button" className="automation-link"
-      data-testid={testId+'-open'} onClick={open} disabled={opening}>打开交付记录</button>
-      {error && <span className="delivery-record-open-error" role="alert" data-testid={testId+'-error'}> · {error}</span>}</>}
+      data-testid={testId+'-open'} onClick={()=>act(api.openAutomationDeliveryRecord)} disabled={pending}>打开交付记录</button></>}
+    {canRetry && threadId && runId && <> · <button type="button" className="automation-link"
+      data-testid={testId+'-retry'} onClick={()=>act(api.retryAutomationDeliveryRecord)} disabled={pending}>
+      {pending?'正在重新保存…':'重新保存交付'}</button></>}
+    {error && <span className="delivery-record-open-error" role="alert" data-testid={testId+'-error'}> · {error}</span>}
   </p>;
 }
 
@@ -178,10 +183,11 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
             <div className="overview-meta"><span title={item.project}><Icon name="folder" size={12}/>{item.project?projectName(item.project):'项目未记录'}</span>
               <time title={new Date(item.at).toLocaleString('zh-CN',{hour12:false})}>{stamp(item.at)}</time><span>{item.trigger==='schedule'?'定时':'手动'}</span>
               {item.roleName && <span>{item.roleName}</span>}</div>
+            {item.canRetryDelivery && <p>任务已完成</p>}
             {item.error && <p className="overview-error">{item.error}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={'overview-auto-review-'+item.runId}
               onOpenLog={recordId=>onOpenTask(item.threadId,item.runId,recordId)}/>
-            <DeliveryRecordStatus record={item.deliveryRecord} threadId={item.threadId} runId={item.runId}
+            <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} threadId={item.threadId} runId={item.runId}
               api={api} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>

@@ -159,22 +159,52 @@ async function verify() {
   assert.notEqual(failed.deliveryRecord.filename,filename);
   const failure=await wait('界面显示保存失败原因',()=>read('automation-history-delivery-record-'+failed.runId));
   assert.equal(failure,'交付记录保存失败 · '+failed.deliveryRecord.filename+' · 保存目录不存在或不可用。');
-  assert.equal(await read('automation-history-delivery-record-'+failed.runId+'-open'),undefined);
-  assert.equal(fs.readFileSync(journal,'utf8').trim().split('\n').length,2);
+  const failedHistory='automation-history-delivery-record-'+failed.runId;
+  const failedOverview='overview-delivery-record-'+failed.runId;
+  assert.equal(await read(failedHistory+'-open'),undefined);
+  const failedJournal=fs.readFileSync(journal,'utf8');
+  assert.equal(failedJournal.trim().split('\n').length,2);
   assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
   console.log('PASS Electron 规则编辑、目录选择 IPC、托盘隐藏时真实写入 UTF-8 Markdown、运行记录显示文件名及目录失效原因。两轮 CLI 各执行一次。');
+
+  await click(failedHistory+'-retry');
+  await wait('原目录仍缺失时保留最新回执',async()=> (await readRule()).history.find(entry=>entry.runId===failed.runId)
+    ?.deliveryRecord.retryError===failed.deliveryRecord.error);
+  assert.equal(await read(failedHistory),failure);
+  assert.equal(await read(failedHistory+'-retry-error'),undefined);
+
+  await click('automation-edit-'+rule.id);
+  await choose(exportsDir);
+  await click('automation-save');
+  await wait('规则已切换回其他目录',async()=> (await readRule()).deliveryDirectory===exportsDir);
+  const redirect=path.join(root,'retry-redirect');
+  fs.mkdirSync(redirect);
+  fs.symlinkSync(redirect,unavailable,'junction');
+  try {
+    await click(failedHistory+'-retry');
+    assert.match(await wait('规则历史显示重试重定向原因',()=>read(failedHistory+'-retry-error')),/原保存目录已指向其他位置/);
+    assert.equal(await read(failedHistory),failure);
+    assert.deepEqual(fs.readdirSync(redirect),[]);
+    assert.equal(fs.readFileSync(journal,'utf8'),failedJournal);
+  } finally {fs.unlinkSync(unavailable);}
+  win.close();
+  await wait('重试失败后关闭窗口到托盘',()=>!win.isDestroyed() && !win.isVisible());
+  win.showInactive();
+  await wait('重新打开窗口仍显示重试失败',async()=>win.isVisible() && await read(failedHistory+'-retry-error'));
 
   const originalFile=path.join(exportsDir,filename),canonicalFile=fs.realpathSync(originalFile);
   const historyStatus='automation-history-delivery-record-'+saved.runId;
   const overviewStatus='overview-delivery-record-'+saved.runId;
   assert.equal(await read(historyStatus+'-open'),'打开交付记录');
+  assert.equal(await read(historyStatus+'-retry'),undefined);
   await click(historyStatus+'-open');
   await wait('规则历史调用本地打开',()=>openedRecords.length===1);
   await click('automation-overview-tab');
   await click(overviewStatus+'-open');
   await wait('运行总览调用本地打开',()=>openedRecords.length===2);
   assert.deepEqual(openedRecords,[canonicalFile,canonicalFile]);
-  assert.equal(await read('overview-delivery-record-'+failed.runId+'-open'),undefined);
+  assert.equal(await read(failedOverview+'-open'),undefined);
+  assert.equal(await read(failedOverview+'-retry'),'重新保存交付');
 
   const movedFile=path.join(root,filename);
   fs.renameSync(originalFile,movedFile);
@@ -229,6 +259,35 @@ async function verify() {
   await wait('删除规则并重载后调用本地打开',()=>openedRecords.length===3);
   assert.deepEqual(openedRecords,[canonicalFile,canonicalFile,canonicalFile]);
   console.log('PASS Electron 两处入口在改目录后打开同一归档，文件移走时就地报错且可打开原任务，删规则并重载后仍可打开归档。已截获本地打开调用。');
+
+  await click('automation-overview-attention');
+  const count=id=>dom(id=>document.querySelector('[data-testid="'+id+'"] > span')?.textContent,id);
+  await wait('保存失败计入需要处理',async()=>await count('automation-overview-attention')==='1');
+  assert.match(await read('automation-entry-'+failed.runId),/任务已完成/);
+  assert.match(await read(failedOverview+'-retry-error'),/原保存目录已指向其他位置/);
+  fs.mkdirSync(unavailable);
+  const retryButton=failedOverview+'-retry';
+  await dom(id=>{
+    const button=document.querySelector('[data-testid="'+id+'"]');
+    button.click();
+    button.click();
+  },retryButton);
+  await wait('保存后及时更新总览计数并移出筛选',async()=>
+    await count('automation-overview-attention')==='0' && await count('automation-overview-delivered')==='2' &&
+    (await read('automation-entry-'+failed.runId))===undefined);
+  await click('automation-overview-delivered');
+  assert.equal(await read(failedOverview+'-retry'),undefined);
+  assert.equal(await read(failedOverview),'交付记录已保存 · '+failed.deliveryRecord.filename);
+  assert.doesNotMatch(await read('automation-entry-'+failed.runId),/保存目录不存在|原保存目录已指向其他位置/);
+  const retriedFile=path.join(unavailable,failed.deliveryRecord.filename);
+  assert.deepEqual(fs.readdirSync(unavailable),[failed.deliveryRecord.filename]);
+  assert.match(fs.readFileSync(retriedFile,'utf8'),/## 最终回复原文\n\n已按旧规则核对已有的登记表。$/);
+  await click(failedOverview+'-open');
+  await wait('从总览打开重试后的原交付',()=>openedRecords.length===4);
+  assert.equal(openedRecords[3],fs.realpathSync(retriedFile));
+  assert.deepEqual(fs.readFileSync(originalFile),bytes);
+  assert.equal(fs.readFileSync(journal,'utf8'),failedJournal);
+  console.log('PASS Electron 原目录 junction 替换时零写入，规则改目录、删除及窗口重载后，仍从总览保存并打开原交付，计数即时更新。');
 
   await click('automation-rules-tab');
   await click('automation-new');
@@ -287,6 +346,7 @@ async function verify() {
   assert.equal(unverified.deliveryRecord,undefined);
   await wait('规则显示补测后仍待验证',async()=>String(await read('automation-history-auto-review-'+unverified.runId)).includes('仍待验证'));
   assert.equal(await read('automation-history-delivery-record-'+unverified.runId+'-open'),undefined);
+  assert.equal(await read('automation-history-delivery-record-'+unverified.runId+'-retry'),undefined);
   await click('automation-history-auto-review-'+unverified.runId+'-log');
   await wait('从规则打开实际失败日志',async()=>String(await read('verification-log-'+unverified.autoReview.recordId)).includes('rejected'));
   await click('nav-automations');

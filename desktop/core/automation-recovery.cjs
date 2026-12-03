@@ -2,6 +2,7 @@
 
 const {modelSettings} = require('./store.cjs');
 const {createHash} = require('node:crypto');
+const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
 
 function normalizeRecoveryPolicy(input, hasProvider) {
@@ -95,7 +96,7 @@ function overview(store,rules,now) {
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         error:run.error || (run.state==='failed'?step?.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
-        ...(run.deliveryRecord?{deliveryRecord:run.deliveryRecord}:{}),autoReview:automaticReviewStatus(run),
+        ...automationDeliveryStatus(thread,run),autoReview:automaticReviewStatus(run),
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
   }
@@ -105,13 +106,14 @@ function overview(store,rules,now) {
     record.recovery=record.recovery || {used:0,events:[]};
     const automatic=!record.recovery.manualContinuationAt && !record.manuallyVerified &&
       record.recovery.events?.some(event=>event.status==='completed');
-    record.category=category(record.state,automatic);
+    record.category=record.canRetryDelivery?'attention':category(record.state,automatic);
     counts[record.category]++;
     const event=record.recovery.events?.at(-1);
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
       record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
-      record.deliveryRecord?.filename,record.deliveryRecord?.error,record.autoReview?.state,record.autoReview?.recordId].join('\0')+'\n');
+      record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
+      record.autoReview?.state,record.autoReview?.recordId].join('\0')+'\n');
   }
   return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
 }

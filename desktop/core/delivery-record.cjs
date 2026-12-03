@@ -111,22 +111,38 @@ function automationDeliveryFilename(thread,run) {
   return suggestedFilename(label).slice(0,-3)+'-'+round+'.md';
 }
 
-function automationDeliveryPlan(thread,run) {
+const isDeliveryDirectory=directory=>typeof directory==='string' && path.isAbsolute(directory) && !directory.includes('\0') &&
+  (process.platform!=='win32' || /^[a-z]:[\\/]/i.test(directory));
+
+function automationDeliveryPlan(thread,run,{retry=false}={}) {
   const source=run.source;
-  if(source?.kind!=='automation' || !source.deliveryDirectory || run.deliveryRecord ||
+  const receipt=run.deliveryRecord;
+  if(source?.kind!=='automation' || !source.deliveryDirectory ||
+    (retry?receipt?.state!=='failed' || !isDeliveryDirectory(source.deliveryDirectory):Boolean(receipt)) ||
     run.state!=='completed' || !timestamp(run.finishedAt) || run.deliveryCheckPending ||
     !run.steps.every(step=>['completed','skipped'].includes(step.state)) ||
-    (acceptanceFor(run) && run.deliveryChecks?.at(-1)?.state!=='passed') || requiredTestError(run)) return null;
+    (!retry && ((acceptanceFor(run) && run.deliveryChecks?.at(-1)?.state!=='passed') || requiredTestError(run)))) return null;
+  const filename=automationDeliveryFilename(thread,run);
+  if(retry && receipt.filename!==filename) return null;
+  if(retry && typeof run.deliveryRecordBody==='string') return {filename,directory:source.deliveryDirectory};
   const reply=finalDeliveryView(run).saveableReply;
   if(!reply?.id) return null;
-  return {filename:automationDeliveryFilename(thread,run),directory:source.deliveryDirectory,
+  return {filename,directory:source.deliveryDirectory,
     ref:{runId:run.id,stepId:reply.id,attempt:reply.attempt || 1}};
 }
 
-async function saveAutomationDeliveryRecord(thread,{filename,directory,ref}) {
+function automationDeliveryStatus(thread,run) {
+  if(!run.deliveryRecord) return {};
+  return {deliveryRecord:run.deliveryRecord,canRetryDelivery:Boolean(automationDeliveryPlan(thread,run,{retry:true}))};
+}
+
+async function saveAutomationDeliveryRecord(thread,{filename,directory,ref},{retry=false,body}={}) {
   try {
     if(!path.isAbsolute(directory)) throw new Error('保存目录必须是本机绝对路径。');
-    const {body}=buildDeliveryRecord(thread,ref);
+    body??=buildDeliveryRecord(thread,ref).body;
+    if(retry && path.relative(directory,await fs.realpath(directory))) {
+      throw new Error('原保存目录已指向其他位置，无法重新保存交付记录。');
+    }
     const file=path.join(directory,filename);
     try {
       await writeUtf8File(file,body,{exclusive:true});
@@ -142,7 +158,7 @@ async function saveAutomationDeliveryRecord(thread,{filename,directory,ref}) {
     return {state:'saved',filename};
   } catch(error) {
     const reason=['ENOENT','ENOTDIR'].includes(error.code)?'保存目录不存在或不可用。':String(error.message || error).slice(0,1000);
-    return {state:'failed',filename,error:reason};
+    return {state:'failed',filename,error:reason,body};
   }
 }
 
@@ -156,8 +172,7 @@ async function openAutomationDeliveryRecord(store,ref,openPath) {
   const {source,deliveryRecord}=run;
   if(deliveryRecord?.state!=='saved') throw new Error('原轮次没有成功保存的交付记录。');
   const directory=source?.deliveryDirectory,filename=deliveryRecord.filename;
-  if(source?.kind!=='automation' || typeof directory!=='string' || !path.isAbsolute(directory) || directory.includes('\0') ||
-    (process.platform==='win32' && !/^[a-z]:[\\/]/i.test(directory)) || filename!==automationDeliveryFilename(thread,run)) {
+  if(source?.kind!=='automation' || !isDeliveryDirectory(directory) || filename!==automationDeliveryFilename(thread,run)) {
     throw new Error('本轮交付记录的保存回执已失效。');
   }
   let file;
@@ -182,4 +197,4 @@ async function openAutomationDeliveryRecord(store,ref,openPath) {
   if(error) throw new Error('系统无法打开交付记录 · '+error);
 }
 
-module.exports={saveDeliveryRecord,automationDeliveryPlan,saveAutomationDeliveryRecord,openAutomationDeliveryRecord};
+module.exports={saveDeliveryRecord,automationDeliveryPlan,automationDeliveryStatus,saveAutomationDeliveryRecord,openAutomationDeliveryRecord};

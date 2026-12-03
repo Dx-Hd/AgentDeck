@@ -187,7 +187,7 @@ class Engine {
     const {sessionContexts,...visibleThread}=thread;
     return {...visibleThread,contextAction:this.contextJobs.get(threadId)?.action,
       visualEdits:(thread.visualEdits || []).map(({reviewDiff,...edit})=>edit),
-      runs:thread.runs.map(({roles,...run})=>{
+      runs:thread.runs.map(({roles,deliveryRecordBody,...run})=>{
         const acceptance=acceptanceFor(run);
         const controls=run.steps.flatMap(step=>{
           const control=this.stepControls.get(step.id);
@@ -211,13 +211,13 @@ class Engine {
     const batch=this.timers.get(id);
     if(batch) {clearTimeout(batch.timer);this.timers.delete(id);}
   }
-  persistThread(thread,streams) {
+  persistThread(thread,streams,{archive=true}={}) {
     this.clearStream(thread.id);
     this.store.save(thread);
     this.history.saved(thread);
     if(streams) this.onChange(thread.id,undefined,streams);
     else this.onChange(thread.id);
-    if(!streams) this.archiveAutomationDeliveries(thread);
+    if(archive && !streams) this.archiveAutomationDeliveries(thread);
   }
   archiveAutomationDeliveries(thread) {
     if(this.closing) return;
@@ -225,19 +225,44 @@ class Engine {
       if(this.deliveryRecordJobs.has(run)) continue;
       const plan=automationDeliveryPlan(thread,run);
       if(!plan) continue;
-      const job=saveAutomationDeliveryRecord(thread,plan).then(receipt=>{
-        run.deliveryRecord=receipt;
-        this.persistThread(thread);
-      }).catch(error=>{
-        delete run.deliveryRecord;
+      void this.writeAutomationDelivery(thread,run,plan).catch(error=>{
         console.error('交付记录回执保存失败：',errorText(error));
-      }).finally(()=>this.deliveryRecordJobs.delete(run));
-      this.deliveryRecordJobs.set(run,job);
+      });
     }
+  }
+  writeAutomationDelivery(thread,run,plan) {
+    const previous=run.deliveryRecord,body=run.deliveryRecordBody;
+    const retry=previous?.state==='failed';
+    const job=saveAutomationDeliveryRecord(thread,plan,{retry,body}).then(({body:failedBody,...receipt})=>{
+      if(!retry) run.deliveryRecord=receipt;
+      else if(receipt.state==='saved') run.deliveryRecord={...receipt,originalError:previous.error};
+      else run.deliveryRecord={...previous,retryError:receipt.error};
+      if(failedBody===undefined) delete run.deliveryRecordBody;
+      else run.deliveryRecordBody=failedBody;
+      try {this.persistThread(thread,undefined,{archive:!retry});}
+      catch(error) {
+        if(previous) run.deliveryRecord=previous;
+        else delete run.deliveryRecord;
+        if(body===undefined) delete run.deliveryRecordBody;
+        else run.deliveryRecordBody=body;
+        throw error;
+      }
+      return run.deliveryRecord;
+    }).finally(()=>this.deliveryRecordJobs.delete(run));
+    this.deliveryRecordJobs.set(run,job);
+    return job;
+  }
+  retryAutomationDeliveryRecord(ref={}) {
+    if(this.closing) throw new Error('应用正在关闭。');
+    const {thread,run}=this.resolve(ref);
+    if(run.deliveryRecord?.state==='saved') return run.deliveryRecord;
+    const plan=automationDeliveryPlan(thread,run,{retry:true});
+    if(!plan) throw new Error('这一轮没有可重新保存的失败交付记录。');
+    return this.deliveryRecordJobs.get(run) || this.writeAutomationDelivery(thread,run,plan);
   }
   async recoverAutomationDeliveryRecords() {
     for(const thread of this.store.threads.values()) this.archiveAutomationDeliveries(thread);
-    await Promise.all(this.deliveryRecordJobs.values());
+    await Promise.allSettled(this.deliveryRecordJobs.values());
   }
   save(thread) {
     if (this.stopped) return;
@@ -1310,7 +1335,7 @@ class Engine {
     for(const active of this.active.values()) active.abort();
     const until=now()+6500;
     while(this.active.size && now()<until) await new Promise(r=>setTimeout(r,70));
-    await Promise.all(this.deliveryRecordJobs.values());
+    await Promise.allSettled(this.deliveryRecordJobs.values());
     for (const thread of this.store.threads.values()) {
       for (const run of thread.runs) {
         if (!this.active.has(run.id) || !live(run.state)) continue;
