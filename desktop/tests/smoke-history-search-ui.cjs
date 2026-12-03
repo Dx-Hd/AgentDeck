@@ -25,6 +25,42 @@ const parallel={state:'applied',prepared:true,checks:[{id:'project-check',state:
 const run={id:runId,createdAt:now-5000,finishedAt:now-50,state:'completed',prompt:'归档任务',steps:[step],parallel};
 try {
   store.save({id:threadId,title:'来源会话',project,createdAt:now,updatedAt:now,runs:[run]});
+  const member=(id,roleName,output,properties={})=>({id,roleName,output,provider:'codex',state:'completed',...properties});
+  function saveRun(id,steps,properties={},visualEdits=[]) {
+    store.save({id,title:id,project,createdAt:now-2,updatedAt:now-2,visualEdits,
+      runs:[{id,steps,prompt:id,createdAt:now-2,state:'completed',...properties}]});
+  }
+  saveRun('team-summary',[
+    member('team-plan','项目经理','派活说明',{kind:'plan'}),
+    member('team-work','开发工程师','历史过程唯一关键词'),
+    member('team-old-review','审查员','上次审查未通过',{kind:'review',verdict:'fail',repairStepId:'team-fix'}),
+    member('team-fix','开发工程师','修正已交付',{repairOfStepId:'team-old-review'}),
+    member('team-review','审查员','复核已通过',{kind:'review',verdict:'pass',repairOfStepId:'team-old-review'}),
+    member('team-close','项目经理','项目经理收尾\n'+'较长交付正文\n'.repeat(500),{kind:'summary'}),
+  ]);
+  saveRun('team-return',[
+    member('team-dispatch','负责人','请同事处理',{handoff:{targetRoleName:'开发工程师',goal:'处理',childStepId:'team-child'}}),
+    member('team-child','开发工程师','过程交付'),
+    member('team-resume','负责人','返回后实际交付',{kind:'continue',relation:'return',returnFromStepId:'team-child'}),
+    member('team-file','开发工程师','补齐文件',{deliveryRemediation:{stepId:'team-child',scopes:['file']}}),
+  ]);
+  saveRun('team-failed',[
+    member('failed-work','开发工程师','编写回执'),
+    member('failed-review','审查员','还有待核对的检查',{state:'failed',kind:'review',verdict:'unverified',error:'验收仍待验证'}),
+    member('failed-close','项目经理','',{state:'queued',kind:'summary'}),
+  ],{state:'failed',error:'验收仍待验证'});
+  saveRun('team-cancelled',[
+    member('cancelled-work','开发工程师','已交付上游文件'),
+    member('cancelled-review','审查员','',{state:'cancelled',error:'已停止审查'}),
+  ],{state:'cancelled'});
+  saveRun('team-verification',[
+    member('verify-work','开发工程师','编写回执'),
+    member('verify-close','项目经理','收尾',{kind:'summary'}),
+  ],{state:'failed',requiredTest:'test',verifications:[{id:'verify-result',kind:'test',required:true,scriptId:'test',state:'failed'}]});
+  saveRun('team-visual',[
+    member('visual-work','开发工程师','草稿建议'),
+    member('visual-review','审查员','草稿审查通过',{kind:'review',verdict:'pass'}),
+  ],{proposalId:'visual-edit'},[{id:'visual-edit',runId:'team-visual',state:'ready',target:{file:'index.html',selector:'main'},files:['index.html']}]);
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
@@ -82,6 +118,8 @@ async function verify() {
   assert.ok(calls.some(call=>call.query===exact));assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-result-0"] mark').textContent),exact);
   await click(result);await present(match);assert.equal(await read(match),exact);
   assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.step-response')?.dataset.testid),'reply-'+stepId);
+  assert.equal(await read('collaboration-process-'+runId,'tagName'),undefined);
+  assert.ok(await read('open-parallel-'+runId,'tagName'));
   await shortcut();await present(input);assert.equal(await read(input,'value'),exact);
   await query('分页资料','title');await present('history-search-next');await key(input,'PageDown');await wait('第二页',async()=>String(await read('history-search-count')).includes('31–37'));
   await key(input,'PageUp');await wait('第一页',async()=>String(await read('history-search-count')).includes('1–30'));
@@ -101,6 +139,40 @@ async function verify() {
   await wait('旧执行拒绝定位',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
   changeAttempt=false;replacePath=true;await shortcut();await present(input);await query('docs/source','file');await click(result);
   await wait('原文邻近内容已变',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));assert.equal(await read(match,'tagName'),undefined);
+  const switchTo=async id=>{await click('thread-'+id);await present('run-'+id);};
+  const processId='collaboration-process-team-summary',final='final-result-team-summary';
+  await switchTo('team-summary');
+  assert.equal(await dom(()=>document.querySelector('[data-testid="final-result-team-summary"]').dataset.stepId),'team-close');
+  assert.equal(await read(processId,'open'),false);
+  assert.equal(await dom(()=>document.querySelectorAll('[data-testid="reply-team-close"]').length),1);
+  await wait('首屏露出长交付开头',()=>dom(()=>{
+    const heading=document.querySelector('[data-testid="final-result-team-summary"] h3').getBoundingClientRect();
+    const transcript=document.querySelector('[data-testid="transcript"]').getBoundingClientRect();
+    return heading.top>=transcript.top-1 && heading.bottom<=transcript.bottom;
+  }));
+  await dom(()=>document.querySelector('[data-testid="collaboration-process-team-summary"] > summary').click());
+  await wait('协作过程手动展开',()=>read(processId,'open'));
+  assert.match(await read(processId),/派活说明/);
+  await switchTo('team-return');assert.match(await read('final-result-team-return'),/返回后实际交付/);
+  await switchTo('team-summary');assert.equal(await read(processId,'open'),false);assert.ok(await read(final));
+  await shortcut();await present(input);await query('历史过程唯一关键词','reply');await click(result);await present(match);
+  assert.equal(await read(processId,'open'),true);
+  assert.equal(await read(match),'历史过程唯一关键词');
+  assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('details')?.dataset.testid),processId);
+  await switchTo('team-failed');
+  assert.match(await read('run-attention-team-failed'),/验收仍待验证/);
+  assert.ok(await read('retry-failed-review','tagName'));
+  assert.equal(await read('final-result-team-failed','tagName'),undefined);
+  await switchTo('team-cancelled');
+  assert.match(await read('run-attention-team-cancelled'),/任务已取消.*已停止审查/s);
+  assert.ok(await read('retry-cancelled-review','tagName'));
+  await switchTo('team-verification');
+  assert.match(await read('run-attention-team-verification'),/项目验证失败/);
+  await switchTo('team-visual');
+  assert.match(await read('view-proposal-team-visual'),/待你采纳/);
+  assert.equal(await read('final-result-team-visual','tagName'),undefined);
+  assert.equal(await read('collaboration-process-team-visual','tagName'),undefined);
+  console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
 }
 verify().then(()=>app.exit(0),error=>{console.error(error.stack || error);app.exit(1);});

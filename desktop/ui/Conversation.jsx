@@ -168,18 +168,56 @@ function RunSupplements({thread,run,hit,onInspect,onReuse,onRevise,onSendNext,pe
   });
 }
 
+function collaborationView(run,steps) {
+  if(run.parallel || run.proposalId ||
+    new Set(steps.map(step=>step.roleId || step.roleName).filter(Boolean)).size<2) return null;
+  if(isActive(run.state)) return {running:steps.filter(step=>step.state==='running' || canRetry(step.state))};
+
+  const receipt=run.deliveryChecks?.at(-1);
+  const required=run.requiredTest && run.verifications?.findLast(record=>record.required && record.scriptId===run.requiredTest);
+  const latest=run.verifications?.at(-1);
+  const failedVerification=[required,latest].find(record=>['failed','interrupted'].includes(record?.state));
+  const failedDelivery=receipt?.state==='failed';
+  const failedSteps=steps.filter(step=>['failed','interrupted'].includes(step.state) ||
+    step.state==='cancelled' && (step.startedAt || step.error));
+  const unresolvedReviews=steps.filter(step=>['fail','unverified'].includes(step.verdict) &&
+    !steps.some(check=>check.repairOfStepId===step.id && check.state==='completed' && check.verdict==='pass'));
+  const attention=canRetry(run.state) || failedDelivery || Boolean(failedVerification) || failedSteps.length>0 || unresolvedReviews.length>0;
+  if(attention) {
+    const issues=failedSteps.length?failedSteps:unresolvedReviews.length?unresolvedReviews:
+      steps.filter(step=>step.state==='cancelled').slice(0,1);
+    return {issues,failedDelivery,failedVerification};
+  }
+  if(run.state!=='completed' || !steps.every(step=>['completed','skipped'].includes(step.state))) return null;
+  const answers=steps.filter(step=>step.state==='completed' && !step.handoff && step.kind!=='plan' &&
+    (step.kind!=='review' || step.verdict==='pass') && step.output?.trim());
+  const accepted=receipt?.state==='passed' && answers.find(step=>step.id===receipt.replyStepId);
+  const result=(accepted?.deliveryRemediation?.scopes?.includes('reply') && accepted) ||
+    answers.findLast(step=>step.kind==='summary') || accepted ||
+    answers.findLast(step=>!step.deliveryRemediation || step.deliveryRemediation.scopes?.includes('reply'));
+  return {result};
+}
+
 export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
   const atBottom=useRef(true);
   const lastThread=useRef(null);
+  const lastPriority=useRef(null);
   useLayoutEffect(()=>{
     const el=scroll.current;
     if (!el || !visible) return;
     if(hit) {atBottom.current=false;lastThread.current=thread?.id;return;}
-    if (lastThread.current!==thread?.id) {atBottom.current=true;lastThread.current=thread?.id;}
-    if(atBottom.current) el.scrollTop=el.scrollHeight;
+    const changedThread=lastThread.current!==thread?.id;
+    if(changedThread) {atBottom.current=true;lastThread.current=thread?.id;}
+    const priority=el.querySelector('.transcript-inner > .run-block:last-child > [data-run-priority]');
+    const changedPriority=lastPriority.current!==priority;
+    lastPriority.current=priority;
+    if(atBottom.current) {
+      if(priority && (changedThread || changedPriority)) el.scrollTop+=priority.getBoundingClientRect().top-el.getBoundingClientRect().top;
+      else el.scrollTop=el.scrollHeight;
+    }
   },[thread,visible,hit]);
   return <div ref={scroll} className={'transcript'+(!thread?.runs?.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
     {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
@@ -191,18 +229,17 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       const ciRepair=run.source?.kind==='ci-repair';
       const promptHit=runHit?.valuePath?.at(-1)==='prompt';
       const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
-      return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
-        <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
-        {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" onClick={()=>onInspect(run.source.runId,run.source.stepId)}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine} 行返工</button></div>}
-        <div className="user-message">
-          <div className="user-meta">{ciRepair?'GitHub 检查返工':run.source?.kind==='automation'?'规则派发':'你'}<span>{timeText(run.createdAt)}</span></div>
-          <div className="user-bubble">{ciRepair?<details className="text-fold" open={promptHit?true:undefined}>
-            <summary>修复 PR #{run.source.prNumber} 的检查「{run.source.check}」</summary>
-            <pre>{prompt}</pre>
-          </details>:prompt}</div>
-        </div>
-        {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
-        <div className="responses">{steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id).map(step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
+      const collaboration=collaborationView(run,steps);
+      const {running,result,issues,failedDelivery,failedVerification}=collaboration || {};
+      const replies=steps.filter(step=>step.state!=='queued' && step.state!=='skipped' || selected?.stepId===step.id);
+      const process=collaboration?replies.filter(step=>step!==result && !issues?.includes(step) && !running?.includes(step)):[];
+      const runError=(runHit?.field==='error' || run.error && !failedDelivery &&
+        run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
+        <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
+      const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
+      const verificationLink=(record,recordId)=><button type="button" className="workflow-capture" data-testid={'open-verification-'+run.id} onClick={()=>onVerification(run.id,recordId)}><Icon name="verify" size={13}/>
+        项目验证{({passed:'通过',failed:'失败',running:'中',interrupted:'已中断'})[record.state] || ''}</button>;
+      const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id}>
           <Avatar role={step} small/>
           <div className="response-content">
             <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button></div>
@@ -217,20 +254,46 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending}/>}
           </div>
-        </article>)}</div>
+        </article>;
+      return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
+        <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
+        {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" onClick={()=>onInspect(run.source.runId,run.source.stepId)}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine} 行返工</button></div>}
+        <div className="user-message">
+          <div className="user-meta">{ciRepair?'GitHub 检查返工':run.source?.kind==='automation'?'规则派发':'你'}<span>{timeText(run.createdAt)}</span></div>
+          <div className="user-bubble">{ciRepair?<details className="text-fold" open={promptHit?true:undefined}>
+            <summary>修复 PR #{run.source.prNumber} 的检查「{run.source.check}」</summary>
+            <pre>{prompt}</pre>
+          </details>:prompt}</div>
+        </div>
+        {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
+        {(!collaboration || running) && <div className="responses">{(running || replies).map(reply)}</div>}
+        {result && <div className="run-priority" data-run-priority="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
+          <h3>最终交付</h3>{reply(result)}
+        </div>}
+        {issues && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
+          <h3>{run.state==='cancelled'?'任务已取消':'需要处理'}</h3>
+          {runError}
+          {issues.map(reply)}
+          {failedDelivery && receipt}
+          {failedVerification && verificationLink(failedVerification,failedVerification.id)}
+        </div>}
         {run.supplements?.length>0 && <RunSupplements thread={thread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
           onRevise={onReviseSupplement} onSendNext={onSendQueuedSupplement} pending={pending}/>}
-        {(runHit?.field==='error' || run.error && run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) && <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>}
+        {!issues && runError}
         <RecoveryLog recovery={run.recovery} policy={run.source?.recoveryPolicy} steps={steps} testId={'recovery-log-'+run.id}/>
-        <DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>
+        {!failedDelivery && receipt}
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {onGitDelivery && (run.gitDelivery || run.taskChanges?.length || run.parallel?.applied || edit?.state==='accepted') && <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
             onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>{run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>}
-          {verification && <button type="button" className="workflow-capture" data-testid={'open-verification-'+run.id} onClick={()=>onVerification(run.id)}><Icon name="verify" size={13}/>
-            项目验证{({passed:'通过',failed:'失败',running:'中',interrupted:'已中断'})[verification.state] || ''}</button>}
+          {verification && !failedVerification && verificationLink(verification)}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
+        {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}
+          open={process.some(step=>step.id===selected?.stepId)?true:undefined}>
+          <summary>查看协作过程</summary>
+          <div className="responses">{process.map(reply)}</div>
+        </details>}
       </section>;
     })}</div>}
   </div>;
