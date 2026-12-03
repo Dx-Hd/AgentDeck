@@ -138,6 +138,7 @@ class Store {
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000; CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, body TEXT NOT NULL);');
     installHistoryRevisions(this.db);
     this.putThread = this.db.prepare('INSERT INTO threads(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body');
+    this.getThread = this.db.prepare('SELECT body FROM threads WHERE id=?');
     this.putSetting = this.db.prepare('INSERT INTO settings(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
     this.settings = new Map(this.db.prepare('SELECT key,body FROM settings').all().map(row => [row.key, JSON.parse(row.body)]));
     this.threads = new ThreadRecords(this.db.prepare('SELECT id,body FROM threads').iterate());
@@ -169,6 +170,10 @@ class Store {
       }
       if (changed) this.save(thread);
     }
+  }
+  readArchivedThread(id) {
+    const row=this.getThread.get(id);
+    return row ? JSON.parse(row.body) : null;
   }
 
   set(key, value) {

@@ -35,6 +35,7 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'chooseDirectory','taskBoard','saveProjectTeam','projectTeamVerification','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
   'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','transferRunStep','recheckRequiredTest',
   'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus','gitDeliveryFailure','gitDeliveryRepair','gitDeliveryOpenArtifact',
+  'saveDeliveryRecord',
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
   'automationOverview','readCodexRateLimits','cancelCodexRateLimits',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage',

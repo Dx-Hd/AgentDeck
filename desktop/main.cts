@@ -23,6 +23,7 @@ const {Engine} = require('./core/engine.cjs');
 const {WorkspaceFeed}=require('./core/workspace-feed.cjs');
 const {getTaskBoard}=require('./core/task-board.cjs');
 const {GitDelivery}=require('./core/git-delivery.cjs');
+const {saveDeliveryRecord}=require('./core/delivery-record.cjs');
 const providers = require('./core/providers.cjs');
 const {Plugins} = require('./core/plugins.cjs');
 const {Automations} = require('./core/automations.cjs');
@@ -210,6 +211,8 @@ function registerHandlers() {
     adoptionUndoApply:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>;reviewKey:string})=>engine.adoptionUndoApply(ref),
     reviewDiff:(ref:RunRef & {stepId?:string;proposalId?:string;selection:unknown})=>engine.reviewDiff(ref),
     gitDeliveryPreview:(ref:RunRef & {files?:string[]})=>engine.gitDeliveryPreview(ref),
+    saveDeliveryRecord:(ref:RunRef & {stepId:string;attempt:number})=>
+      saveDeliveryRecord(store,ref,options=>dialog.showSaveDialog(window,options)),
     gitDeliveryCommit:(ref:RunRef & {files:string[];reviewKey:string;message:string})=>engine.gitDeliveryAction('commit',ref),
     gitDeliveryPush:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('push',ref),
     gitDeliveryPullRequest:(ref:RunRef & {remote:string;title:string})=>engine.gitDeliveryAction('pullRequest',ref),

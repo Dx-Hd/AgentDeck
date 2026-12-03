@@ -2,6 +2,7 @@
 
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {requiredTestError,reviewContinuationError}=require('./project-verification.cjs');
+const {taskTitle}=require('./final-delivery-view.cjs');
 
 const recentLimit=40;
 const projectKey=path=>path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
@@ -120,10 +121,6 @@ function runEntry(run,edit,isLatest) {
   return null;
 }
 
-function titleText(value) {
-  return typeof value==='string'?value.slice(0,220).replace(/\s+/g,' ').trim().slice(0,150):'';
-}
-
 function completionTime(run,edit) {
   // Historical runs must pass the same checks even when the active board
   // hides their old attention items.
@@ -167,7 +164,7 @@ function getTaskBoard(threads,options) {
         !thread.runs.some(item=>item!==run && ['queued','running'].includes(item.state))
         ?{stepId,expectedAttempt}:undefined;
       rows.push({id:`${thread.id}/${run.id}`,threadId:thread.id,runId:run.id,kind,status,project:thread.project || '',
-        title:titleText(run.prompt) || titleText(thread.title) || '任务对话',updatedAt:at || run.finishedAt || run.createdAt || thread.updatedAt || 0,
+        title:taskTitle(thread,run),updatedAt:at || run.finishedAt || run.createdAt || thread.updatedAt || 0,
         ...(kind==='visual'?{proposalId:edit.id}:{}),...(stepId?{stepId}:{}),...(panel?{panel}:{}),...(detail?{detail}:{}),...(recordId?{recordId}:{}),
         ...(reviewContinuation?{panel:'verification',reviewContinuation}:{})});
     }

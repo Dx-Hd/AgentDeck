@@ -1,0 +1,105 @@
+'use strict';
+
+const {validReviewFile}=require('./diff-lines.cjs');
+const {writeUtf8File}=require('./manifest-intake.cjs');
+const {collaborationView,finalChanges,taskTitle,verificationKind,verificationStatus}=require('./final-delivery-view.cjs');
+const {isProjectTestScriptId}=require('./project-commands.cjs');
+
+const timestamp=value=>Number.isFinite(value) && value>0 && Number.isFinite(new Date(value).getTime())
+  ?new Date(value).toISOString():'';
+const markdownText=value=>value.replace(/[&<>\\*_#\x60[\]~]/g,
+  character=>/[&<>]/.test(character)?{'&':'&amp;','<':'&lt;','>':'&gt;'}[character]:'\\'+character);
+const hash=value=>typeof value==='string' && /^[a-f\d]{64}$/i.test(value);
+
+function suggestedFilename(title) {
+  let name=Array.from(title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_')).slice(0,120).join('').replace(/^[. ]+|[. ]+$/g,'');
+  if(/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])\s*(?:\.|$)/i.test(name)) name='_'+name;
+  return (name || '交付记录')+'.md';
+}
+
+function changedFiles(thread,run) {
+  const files=Array.isArray(run.taskChanges)
+    ?run.taskChanges.filter(entry=>entry && !entry.conflict && entry.before!==entry.after &&
+      (entry.before===null || hash(entry.before)) && (entry.after===null || hash(entry.after))).map(entry=>entry.file)
+    :finalChanges(run,thread.project).map(([file])=>file);
+  return [...new Set(files.filter(validReviewFile))];
+}
+
+function codeSpan(value) {
+  const delimiter=String.fromCharCode(96).repeat(1+Math.max(0,...Array.from(value.matchAll(/\x60+/g),match=>match[0].length)));
+  return delimiter+' '+value+' '+delimiter;
+}
+
+function verificationLines(run) {
+  const rows=[];
+  const append=(text,at)=>rows.push('- '+text+(at?' · '+at:''));
+  for(const record of run.verifications || []) {
+    if(!record || !['test','browser'].includes(record.kind) || !['passed','failed','interrupted'].includes(record.state)) continue;
+    const exit=Number.isInteger(record.exitCode)?record.exitCode:null;
+    const results=Array.isArray(record.results)?record.results:[];
+    if(record.state==='passed' && (record.kind==='test' && exit!==null && exit!==0 ||
+      record.kind==='browser' && results.some(item=>item?.state!=='passed'))) continue;
+    let script='';
+    if(record.kind==='test') {
+      if(isProjectTestScriptId(record.scriptId)) script='（'+record.scriptId+'）';
+      else if(typeof record.command==='string') {
+        const legacy=/^npm (?:run )?(\S+)$/.exec(record.command);
+        if(legacy && isProjectTestScriptId('npm:'+legacy[1])) script='（'+record.command+'）';
+      }
+    }
+    const outcome=record.kind==='test' && exit!==null?' · 退出码 '+exit:
+      record.kind==='browser' && record.state==='passed' && results.length?' · '+results.length+' 项通过':'';
+    append(verificationKind(record)+script+' · '+verificationStatus[record.state]+outcome,timestamp(record.finishedAt));
+  }
+  if(run.acceptance || run.source?.acceptance) {
+    for(const record of run.deliveryChecks || []) {
+      if(['passed','failed'].includes(record?.state)) append('交付验收 · '+verificationStatus[record.state],timestamp(record.checkedAt));
+    }
+  }
+  return rows;
+}
+
+function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
+  const run=thread?.runs.find(item=>item.id===runId);
+  const records=run?.verifications;
+  const result=run && collaborationView(run,run.steps,records?.findLast(record=>record?.kind==='browser'),
+    records?.findLast(record=>record?.kind==='test'),records?.findLast(record=>record?.state))?.result;
+  if(!result?.id || result.id!==stepId || (result.attempt || 1)!==attempt) {
+    throw new Error('这轮最终交付已变化或不可保存，请重新打开任务。');
+  }
+
+  const title=taskTitle(thread,run);
+  const at=timestamp(run.finishedAt) || run.steps.map(step=>timestamp(step.finishedAt)).sort().at(-1);
+  const sections=['# '+markdownText(title)];
+  if(at) sections.push('完成时间 · '+at);
+  const files=changedFiles(thread,run);
+  const verified=verificationLines(run);
+  const git=[];
+  const {commit,pr}=run.gitDelivery || {};
+  if(typeof commit==='string' && /^[a-f\d]{40}(?:[a-f\d]{24})?$/i.test(commit)) {
+    git.push('- 提交 '+commit);
+    if(pr?.isDraft===true && Number.isSafeInteger(pr.number) && pr.number>0) {
+      const url=typeof pr.url==='string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/i.test(pr.url) &&
+        pr.url.endsWith('/'+pr.number)?' · <'+pr.url+'>':'';
+      git.push('- 草稿 PR #'+pr.number+url);
+    }
+  }
+  if(files.length) sections.push('## 改动文件\n\n'+files.map(file=>'- '+codeSpan(file)).join('\n'));
+  if(verified.length) sections.push('## 验证结果\n\n'+verified.join('\n'));
+  if(git.length) sections.push('## Git 交付\n\n'+git.join('\n'));
+  sections.push('## 最终回复原文');
+  return {defaultPath:suggestedFilename(title),body:sections.join('\n\n')+'\n\n'+result.output};
+}
+
+async function saveDeliveryRecord(store,ref,choosePath) {
+  if(!ref || typeof ref.threadId!=='string' || typeof ref.runId!=='string' || typeof ref.stepId!=='string' ||
+    !Number.isSafeInteger(ref.attempt) || ref.attempt<1) throw new Error('请选择要保存的最终交付。');
+  const record=buildDeliveryRecord(store.readArchivedThread(ref.threadId),ref);
+  const result=await choosePath({title:'保存交付记录',defaultPath:record.defaultPath,
+    filters:[{name:'Markdown',extensions:['md']}]});
+  if(result.canceled || !result.filePath) return false;
+  await writeUtf8File(result.filePath,record.body);
+  return true;
+}
+
+module.exports={saveDeliveryRecord};

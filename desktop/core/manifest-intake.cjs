@@ -12,7 +12,11 @@ async function writeManifest(file,value,{maxBytes}={}) {
     body=JSON.stringify(value);
     if(Buffer.byteLength(body)>maxBytes) throw new Error('清单超过可导出的文件大小。');
   }
-  const staging=path.join(path.dirname(file),'.agentdeck-manifest-'+randomUUID()+'.tmp');
+  await writeUtf8File(file,body);
+}
+
+async function writeUtf8File(file,body) {
+  const staging=path.join(path.dirname(file),'.agentdeck-'+randomUUID()+'.tmp');
   const handle=await fs.open(staging,'wx');
   try {
     try {await handle.writeFile(body,'utf8');await handle.sync();} finally {await handle.close();}
@@ -66,4 +70,4 @@ class ManifestIntake {
   }
 }
 
-module.exports={ManifestIntake,writeManifest};
+module.exports={ManifestIntake,writeManifest,writeUtf8File};
