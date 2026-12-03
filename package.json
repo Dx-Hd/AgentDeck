@@ -1,7 +1,7 @@
 {
   "name": "agentdeck",
   "productName": "AgentDeck",
-  "version": "2.5.7",
+  "version": "2.5.8",
   "private": true,
   "description": "Windows 多 AI 职位协作工作台",
   "main": "desktop/main.cjs",
@@ -10,6 +10,7 @@
   },
   "scripts": {
     "test": "node --test desktop/tests/*.test.cjs desktop/sample/search.test.cjs",
+    "test:windows-ui": "node desktop/scripts/test-windows-ui.mjs",
     "build": "npm run build:main && npm run build:ui",
     "build:main": "node desktop/scripts/build-main.mjs",
     "build:ui": "node desktop/scripts/build-ui.mjs",

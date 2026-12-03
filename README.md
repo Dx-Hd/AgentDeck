@@ -12,6 +12,9 @@ npm test
 npm start
 ~~~
 
+在 Windows 上从 AgentDeck 打开本项目的一轮任务，在右侧「验证」选择 `test:windows-ui` 并运行，同一轮会保存验证结果。
+也可以在仓库根目录运行 `npm run test:windows-ui`。
+
 运行 npm run package:win 可构建便携版，默认输出到 release/Windows。
 
 - [Windows 使用与开发说明](desktop/README.md)
