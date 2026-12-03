@@ -443,9 +443,10 @@ async function open() {
   packs=new ExtensionPacks({store,plugins,workflows,onChange:broadcast});
   compatibility=new CliCompatibility({store,adapters,overrides:()=>engine.overrides,
     onChange:()=>broadcastSettings(()=>({compatibility:compatibility.snapshot()}))});
+  engine.readAutomationQuota=(signal:AbortSignal,reservePercent:number)=>engine.readAutomationCodexQuota(dataDir,signal,reservePercent);
   automations=new Automations({store,
     dispatch:job=>job.workflow?engine.dispatchWorkflow(job):engine.dispatchAutomation(job),
-    readCodexQuota:(signal,reservePercent)=>engine.readAutomationCodexQuota(dataDir,signal,reservePercent),
+    readCodexQuota:engine.readAutomationQuota,
     resolveCommand:ref=>plugins.resolve(ref),resolveWorkflow:(ref,context)=>workflows.resolve(ref,context),
     onChange:()=>broadcastSettings(()=>({automations:automations.snapshot()}))});
   feed=new WorkspaceFeed({engine,globals:()=>({...engine.globals(),...workspaceSettings()}),automations:()=>automations.snapshot()});
@@ -502,7 +503,7 @@ if(app.requestSingleInstanceLock()) {
   app.on('window-all-closed',()=>app.quit());
   app.on('before-quit',event=>{
     if(closing || !engine) return;
-    event.preventDefault();closing=true;
+    event.preventDefault();closing=true;engine.closing=true;
     powerMonitor.removeListener('resume',wakeScheduler);
     tray?.destroy();tray=null;
     for(const child of loginChildren.values()) child.kill();

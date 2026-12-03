@@ -27,6 +27,7 @@ const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-suppl
 const {settleRequiredTest,reviewContinuationError,automaticReviewStep}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
+const {codexQuotaSkipReason}=require('./codex-provider.cjs');
 
 const live = state => state === 'running' || state === 'queued';
 const now = () => Date.now();
@@ -512,12 +513,24 @@ class Engine {
     if(!['ready','unchanged','failed'].includes(edit.state) || this.commits.has(edit.id)) throw new Error('这条试改当前不能放弃。');
     edit.state='discarded';edit.error='';edit.updatedAt=now();this.save(thread);
   }
-  enqueue(thread,run) { this.pending.push({thread,run}); setImmediate(()=>this.pump()); }
+  markProjectWait(thread,run) {
+    if(run.awaitingQuotaRecheck || run.source?.kind!=='automation' || run.source.codexReservePercent==null ||
+        run.steps.some(step=>step.startedAt || step.state==='completed' || step.attemptHistory?.some(attempt=>attempt.startedAt))) return;
+    // Preserve the wait across interruption, including a manual continuation after reopen.
+    run.awaitingQuotaRecheck=true;
+    this.save(thread);
+  }
+  enqueue(thread,run) {
+    const key=thread.project.toLowerCase();
+    if(this.busyProjects.has(key)) this.markProjectWait(thread,run);
+    this.pending.push({thread,run});
+    setImmediate(()=>this.pump());
+  }
   pump() {
     if(this.closing) return;
     for(let i=0;i<this.pending.length;) {
       const {thread,run}=this.pending[i]; const key=thread.project.toLowerCase();
-      if(this.busyProjects.has(key)) {i++;continue;}
+      if(this.busyProjects.has(key)) {this.markProjectWait(thread,run);i++;continue;}
       this.pending.splice(i,1);
       if(run.state!=='queued') continue;
       const control=new AbortController(); this.active.set(run.id,control);this.setProjectBusy(thread,true);
@@ -991,6 +1004,17 @@ class Engine {
     return record.reviewContinuation.state==='resumed';
   }
   async execute(thread,run,signal) {
+    if(run.awaitingQuotaRecheck) {
+      const reason=await codexQuotaSkipReason(this.readAutomationQuota,signal,run.source.codexReservePercent);
+      const cancelled=signal.aborted || this.closing;
+      if(cancelled || reason) {
+        run.state=cancelled?'cancelled':'skipped';
+        run.error=cancelled?'已停止派活。':reason;
+        for(const step of run.steps) if(live(step.state)) step.state=run.state;
+        run.finishedAt=now();this.save(thread);
+        return;
+      }
+    }
     run.state='running';this.save(thread);
     let project=thread.project;
     const directories=run.parallel?await this.parallel.prepare(thread,run):null;
@@ -1135,6 +1159,7 @@ class Engine {
       (step.supplementSubmissions ||= []).push({attempt,ids:control.supplementIds,count:supplements.length,submittedAt:now()});
       this.stream(thread,run,step);
     };
+    delete run.awaitingQuotaRecheck;
     step.state='running';step.startedAt=now();step.detail='正在连接工具';step.error='';step.output='';
     step.failure=undefined;
     step.rawOutput='';

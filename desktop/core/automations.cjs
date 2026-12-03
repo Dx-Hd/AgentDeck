@@ -5,6 +5,7 @@ const path = require('node:path');
 const {directory} = require('./workspace.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
 const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus} = require('./automation-recovery.cjs');
+const {codexQuotaSkipReason}=require('./codex-provider.cjs');
 
 const setting = 'automations.v1';
 const minute = 60000;
@@ -275,25 +276,11 @@ class Automations {
   async quotaSkip(id,reserve) {
     const controller=new AbortController();
     this.quotaReads.set(id,controller);
-    const reserveText=`${reserve}%`;
     try {
-      const result=await this.readCodexQuota?.(controller.signal,reserve);
-      if (controller.signal.aborted) return `Codex 额度读取已取消（保留 ${reserveText}），可重试。`;
-      const windows=result?.windows;
-      if (result?.status==='ready' && typeof result.aboveReserve==='boolean' && Array.isArray(windows) && windows.length &&
-          windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
-        if (result.aboveReserve) return '';
-        const remaining=result.minimumRemainingPercentText;
-        if (typeof remaining==='string' && remaining) {
-          return `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
-        }
-      }
-    } catch {
-      // A failed quota read never authorizes delivery.
+      return await codexQuotaSkipReason(this.readCodexQuota,controller.signal,reserve);
     } finally {
       this.quotaReads.delete(id);
     }
-    return `无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`;
   }
   dispatchBlock(id,trigger) {
     if (this.stopping) return '工作台正在退出，本次已跳过，可重试。';
@@ -304,12 +291,14 @@ class Automations {
     if (this.inFlight.has(id)) return this.inFlight.get(id);
     const work=Promise.resolve().then(async()=>{
       let ids=this.findReceipt(id,pending.occurrence);
+      if (this.rules.find(rule=>rule.id===id)?.pending?.occurrence!==pending.occurrence) return ids;
       const reserve=pending.codexReservePercent;
       if (!ids) {
         try {
           const project=await checkedProject(pending.project);
           const {text,pluginVersion,commandName,workflow,packId,packVersion}=await this.resolve({...pending,project});
           const source={kind:'automation',id,name:pending.name,occurrence:pending.occurrence};
+          if (reserve!=null) source.codexReservePercent=reserve;
           if (pending.deliveryDirectory) source.deliveryDirectory=pending.deliveryDirectory;
           if (pending.trigger) Object.assign(source,{trigger:pending.trigger,at:pending.at});
           if (pending.recoveryPolicy) source.recoveryPolicy=pending.recoveryPolicy;

@@ -241,10 +241,8 @@ async function verify() {
   await click('automation-codex-reserve-toggle');
   await type('automation-codex-reserve-percent','25');
   await click('automation-save');
-  const autoRule=await wait('后台补测规则保存',async()=>{
-    const value=await readRule();
-    return value.name==='后台补测交付' && value;
-  });
+  const autoRule=await wait('后台补测规则保存',async()=>
+    (await snapshot()).automations.rules.find(rule=>rule.name==='后台补测交付'));
   const runButton='automation-run-'+autoRule.id;
   const initialJournal=fs.readFileSync(journal,'utf8');
   await click(runButton);

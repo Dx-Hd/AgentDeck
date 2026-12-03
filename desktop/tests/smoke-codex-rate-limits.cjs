@@ -40,11 +40,19 @@ const providers = core('providers.cjs');
 const createProviders = providers.createProviders;
 const initial = path.join(profile, 'first', 'codex.exe');
 const next = path.join(profile, 'second', 'codex.exe');
+const modelCalls = [];
+const releaseModel = transport.deferred();
 providers.createProviders = store => {
   const selected = () => store.settings.get('tools')?.codex || initial;
   return {
     ...createProviders(store),
     findBinary: id => id === 'codex' ? selected() : null,
+    async runStep({role, project}) {
+      modelCalls.push({role:role.id, project});
+      assert.equal(modelCalls.length, 1);
+      await releaseModel.promise;
+      return {text:'占用项目槽位的职位已完成'};
+    },
     async listModels({provider}) {return {provider, models:[]};},
     async probeTools() {
       return [
@@ -199,11 +207,81 @@ async function verify() {
   }), /已跳过.*最低剩余额度 78%，保留 100%/);
   assert.equal((await snapshot()).threads.length, 0);
 
+  win.showInactive();
+  await wait('实际 Electron 窗口可见', () => win.isVisible());
+  const saveRule = async (name, prompt) => {
+    await click('automation-new');
+    await wait('新规则编辑窗口', () => read('automation-editor', 'open'));
+    await input('automation-name', name);
+    await input('automation-text', prompt);
+    await input('automation-role', 'developer');
+    await click('automation-codex-reserve-toggle');
+    await wait('新规则保留输入', () => read('automation-codex-reserve-percent', 'tagName'));
+    await input('automation-codex-reserve-percent', '60');
+    await click('automation-save');
+    const saved = await wait(name, async () => (await snapshot()).automations.rules.find(item => item.name === name));
+    await wait('规则详情已就绪', () => read('automation-run-'+saved.id, 'tagName'));
+    return saved;
+  };
+  const ruleHistory = async id => (await snapshot()).automations.rules.find(item => item.id === id)?.history[0];
+  const blocker = await saveRule('占用项目槽位', '保持第一个规则的职位运行。');
+  await click('automation-run-'+blocker.id);
+  const blockerRead = await wait('第一条规则预约额度', () => requests[7]);
+  assert.equal(blockerRead.binary, next);
+  blockerRead.response.resolve({rateLimits:{primary:{usedPercent:20}}});
+  await wait('第一条规则已派职位', () => modelCalls.length === 1);
+  assert.deepEqual(modelCalls, [{role:'developer', project}]);
+  const originalPrompt = '保留此规则的原任务输入。';
+  const waiting = await saveRule('排队额度复查', originalPrompt);
+  await click('automation-run-'+waiting.id);
+  const queuedRead = await wait('第二条规则预约额度', () => requests[8]);
+  assert.equal(queuedRead.binary, next);
+  queuedRead.response.resolve({rateLimits:{primary:{usedPercent:20}}});
+  const queued = await wait('第二条规则已有等待中的对话', async () => {
+    const entry = await ruleHistory(waiting.id);
+    return entry?.state === 'queued' && entry;
+  });
+  assert.equal(requests.length, 9);
+  assert.equal(modelCalls.length, 1);
+  releaseModel.resolve();
+  const recheck = await wait('项目槽位释放后重新读取额度', () => requests[9]);
+  assert.equal(recheck.binary, next);
+  recheck.response.resolve({rateLimits:{primary:{usedPercent:5}, secondary:{usedPercent:40}}});
+  const queuedReason = 'Codex 最低剩余额度 60%，保留 60%，本次已跳过。';
+  const waitingHistory = 'automation-history-'+waiting.id;
+  assert.match(await wait('规则历史显示排队后的跳过原因', async () => {
+    const value = await read(waitingHistory, 'textContent');
+    return value?.includes(queuedReason) && value;
+  }), /已跳过/);
+  const afterQueue = await ruleHistory(waiting.id);
+  assert.deepEqual([afterQueue.state, afterQueue.error, afterQueue.threadId, afterQueue.runId],
+    ['skipped', queuedReason, queued.threadId, queued.runId]);
+  assert.equal((await ruleHistory(blocker.id)).state, 'completed');
+  assert.equal(modelCalls.length, 1);
+  await click('automation-open-'+queued.runId);
+  const queuedRun = 'run-'+queued.runId;
+  assert.match(await wait('原任务对话显示同一原因', async () => {
+    const value = await read(queuedRun, 'textContent');
+    return value?.includes(queuedReason) && value;
+  }), /已跳过/);
+  await click('nav-automations');
+  await wait('返回规则列表', () => read('automation-rule-'+waiting.id, 'tagName'));
+  await click('automation-rule-'+waiting.id);
+  await click('automation-edit-'+waiting.id);
+  await wait('重新打开原规则编辑窗口', () => read('automation-editor', 'open'));
+  assert.equal(await read('automation-text', 'value'), originalPrompt);
+  assert.equal(await read('automation-project', 'value'), project);
+  assert.equal(await read('automation-role', 'value'), 'developer');
+  assert.equal(await read('automation-codex-reserve-toggle', 'checked'), true);
+  assert.equal(await read('automation-codex-reserve-percent', 'value'), '60');
+  await dom(() => document.querySelector('[aria-label="关闭规则编辑"]').click());
+  await click('automation-rule-'+rule.id);
+
   await wait('规则可再次运行', async () => (await read(run, 'disabled')) === false);
   await click(run);
-  const closingRule = await wait('再次读取额度', () => requests[7]);
+  const closingRule = await wait('再次读取额度', () => requests[10]);
   await open();
-  const closing = await start(8);
+  const closing = await start(11);
   win.close();
   assert.equal(win.isDestroyed(), false);
   assert.equal(closing.signal.aborted, true);
@@ -220,19 +298,21 @@ async function verify() {
   const db = new DatabaseSync(path.join(profile, 'workspace.sqlite'), {readOnly:true});
   try {
     await wait('取消读取后的持久化跳过记录', () => {
-      const [saved] = JSON.parse(db.prepare('SELECT body FROM settings WHERE key=?').get('automations.v1').body);
+      const saved = JSON.parse(db.prepare('SELECT body FROM settings WHERE key=?').get('automations.v1').body).find(item => item.id === rule.id);
       if (saved.pending) return false;
       assert.equal(saved.enabled, true);
       assert.equal(saved.history.length, 2);
       assert.equal(saved.history[0].state, 'skipped');
       assert.match(saved.history[0].error, /读取已取消.*可重试/);
       assert.equal(saved.history[1].occurrence, skipped.occurrence);
-      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 2);
+      const archived = JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(queued.threadId).body).runs[0];
+      assert.equal(archived.error, queuedReason);
       return true;
     });
   } finally {db.close();}
   console.log('PASS Codex quota card: idle with the default project, manual and duplicate clicks, loading, window labels and reset, login error and retry, stale navigation and CLI responses, window close.');
-  console.log('PASS 自动化额度保留：编辑默认关闭、保存并显示 100%、立即运行后显示 78% 跳过、托盘继续确认、退出取消并写入可重试历史、持久化任务数为 0。');
+  console.log('PASS 自动化额度保留：预约发现到线时创建零任务；同项目排队后复查到 60% 时仅启动第一条，历史和原对话保留跳过原因，编辑器保留原输入；退出取消未完成的预约读取。');
 }
 
 verify().then(() => app.exit(0), error => {console.error(error.stack || error); app.exit(1);});

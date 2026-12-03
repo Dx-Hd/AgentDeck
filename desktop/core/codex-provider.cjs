@@ -98,6 +98,27 @@ async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
   }
 }
 
+async function codexQuotaSkipReason(read, signal, reserve) {
+  const reserveText=`${reserve}%`;
+  try {
+    const result=await read?.(signal,reserve);
+    const windows=result?.windows;
+    if (!signal.aborted && result?.status==='ready' && typeof result.aboveReserve==='boolean' &&
+        Array.isArray(windows) && windows.length &&
+        windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
+      if (result.aboveReserve) return '';
+      const remaining=result.minimumRemainingPercentText;
+      if (typeof remaining==='string' && remaining) {
+        return `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
+      }
+    }
+  } catch {
+    // A failed quota read never authorizes delivery.
+  }
+  if (signal.aborted) return `Codex 额度读取已取消（保留 ${reserveText}），可重试。`;
+  return `无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`;
+}
+
 function sessionOptions(role, project) {
   const config = { sandbox_workspace_write: {
     writable_roots: [project], network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
@@ -437,4 +458,4 @@ async function compactCodex(options) {
   });
 }
 
-module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits };
+module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits, codexQuotaSkipReason };
