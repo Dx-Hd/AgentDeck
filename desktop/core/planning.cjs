@@ -26,9 +26,75 @@ function explicitlyRequestsEdit(text) {
     || /请[^。！？；;，,\r\n]{1,60}?并(?:写入|写到|写进|落盘)/u.test(instruction);
 }
 
-function reviewOnly(text) {
+const quotedText=/「[^」\r\n]*」|『[^』\r\n]*』|“[^”\r\n]*”|"[^"\r\n]*"|\x60[^\x60\r\n]*\x60/gu;
+const textItem=/(?:提示(?:语|信息|文案|文字|内容)?|文案|副标题|标题|说明|标签|文字|句子|段落)$/u;
+const editItem=/^(?:修复|修改|改动|更改|更新|替换|编辑|调整|改写|重写|重构|删除|移除|改(?!完|好|后))\s*(.+?)(?:\s*(?:改[成为]|[成为])\s*\uFFFC)?$/u;
+const editTo=/^(?:把|将)\s*(.+?)\s*(?:改[成为]|修改为|换成|换为|替换为|更新为)\s*\uFFFC$/u;
+const editProhibition=/(?:不要|不得|禁止|不用|暂不|不允许|不能|不准|(?<![分特个识辨鉴甄区类级性差])别)(?:现在|当前|直接|实际|任何|一切|\s)*(?:修改|改动|变更|更改|编辑|写入|实施|落盘|(?:改|动|写)(?:(?:任何|项目|源代码?|代码)?文件|代码)|对(?:当前|本|此|任何|项目|源代码?|代码)*文件(?:做|作|进行)(?:任何|一切)?(?:修改|改动|变更|更改|编辑))/u;
+const preserveItem=/^(?:(?:不要|不得|禁止|别|不能|不准)\s*(?:修改|改动|变更|更改|编辑)\s*(.+)|(.+?)\s*(?:不要|不得|禁止|别|不能|不准)\s*(?:修改|改动|变更|更改|编辑))$/u;
+const generalLocation=/^(?:(?:本|此|该|这个)?(?:页面|前端|项目|工作区|工作树|仓库|网站|系统|界面|产品|商城|商品搜索|搜索|查询))(?:里面?|内(?:部)?|中|上)?$/u;
+const namedRegion=/(?:页面?|界面|区(?:域|块)?|模块|面板|窗口|组件|板块|栏目|列表)(?:里面?|内(?:部)?|中|上|处)?$/u;
+const compoundEdit=/(?:并且?|也|再|同时|顺便|顺手|一并|接着|然后|随后|最后|另外)\s*(?:[：:]\s*)?(?:请\s*)?(?:把|将|修复|修改|改动|更改|更新|替换|编辑|调整|改写|重写|重构|删除|移除|改|写入|实施|新增|添加)/u;
+const verificationClause=/^(?:由|让|交给)?\s*(?:[@＠]?(?:审查员|验收员|质检员|质检同事|同事)\s*)?(?:只读\s*)?(?:验证|核对|检查|审查|复核|验收)(?:\s*(?:结果|改动|交付|文案|(?:[一二三四五六七八九十两\d]+项)?测试))?$/u;
+const textValueClause=/^([\p{Script=Han}]{1,48})的目标(?:文案|文字|内容)(?:是|为)\s*\uFFFC$/u;
+const allowedContext=/^(?:保持原文|保持原样|禁止二次委派)$/u;
+
+function textItemScope(value,{preserving=false}={}) {
+  const target=value.replace(/\s+/gu,'').replace(/^(?:那句|那条|那段)/u,'');
+  const subject=target.replace(textItem,'').replace(/(?:时)?的$/u,'');
+  if(subject===target || !/^[\p{Script=Han}a-z\d_.-]{1,48}$/iu.test(subject) ||
+    /任何|任意|所有|全部|部分|其余|其他|原来|原有|当前|现有|上述|本轮|本次|这次|全局|整轮|整个|这[句条段处里些]|那[句条段处里些]|有关|相关|和|及|与/u.test(subject) ||
+    /^(?:某?[一二三四五六七八九十两\d]*[句条段处个]|该|原)$/u.test(subject) || generalLocation.test(subject) ||
+    (preserving && namedRegion.test(subject.replace(textItem,'')))) return '';
+  return subject.toLowerCase()
+    .replace(/^(?:(?:商品)?搜索|查询)的?/u,'')
+    .replace(/(?:没有|未找到|查不到|找不到|搜不到|无)(?:匹配)?(?:结果|商品)(?:时)?|空结果/u,'空结果')
+    .replace(/网络(?:连接)?(?:失败|错误|异常)/u,'网络异常')
+    .replace(/的/gu,'');
+}
+
+// Remove only prohibitions that already affect permissions and refer to a
+// separate named item. The dispatcher receives the untouched request.
+function scopeContentPreservation(text) {
+  if(text.includes('\uFFFC')) return text;
+  const visible=text.replace(quotedText,quote=>'\uFFFC'+' '.repeat(quote.length-1));
+  const edits=[], preserved=[];
+  for(const {0:clause,index} of visible.matchAll(/[^。！？；;，,、\r\n]+/gu)) {
+    const instruction=clause.trim().replace(/^(?:[@＠][\p{L}\p{N}_-]+\s+)*(?:(?:但是?|并且?|同时|另外|此外|然后|随后|最后|接着|改完后?|完成后|顺便|顺手|一并|还|也|再|请)\s*(?:[：:]\s*)?)*/u,'');
+    if(compoundEdit.test(instruction)) return text;
+    if(allowedContext.test(instruction) || verificationClause.test(instruction)) continue;
+    const textValue=textValueClause.exec(instruction);
+    if(textValue && edits.some(edit=>edit.scope===textItemScope(textValue[1]+'提示'))) continue;
+    const keep=preserveItem.exec(instruction);
+    if(keep && editProhibition.test(instruction)) {
+      const target=keep[1] ?? keep[2];
+      // A second restriction can be captured as part of an apparent item name.
+      if(reviewOnly(target,{allowContentPreservation:false})) return text;
+      preserved.push({index,length:clause.length,scope:textItemScope(target,{preserving:true})});
+      continue;
+    }
+    // Only interpret a request whose remaining clauses each have a known purpose.
+    // A later instruction in another form might change a protected item.
+    const edit=editTo.exec(instruction) || editItem.exec(instruction.replace(/^(?:只|仅|直接|实际|先)\s*/u,''));
+    const scope=edit && textItemScope(edit[1]);
+    if(!scope) return text;
+    edits.push({index,scope});
+  }
+  const [edit]=edits;
+  if(!edit || edits.some(other=>other.scope!==edit.scope)) return text;
+  let scoped=text;
+  for(const {index,length,scope} of preserved.reverse()) {
+    if(scope && edit.index<index && !edit.scope.includes(scope) && !scope.includes(edit.scope)) {
+      scoped=scoped.slice(0,index)+' '.repeat(length)+scoped.slice(index+length);
+    }
+  }
+  return scoped;
+}
+
+function reviewOnly(text,{allowContentPreservation=true}={}) {
+  if (allowContentPreservation && editProhibition.test(text)) text=scopeContentPreservation(text);
   // Explicit prohibitions take precedence over an edit or a scoped review.
-  if (/(?:不要|不得|禁止|不用|暂不|不允许|不能|不准|(?<![分特个识辨鉴甄区类级性差])别)(?:现在|当前|直接|实际|任何|一切|\s)*(?:修改|改动|变更|更改|编辑|写入|实施|落盘|(?:改|动|写)(?:(?:任何|项目|源代码?|代码)?文件|代码)|对(?:当前|本|此|任何|项目|源代码?|代码)*文件(?:做|作|进行)(?:任何|一切)?(?:修改|改动|变更|更改|编辑))/u.test(text)
+  if (editProhibition.test(text)
     || /(?:本轮|本次|这次|当前|现在|全程)\s*不(?:再)?写(?:入)?(?:任何|项目|源代码?|代码)*文件/u.test(text)) return true;
 
   // Keep the surrounding instruction visible to the round-wide restrictions.

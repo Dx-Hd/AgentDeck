@@ -365,7 +365,8 @@ class Engine {
     if(this.closing || thread.runs.some(r=>live(r.state))) throw new Error('当前对话暂时无法接受新任务。');
     const requested=named.filter(id=>id!=='manager');
     const rework=source?.kind==='diff-review',ciRepair=source?.kind==='ci-repair';
-    const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:ciRepair?false:P.reviewOnly(rework?source.note:text),noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
+    const allowContentPreservation=!edit && !workflow && !parallel && (!source || source.kind==='followup');
+    const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:ciRepair?false:P.reviewOnly(rework?source.note:text,{allowContentPreservation}),noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
       createdAt:now(),state:'queued',error:'',steps:[]};
     if(developThenReview) run.developThenReview=true;
     const team=!edit && !parallel && this.store.projectTeam(thread.project);
@@ -385,9 +386,9 @@ class Engine {
     if(parallel) {
       run.noDelegation=true;run.handoffVersion=0;
       run.parallel={state:'preparing',prepared:false,branches:[],choices:{},checks:[]};
-      run.reviewOnly=P.reviewOnly(parallel.title);
+      run.reviewOnly=P.reviewOnly(parallel.title,{allowContentPreservation:false});
       for(const {role,goal,acceptance} of parallel.items) {
-        const step=createStep(role,'work',goal,[],run.reviewOnly || P.reviewOnly(goal));
+        const step=createStep(role,'work',goal,[],run.reviewOnly || P.reviewOnly(goal,{allowContentPreservation:false}));
         step.parallelBranchId=step.id;
         const file=normalizeBranchAcceptance(acceptance);
         if(file) {

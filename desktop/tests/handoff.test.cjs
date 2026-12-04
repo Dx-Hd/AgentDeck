@@ -9,6 +9,8 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { Store } = require('../core/store.cjs');
 const { Engine } = require('../core/engine.cjs');
 const { reviewOnly, noDelegation } = require('../core/planning.cjs');
+const { ensureSample } = require('../core/workspace.cjs');
+const { request: shopRequest, shopCase } = require('./fixtures/dispatch-access-shop.cjs');
 const H = require('../core/handoff.cjs');
 
 async function fixture(t, runStep) {
@@ -175,13 +177,13 @@ test('the historical project fallback request dispatches the developer with writ
 
 test('a request to restore the original review entry keeps both named workers within the user’s current scope', async t => {
   const calls=[];
-  const {engine,dir}=await fixture(t,async ({role,schema,project})=>{
+  const {engine,dir}=await fixture(t,async ({role,schema,project,prompt})=>{
     if(schema?.properties.tasks) return {text:JSON.stringify({reply:'已分工',tasks:[
       {key:'edit',role:'developer',goal:'写入交付',access:'write',after:[]},
       {key:'check',role:'reviewer',goal:'核对交付',access:'write',after:['edit']},
     ]})};
     if(role.id==='manager') return {text:'已汇总'};
-    calls.push([role.id,role.access]);
+    calls.push({role:role.id,access:role.access,prompt});
     if(role.access==='write') await fs.appendFile(path.join(project,'delivery.txt'),role.id+'\n');
     if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
     assert.equal(schema,undefined);
@@ -204,6 +206,46 @@ test('a request to restore the original review entry keeps both named workers wi
     ['请修复入口，审查阶段只读，但当前禁止写任何文件。','read'],
     ['请修复入口，最后请质检同事只读验收，但本轮全程只读。','read'],
     ['请修复入口，本轮不写任何文件，最后请质检同事只读验收。','read'],
+    ['请修复商品搜索的空结果提示，不要修改网络错误提示。','write'],
+    ['请修复商品搜索的空结果提示，不要修改网络错误提示。改完验证三项测试。','write'],
+    ['把查询无结果时的提示改成“没有匹配商品。”，网络异常提示不要修改，保持原文。','write'],
+    ['请更新订单页的标题，保留购物车按钮的文案原文。','write'],
+    ['请实现自动保存。保留原有文案。','write'],
+    ['重构设置页，保留原有文案。','write'],
+    ['请修复搜索，但本轮不要修改任何文件。','read'],
+    ['先给方案，先不要修改项目。','read'],
+    ['请修改前端文案，不要改动。','read'],
+    ['请修复搜索，不要修改网络错误提示。','read'],
+    ['请修改一条提示，不要修改网络错误提示。','read'],
+    ['请修复空结果提示，不要修改原来的提示。','read'],
+    ['请修改空结果提示，保持原文。','write'],
+    ['请修复空结果提示，不要修改查询无结果时的提示。','read'],
+    ['请修复空结果提示，不要修改网络错误提示。请更新网络异常提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。同时也请修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改项目里的文案。','read'],
+    ['请修复空结果提示，不要修改网络错误提示，但先给方案。','read'],
+    ['请仅核对空结果提示，网络错误提示保持原文。','read'],
+    ['不要修改网络错误提示，再修复空结果提示。','read'],
+    ['请检查“请修复空结果提示”，不要修改网络错误提示。','read'],
+    ['请修改所有提示，并修复空结果提示，不要修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改文件也不要修改网络错误提示。','read'],
+    ['请修改空结果提示，不改文件也请网络错误提示不要修改。','read'],
+    ['请修改空结果提示，网络错误提示不要修改也禁止写文件。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便：修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。接着：修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。最后修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。网络错误提示也改一改。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。把订单页标题改成“订单”后请修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。把订单页标题改成“订单”后将网络错误提示更新为“请重试”。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便: 请修改网络错误提示。','read'],
+    ['请修改空结果提示顺便：修改订单页标题，不要修改网络错误提示。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。请顺手把网络异常提示改成“请重试”。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。接着把网络错误提示改一下。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。改完顺便更新网络异常提示。','read'],
+    ['请修改设置页保存成功提示，不要修改设置页里的文案。','read'],
+    ['请修改商品搜索的空结果提示，不要修改搜索结果区文案。','read'],
+    ['请修改商品搜索的空结果提示，不要修改商品搜索模块里的提示文案。','read'],
     ...['现在不允许任何修改。','别动任何文件。','当前禁止写任何文件。','禁止现在写任何文件。',
       '禁止变更项目文件。','本轮不写任何文件。','本轮禁止对项目文件做任何修改。'].map(limit=>[repair+limit,'read']),
   ];
@@ -220,10 +262,45 @@ test('a request to restore the original review entry keeps both named workers wi
     assert.equal(run.noDelegation,true);
     const expected=[['developer',access],['reviewer','read']];
     assert.deepEqual(run.steps.filter(step=>step.roleId!=='manager').map(step=>[step.roleId,step.access]),expected,instruction);
-    assert.deepEqual(calls.slice(from),expected,instruction);
+    const workers=calls.slice(from);
+    assert.deepEqual(workers.map(({role,access})=>[role,access]),expected,instruction);
+    for(const {prompt} of workers) {
+      assert.ok(prompt.includes('原始需求：\n'+text+'\n\n你负责的部分：\n'),instruction);
+    }
     if(access==='write') content+='developer\n';
     assert.equal(await fs.readFile(delivery,'utf8'),content,instruction);
   }
+});
+
+test('a normal dispatch edits only the authorized search hint in an isolated sample shop', async t => {
+  let sample;
+  const calls=[];
+  const {engine,dir}=await fixture(t,async ({role,schema,prompt})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'已分工',tasks:[
+      {key:'edit',role:'developer',goal:'修改空结果提示并运行测试',after:[]},
+      {key:'check',role:'reviewer',goal:'核对实际变更',after:['edit']},
+    ]})};
+    if(role.id==='manager') return {text:'已汇总'};
+    calls.push([role.id,role.access]);
+    if(role.id==='developer') {
+      assert.equal(role.access,'write');
+      return {text:sample.edit(prompt)};
+    }
+    assert.equal(role.access,'read');
+    sample.verify();
+    return {text:JSON.stringify({verdict:'pass',summary:'已独立核对',checks:[]})};
+  });
+  const project=ensureSample(dir,path.join(__dirname,'../sample'));
+  sample=shopCase(project);
+  await engine.setProject(project);
+  const ids=await engine.send({text:shopRequest});
+  const {run}=engine.resolve(ids);
+  await waitFor(()=>done(run));
+  assert.equal(run.state,'completed',run.error);
+  assert.equal(run.reviewOnly,false);
+  assert.deepEqual(calls,[['developer','write'],['reviewer','read']]);
+  assert.deepEqual(run.steps.find(step=>step.roleId==='developer').files,['search.js']);
+  sample.verify();
 });
 
 for (const text of [

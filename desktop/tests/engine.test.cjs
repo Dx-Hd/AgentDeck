@@ -252,8 +252,9 @@ test('pre-review tests wait for project writes and share real receipts across re
       await fs.writeFile(path.join(dir,'review.cjs'),`
         const fs=require('node:fs');
         const delivery=fs.readFileSync('delivery.txt','utf8');
-        fs.appendFileSync('test-count.txt',delivery+'\\n');
-        console.log('REAL-REVIEW-OUTPUT:'+delivery);
+        process.stdout.write('REAL-REVIEW-OUTPUT:'+delivery+'\\n',()=>{
+          fs.appendFileSync('test-count.txt',delivery+'\\n');
+        });
         ${scenario==='cancel test'?"setInterval(()=>{},1000);":`process.exitCode=delivery==='ABR'?0:${firstExit};`}
       `);
       const config={roleIds:store.roles.map(role=>role.id),autoReviewTest:scriptId,
