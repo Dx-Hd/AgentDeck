@@ -279,10 +279,23 @@ function supplementPrompt(supplements) {
     supplements.map(item=>item.text).join('\n\n');
 }
 
+const antigravityManagerHint='工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用，请勿尝试调用。'+
+  '你当前为只读权限，须遵守现有项目目录与文件访问限制，不得修改文件。项目测试由工作台统一执行；若缺少测试回执，请在交付或汇总中如实说明，不要自行运行命令或推测通过。'+
+  '请直接使用可用的读取与搜索能力完成当前规划或汇总分工，即使搜索无结果也应基于已知信息继续推进并给出明确答复。';
+const antigravityWriteHint='工具权限说明：当前环境仅支持项目内文件读取、项目内文件编辑以及受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用，请勿尝试调用。'+
+  '所有读取与编辑须严格限定在当前项目目录内。项目测试由工作台统一执行，请勿尝试通过终端运行测试；若缺少测试回执，应在结果中如实说明未验证项。'+
+  '请直接使用可用的读取、搜索和文件编辑工具完成当前分工；若搜索无结果，请直接按已知路径读取相关文件继续推进，并始终输出完整的变更与结论说明。';
+const antigravityReadHint='工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用，请勿尝试调用。'+
+  '你当前为只读权限，不得修改任何文件，并须继续遵守现有项目目录与文件访问限制。项目测试由工作台统一执行，请结合工作台提供的测试回执核对结果；若缺少必要回执，须明确标注待验证，不得代跑测试或虚报通过。'+
+  '请直接使用可用的读取与搜索工具完成当前分工，搜索无结果时按已知路径读取或如实说明范围限制，确保输出完整结论。';
+
 function plannerPrompt(thread,run,step,supplements=[]) {
+  const manager=run.roles.find(r=>r.id==='manager');
+  const provider=step?.role?.provider || step?.provider || manager?.provider;
   const roles=run.roles.filter(r=>r.id!=='manager' && r.enabled!==false).map(r=>r.id+' = '+r.name+'；'+r.access+'；'+r.prompt).join('\n');
   return [
-    '你是这段项目对话的项目经理。用简体中文。你的职责是回答或分派工作，始终只读。'+run.roles.find(r=>r.id==='manager').prompt,
+    '你是这段项目对话的项目经理。用简体中文。你的职责是回答或分派工作，始终只读。'+manager.prompt,
+    provider==='antigravity'?antigravityManagerHint:'',
     '你能委派的职位如下。role 字段必须用等号左边的 ID。\n'+roles,
     run.mentions.length ? '用户明确点名这些职位：'+run.mentions.join(', ')+'。每个都要有对应任务，仅派给这些职位。' : '简单问题可直接给出最终答复并返回空 tasks。需要专业分工或写文件的工作应生成真实子任务，读写权限由调度器执行。',
     run.developThenReview?'用户选择了「开发后审查」。每个 reviewer 步骤的 after 都应包含所有 developer 步骤的 key，开发步骤不等待审查。':'',
@@ -384,7 +397,13 @@ function workerPrompt(thread,run,step,peers,supplements=[],preReviewReceipt) {
   }
   else if(run.noDelegation) base.push('用户禁止进一步委派，直接由本职位完成本阶段。');
   else if (peers) base.push(H.instructions(step,peers));
-  if(readOnlyReview && step.role.provider==='antigravity') base.push(
+  const provider=step.role?.provider || step.provider;
+  if(provider==='antigravity') {
+    if(step.access==='write') base.push(antigravityWriteHint);
+    else if(step.kind==='summary') base.push(antigravityManagerHint);
+    else base.push(antigravityReadHint);
+  }
+  if(readOnlyReview && provider==='antigravity') base.push(
     '审查工具限于项目内的文件读取和搜索。项目测试由工作台执行。结合工作台测试回执与源码给出独立结论，注明回执中的实际通过、失败或中断。'+
     '必要的测试缺少回执或覆盖不足时，说明仍待验证的场景和需要工作台补跑的检查。');
   if(step.kind==='review') base.push('返回 JSON 对象 {"verdict":"pass、fail 或 unverified 三者之一","summary":"验收结论","checks":["逐项给出实际观察及证据"]}。无法验证时使用 unverified。');

@@ -1159,3 +1159,87 @@ test('concurrent requests share a model catalog; a CLI error or explicit refresh
   assert.equal(calls,3);
 });
 
+test('antigravity tool capability hints differentiate manager, write, read and review steps while leaving other CLIs and permissions unchanged',async t=>{
+  const recorded=[];
+  const {dir,store,engine}=await fixture(t,async({role,prompt,project,schema})=>{
+    recorded.push({roleId:role.id,provider:role.provider,access:role.access,kind:schema?.properties.tasks?'plan':schema?.properties.verdict?'review':'other',prompt});
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'分工开始',tasks:[
+      {key:'design',role:'designer',goal:'只读分析需求',after:[]},
+      {key:'dev',role:'developer',goal:'写入交付文件',after:['design']},
+      {key:'check',role:'reviewer',goal:'独立核对交付',after:['dev']},
+    ]})};
+    if(role.id==='developer') {
+      await fs.writeFile(path.join(project,'out.txt'),'done');
+      return {text:'已写入 out.txt'};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'核对通过',checks:['已核对回执']})};
+    return {text:'完成本步'};
+  });
+  const commands=new ProjectCommands();
+  commands.runTest=async()=>({state:'passed',exitCode:0,log:'pre-review ok',workbenchTest:true});
+  const verification=new ProjectVerification({engine,commands,dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  store.saveProjectTeam(dir,{roleIds:['manager','designer','developer','reviewer'],autoReviewTest:'npm:test:unit',autoReviewTiming:'before-review'});
+
+  const antigravityRun=await engine.send({
+    text:'请 @交互设计师 分析，@开发工程师 实现，@审查员 核对。',
+    modelOverrides:{
+      manager:{provider:'antigravity',model:'m1'},
+      designer:{provider:'antigravity',model:'m2'},
+      developer:{provider:'antigravity',model:'m3'},
+      reviewer:{provider:'antigravity',model:'m4'},
+    },
+  });
+  await until(()=>engine.resolve(antigravityRun).run.state==='completed');
+
+  const codexRun=await engine.send({
+    text:'请 @交互设计师 分析，@开发工程师 实现，@审查员 核对。',
+    modelOverrides:{
+      manager:{provider:'codex',model:'c1'},
+      designer:{provider:'codex',model:'c2'},
+      developer:{provider:'codex',model:'c3'},
+      reviewer:{provider:'codex',model:'c4'},
+    },
+  });
+  await until(()=>engine.resolve(codexRun).run.state==='completed');
+
+  const agCalls=recorded.filter(item=>item.provider==='antigravity');
+  const cxCalls=recorded.filter(item=>item.provider==='codex');
+  assert.equal(agCalls.length,5);
+  assert.equal(cxCalls.length,5);
+
+  const agPlan=agCalls.find(item=>item.roleId==='manager' && item.kind==='plan');
+  const agSummary=agCalls.find(item=>item.roleId==='manager' && item.kind==='other');
+  const agDesign=agCalls.find(item=>item.roleId==='designer');
+  const agDev=agCalls.find(item=>item.roleId==='developer');
+  const agReview=agCalls.find(item=>item.roleId==='reviewer');
+
+  assert.equal(agPlan.access,'read');
+  assert.match(agPlan.prompt,/工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用/);
+  assert.match(agPlan.prompt,/不得修改文件/);
+  assert.match(agPlan.prompt,/项目测试由工作台统一执行/);
+
+  assert.equal(agSummary.access,'read');
+  assert.match(agSummary.prompt,/工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用/);
+
+  assert.equal(agDesign.access,'read');
+  assert.match(agDesign.prompt,/不得修改任何文件/);
+  assert.match(agDesign.prompt,/项目测试由工作台统一执行/);
+
+  assert.equal(agDev.access,'write');
+  assert.match(agDev.prompt,/项目内文件读取、项目内文件编辑以及受支持的搜索（不保证必定有搜索结果），MCP 工具与终端命令均不可用/);
+  assert.match(agDev.prompt,/若搜索无结果，请直接按已知路径读取相关文件继续推进/);
+
+  assert.equal(agReview.access,'read');
+  assert.match(agReview.prompt,/不得修改任何文件/);
+  assert.match(agReview.prompt,/工作台审查前测试/);
+  assert.match(agReview.prompt,/结合工作台测试回执与源码给出独立结论/);
+
+  for(const item of cxCalls) {
+    assert.doesNotMatch(item.prompt,/工具权限说明：|MCP 工具与终端命令均不可用|项目测试由工作台统一执行|项目测试由工作台执行/);
+  }
+  assert.equal(cxCalls.find(item=>item.roleId==='manager' && item.kind==='plan').access,'read');
+  assert.equal(cxCalls.find(item=>item.roleId==='developer').access,'write');
+  assert.equal(cxCalls.find(item=>item.roleId==='reviewer').access,'read');
+});
+
