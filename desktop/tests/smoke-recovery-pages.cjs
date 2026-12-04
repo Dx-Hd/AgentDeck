@@ -71,8 +71,13 @@ if(!reopened) {
       Object.assign(entry.source,{id:'review-rule',name:'审查测试历史'});
       return {occurrence:entry.source.occurrence,at:entry.createdAt,state:entry.state,trigger:'manual',threadId:'recent',runId:entry.id};
     });
+    Object.assign(recent[64].source,{id:'review-rule',name:'审查测试历史'});
+    const removable=recent[67];
+    Object.assign(removable.source,{id:'removable-rule',name:'可删除的分页规则'});
     store.set('automations.v1',[{id:'review-rule',name:'审查测试历史',project:first,roleId:'reviewer',enabled:true,
-      schedule:{type:'manual'},text:'核对本轮实际回执。',history}]);
+      schedule:{type:'manual'},text:'核对本轮实际回执。',history},
+    {id:'removable-rule',name:'可删除的分页规则',project:first,roleId:'reviewer',enabled:true,schedule:{type:'manual'},text:'验证删除回退。',
+      history:[{occurrence:removable.source.occurrence,at:removable.createdAt,state:removable.state,trigger:'manual',threadId:'recent',runId:removable.id}]}]);
     const archived=recent[143];
     archived.source.name='分页后的归档规则';
     archived.source.deliveryDirectory=fs.realpathSync(first);
@@ -244,6 +249,7 @@ async function verify() {
   assert.equal(win.isVisible(),true);
   const back='return-automation-overview',task='automation-entry-task-recent-64',log='overview-auto-review-recent-65-log';
   const preTest='overview-pre-review-test-recent-66',preLog=preTest+'-log';
+  const ruleLink='automation-entry-rule-recent-64',removableLink='automation-entry-rule-recent-67';
   async function checkDeliveredFilters() {
     assert.equal(await read('automation-overview-range','value'),'day');
     assert.equal(await read('automation-overview-project','value'),first);
@@ -287,8 +293,32 @@ async function verify() {
   await wait('关闭日志面板后仍可从任务返回',()=>dom(id=>document.querySelector('.topbar [data-testid="'+id+'"]')?.checkVisibility(),back));
   await checkSecondPageReturn(log);
 
-  await click(task);
-  await wait('打开待删除记录',()=>read('run-recent-64'));
+  await dom(id=>{
+    const button=document.querySelector('[data-testid="'+id+'"]');
+    button.scrollIntoView({block:'center'});
+    button.focus();
+    button.click();
+  },ruleLink);
+  await wait('第二页打开原规则',async()=>(await read('automation-rule-review-rule','ariaCurrent'))==='true');
+  await wait('窄窗规则返回按钮可见并获得焦点',()=>dom(id=>{
+    const button=document.activeElement;
+    if(button.dataset.testid!==id) return false;
+    const box=button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+  },back));
+  await checkSecondPageReturn(ruleLink);
+
+  await click(removableLink);
+  await wait('打开可删除规则',async()=>(await read('automation-rule-removable-rule','ariaCurrent'))==='true');
+  await click('automation-remove-removable-rule');
+  await click('automation-confirm-remove');
+  await wait('删除规则成功',async()=>(await read('automation-rule-removable-rule'))===undefined);
+  await checkSecondPageReturn('automation-entry-task-recent-67');
+  assert.equal(await read(removableLink,'disabled'),true);
+  console.log('PASS · 窄窗第二页查看规则后恢复三个筛选、页码和原按钮焦点。删除规则后焦点回到同记录的打开任务。');
+
+  await click(ruleLink);
+  await wait('打开即将失去原记录的规则',()=>read(back));
   const recentThread=liveStore.threads.get('recent');
   liveStore.save({...recentThread,runs:recentThread.runs.filter(item=>item.id!=='recent-64').map((item,index)=>
     index<59 || item.id==='recent-140' || item.state!=='completed'?item:{...item,state:'cancelled'})});
@@ -301,7 +331,7 @@ async function verify() {
   assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),59);
   await wait('已删除记录的焦点落在总览标签',async()=>(await focused())==='automation-overview-tab');
   await checkDeliveredFilters();
-  console.log('PASS · 第二页分别打开任务和测试日志后返回，保留三个筛选和页码，焦点回到原操作。窄窗可直接返回或先关闭日志。删除原记录并缩短匹配列表后校正到第一页。');
+  console.log('PASS · 第二页任务和测试日志返回保留三个筛选、页码以及焦点。规则的原记录删除且原页越界后，返回有效第一页并聚焦总览标签。');
 
   await click('automation-overview-attention');
   await wait('组合筛选的待处理任务',()=>read('automation-entry-recent-140'));
@@ -345,8 +375,43 @@ async function verify() {
   await wait('旧规则历史仍能打开原自动补测日志',async()=>(await read('verification-log-'+logId))===logText);
   await click('nav-automations');
   await wait('返回规则历史',()=>read('automation-history-pre-review-test-recent-66-log'));
+  assert.equal(await read(back),undefined);
+  await click('automation-edit-review-rule');
+  await wait('普通规则入口可编辑',async()=>(await read('automation-name','value'))==='审查测试历史');
+  await dom(()=>document.querySelector('[data-testid="automation-editor"] .dialog-actions button').click());
+  assert.equal(await read('automation-editor'),undefined);
+  assert.equal(await read(back),undefined);
   await click('automation-history-pre-review-test-recent-66-log');
   await wait('规则历史打开同一份审查前测试回执',async()=>(await read('verification-log-'+preLogId))===preLogText);
+  assert.equal(await read(back),undefined);
+
+  await click('nav-automations');
+  await wait('普通主导航返回规则页',async()=>(await read('automation-rules-tab','ariaSelected'))==='true');
+  assert.equal(await read(back),undefined);
+  liveStore.save({...recentThread,runs:recentThread.runs.filter((item,index)=>index<85 || item.id==='recent-140')});
+  await click('automation-toggle-review-rule');
+  await wait('普通规则可暂停',async()=>(await read('automation-toggle-review-rule'))==='启用');
+  await click('automation-toggle-review-rule');
+  await wait('普通规则可重新启用',async()=>(await read('automation-toggle-review-rule'))==='暂停');
+  await click('automation-overview-tab');
+  await checkSavedFilters();
+  await click('automation-overview-delivered');
+  const visibleCount=()=>dom(()=>document.querySelectorAll('.overview-list > li').length);
+  await wait('非分页总览初始显示 40 条',async()=>(await visibleCount())===40);
+  await click('automation-overview-more');
+  await wait('展开到 80 条',async()=>(await visibleCount())===80);
+  await click(ruleLink);
+  await wait('从展开列表查看规则',()=>read(back));
+  await click(back);
+  await wait('展开条数与焦点恢复',async()=>(await visibleCount())===80 && (await focused())===ruleLink);
+  assert.equal(await read('automation-overview-page'),undefined);
+  assert.equal(await read('automation-overview-range','value'),'day');
+  assert.equal(await read('automation-overview-project','value'),first);
+  assert.equal(await dom(()=>document.querySelector('[data-testid="automation-overview-delivered"]').getAttribute('aria-pressed')),'true');
+  await click('automation-overview-attention');
+  await checkSavedFilters();
+  liveStore.save(recentThread);
+  console.log('PASS · 普通规则可编辑、暂停、启用和打开历史日志，通过主导航返回规则页。非分页总览从规则返回仍显示展开的 80 条，焦点回到原按钮。');
   console.log('PASS · 总览及规则历史打开返工后绑定的审查前日志，返回总览恢复筛选、页码和焦点，旧规则历史保留原呈现。');
   console.log('PASS · 148 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
   console.log('PASS · 单职位任务顶部显示与总览一致的待处理原因，可打开原失败日志，原回复保留在提示下方。');

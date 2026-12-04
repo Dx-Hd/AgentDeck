@@ -3,7 +3,7 @@ import {Icon, projectName} from './components.jsx';
 import {ConditionFields,conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
-import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -202,7 +202,13 @@ export default function Automations({automations,roles=[],project='',initialComm
   },[initialCommand,onConsumeCommand]);
   useEffect(()=>{if(focusRuleId){setSelected(focusRuleId);setConfirm('');setRestore(null);setArea('rules');}},[focusRuleId]);
   function selectArea(name,attention=false) {setRestore(null);setAttentionOnly(attention);setArea(name);}
-  function openRule(id) {setSelected(id);setConfirm('');selectArea('rules');}
+  function openRule(id,view) {
+    setSelected(id);
+    setConfirm('');
+    setRestore(view);
+    setAttentionOnly(view?.attentionOnly ?? false);
+    setArea('rules');
+  }
   function tabKey(event) {
     let next;
     if(event.key==='ArrowLeft' || event.key==='ArrowRight') next=area==='rules'?'overview':'rules';
@@ -229,8 +235,9 @@ export default function Automations({automations,roles=[],project='',initialComm
     <div className="automation-view-switch"><div role="tablist" aria-label="自动化视图" onKeyDown={tabKey}>
       {[['rules','规则'],['overview','运行总览']].map(([id,label])=><button type="button" key={id} role="tab" aria-controls={'automation-'+id+'-panel'}
         aria-selected={area===id} tabIndex={area===id?0:-1} id={'automation-'+id+'-tab'} data-testid={'automation-'+id+'-tab'} onClick={()=>selectArea(id)}>{label}</button>)}</div>
-      {area==='rules' && attentionCount>0 && <button className="automation-attention-shortcut" type="button" data-testid="automation-attention-shortcut" onClick={()=>selectArea('overview',true)}>
-        <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>}
+      {area==='rules' && (restore?<OverviewBack reveal onClick={()=>setArea('overview')}/>:attentionCount>0 &&
+        <button className="automation-attention-shortcut" type="button" data-testid="automation-attention-shortcut" onClick={()=>selectArea('overview',true)}>
+          <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>)}
     </div>
     {notice && <div className="automation-error" role="alert">{notice}<button type="button" className="icon-btn" onClick={()=>setNotice('')} aria-label="关闭提示"><Icon name="close" size={14}/></button></div>}
     {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview key={attentionOnly?'attention':'overview'} report={automations?.overview} api={api} onOpenTask={onOpenOverviewTask} onOpenRule={openRule} attentionOnly={attentionOnly} restore={restore}/></div>:
@@ -287,6 +294,6 @@ export default function Automations({automations,roles=[],project='',initialComm
       {startupPreference?.supported && <label><input type="checkbox" checked={Boolean(startupPreference.enabled)} disabled={Boolean(busy)}
         onChange={e=>{const enabled=e.target.checked;act('startup',()=>onStartupChange?onStartupChange(enabled):api.setStartupPreference(enabled));}} data-testid="automation-login-start"/>随 Windows 登录在后台启动</label>}
     </section></div>}
-    {editor && <RuleEditor initial={editor} roles={roles} workflowTemplates={workflowTemplates} plugins={plugins} tools={tools} checks={checks} catalogs={catalogs} project={project} api={api} onClose={()=>setEditor(null)} onSaved={id=>{openRule(id);setEditor(null);}}/>}
+    {editor && <RuleEditor initial={editor} roles={roles} workflowTemplates={workflowTemplates} plugins={plugins} tools={tools} checks={checks} catalogs={catalogs} project={project} api={api} onClose={()=>setEditor(null)} onSaved={id=>{openRule(id,editor.id===id?restore:undefined);setEditor(null);}}/>}
   </div></section>;
 }

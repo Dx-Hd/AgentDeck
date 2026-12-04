@@ -14,6 +14,7 @@ import {draftContext, roleProfile, useModelCatalogs} from './ModelChoices.jsx';
 import RetryModelDialog from './RetryModelDialog.jsx';
 import Appearance from './Appearance.jsx';
 import Automations from './Automations.jsx';
+import {OverviewBack} from './AutomationRecovery.jsx';
 import Plugins from './Plugins.jsx';
 import Workflows, {WorkflowCapture} from './Workflows.jsx';
 import HistorySearch,{emptySearch} from './HistorySearch.jsx';
@@ -181,16 +182,6 @@ function samplePrompt(roles) {
   }
   if(available[0]) return '@'+available[0].name+' 请阅读这个示例项目，说明搜索页面怎样区分空结果和网络错误。';
   return '请阅读这个示例项目，说明搜索页面怎样区分空结果和网络错误。';
-}
-
-function OverviewBack({onClick}) {
-  const button=useRef(null);
-  useEffect(()=>{
-    if(document.activeElement===document.body) button.current?.focus({preventScroll:true});
-  },[]);
-  return <button ref={button} type="button" className="subtle overview-back" data-testid="return-automation-overview" onClick={onClick}>
-    <Icon name="back" size={14}/>返回运行总览
-  </button>;
 }
 
 function App() {
