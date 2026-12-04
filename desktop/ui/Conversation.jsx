@@ -239,7 +239,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
       const reviewVerification=Number.isFinite(verificationReview?.finishedAt) && run.verifications?.reduce((latest,record)=>{
-        if(!record || !['test','browser'].includes(record.kind) || !Number.isFinite(record.finishedAt)) return latest;
+        if(!record || record.preReview || !['test','browser'].includes(record.kind) || !Number.isFinite(record.finishedAt)) return latest;
         const sameAutoReview=record.automaticReview && record.reviewContinuation?.stepId===verificationReview.id;
         if(!sameAutoReview && (!['passed','failed'].includes(record.state) || record.finishedAt<=verificationReview.finishedAt)) return latest;
         return !latest || record.finishedAt>=latest.finishedAt?record:latest;
@@ -341,7 +341,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {!gitInHeading && gitEntry}
           {verification && !verificationReview && !attentionChecks && !finalChecks.length &&
-            verificationLink(verification,verification.id?undefined:archiveId(verification),verification.automaticReview?'自动补测':'项目验证')}
+            verificationLink(verification,verification.id?undefined:archiveId(verification),verification.preReview?'审查前测试':verification.automaticReview?'自动补测':'项目验证')}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}

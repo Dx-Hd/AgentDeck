@@ -210,6 +210,176 @@ test('automatic review tests use the run snapshot and continue only after a real
   }
 });
 
+test('pre-review tests wait for project writes and share real receipts across reviews, fallback and closeout',async t=>{
+  for(const scenario of ['pass','automation repair','invalidate pass','missing','cancel test','no write']) {
+    await t.test(scenario,async t=>{
+      const calls=[];
+      const repair=['automation repair','invalidate pass'].includes(scenario);
+      const firstExit=scenario==='automation repair'?7:0;
+      const scriptId='npm:test:review',script='node review.cjs';
+      const {dir,store,engine}=await fixture(t,async({role,schema,prompt,project})=>{
+        if(schema?.properties.tasks) return {text:JSON.stringify({reply:'分派验证',tasks:scenario==='no write'?
+          [{key:'check',role:'reviewer',goal:'核对资料',after:[]}]:[
+            {key:'first',role:'developer',goal:'写入第一部分',after:[]},
+            {key:'check',role:'reviewer',goal:'第一次审查',after:['first']},
+            {key:'prep',role:'designer',goal:'整理第二部分所需资料',after:['first']},
+            {key:'second',role:'developer',goal:'写入第二部分',after:['prep']},
+            {key:'last',role:'reviewer',goal:'另一项审查',after:['check','second']},
+          ]})};
+        if(role.access==='write') {
+          await fs.appendFile(path.join(project,'delivery.txt'),prompt.includes('你负责的部分：\n写入第一部分')?'A':
+            prompt.includes('你负责的部分：\n写入第二部分')?'B':'R');
+          return {text:'已写入'};
+        }
+        if(role.id==='reviewer') {
+          calls.push({model:role.model,prompt});
+          if(scenario==='no write') return {text:'已核对资料'};
+          assert.match(await fs.readFile(path.join(project,'delivery.txt'),'utf8'),/^AB/);
+          if(calls.length===1 && (scenario==='pass' || repair)) return {text:''};
+          return {text:JSON.stringify({verdict:repair && calls.length===2?'fail':'pass',summary:'已核对实际交付',checks:[]})};
+        }
+        return {text:'已完成'};
+      });
+      engine.adapters.listModels=async()=>({defaultModel:'primary',models:[{id:'backup'}]});
+      const commands=new ProjectCommands();
+      const verification=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:dir});
+      t.after(()=>verification.close());
+      engine.requiredValidation=(...args)=>verification.runRequired(...args);
+      engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+      engine.autoReviewValidation=()=>assert.fail('unexpected post-review test');
+      const manifest=path.join(dir,'package.json'),ledger=path.join(dir,'test-count.txt');
+      await fs.writeFile(manifest,JSON.stringify({scripts:{'test:review':script}}));
+      await fs.writeFile(path.join(dir,'review.cjs'),`
+        const fs=require('node:fs');
+        const delivery=fs.readFileSync('delivery.txt','utf8');
+        fs.appendFileSync('test-count.txt',delivery+'\\n');
+        console.log('REAL-REVIEW-OUTPUT:'+delivery);
+        ${scenario==='cancel test'?"setInterval(()=>{},1000);":`process.exitCode=delivery==='ABR'?0:${firstExit};`}
+      `);
+      const config={roleIds:store.roles.map(role=>role.id),autoReviewTest:scriptId,
+        profiles:{reviewer:{provider:'codex',model:'primary'}},reviewFallback:{provider:'codex',model:'backup'}};
+      store.saveProjectTeam(dir,{...config,autoReviewTiming:'before-review',
+        ...((scenario==='pass' || repair)?{requiredTest:scriptId}:{})});
+      if(scenario==='missing') await fs.writeFile(manifest,'{"scripts":{}}');
+      const prompt='请 @交互设计师 整理资料，@开发工程师 实施，并请 @审查员 验收。';
+      const ids=scenario==='automation repair'?await engine.dispatchAutomation({project:dir,text:prompt,roleId:'manager',
+        source:{kind:'automation',id:'test-rule',occurrence:'first',name:'隔离项目自动化'}}):
+        await engine.send({text:scenario==='no write'?'请 @项目经理 安排同事核对资料。':prompt});
+      const {run}=engine.resolve(ids);
+      if(scenario==='cancel test') {
+        await until(()=>require('node:fs').existsSync(ledger));
+        assert.equal(calls.length,0);
+        assert.equal(verification.cancel({...ids,id:run.verifications[0].id}),true);
+      }
+      await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
+      assert.equal(run.state,'completed',run.error);
+      const records=run.verifications || [];
+      if(scenario==='no write') {
+        assert.equal(calls.length,1);
+        assert.equal(records.length,0);
+        assert.doesNotMatch(calls[0].prompt,/工作台审查前测试/);
+        return;
+      }
+      if(['missing','cancel test'].includes(scenario)) {
+        assert.equal(records.length,1);
+        assert.equal(records[0].state,scenario==='missing'?'failed':'interrupted');
+        assert.equal(calls.length,2);
+        for(const {prompt} of calls) {
+          assert.match(prompt,scenario==='missing'?/工作台审查前测试.*失败[\s\S]*测试清单/:
+            /工作台审查前测试.*中断[\s\S]*REAL-REVIEW-OUTPUT:AB/);
+        }
+        return;
+      }
+      assert.equal(await fs.readFile(ledger,'utf8'),repair?'AB\nABR\n':'AB\n');
+      assert.deepEqual(records.map(item=>[item.state,item.exitCode,item.workbenchTest,Boolean(item.required)]),
+        repair?[[firstExit?'failed':'passed',firstExit,true,false],['passed',0,true,true]]:[['passed',0,true,true]]);
+      assert.ok(records.every(item=>item.preReview && !item.reviewContinuation && !item.savedReviewProof));
+      assert.deepEqual(calls.map(call=>call.model),repair?['primary','backup','backup','primary']:['primary','backup','primary']);
+      for(const [i,{prompt}] of calls.entries()) {
+        const next=repair && i>=2;
+        const result=firstExit && !next?'失败 · 退出码 7':'通过 · 退出码 0';
+        assert.ok(prompt.includes(result+' · 回执 '+records[next?1:0].id));
+        assert.ok(prompt.includes('REAL-REVIEW-OUTPUT:'+(next?'ABR':'AB')));
+        assert.doesNotMatch(prompt,/触发继续原审查的验证回执/);
+        if(next) assert.ok(!prompt.includes(records[0].id));
+      }
+      const completed=run.steps.filter(step=>step.kind==='review');
+      assert.equal(completed[0].attemptHistory[0].preReviewVerificationId,records[0].id);
+      assert.deepEqual(completed.map(step=>step.preReviewVerificationId),
+        repair?[records[0].id,records[1].id,records[1].id]:[records[0].id,records[0].id]);
+    });
+  }
+});
+
+test('a saved review resumed with another script reuses the pre-review receipt at closeout',async t=>{
+  let reviews=0;
+  const {dir,db,store,engine}=await fixture(t,async({role,schema})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+      {key:'edit',role:'developer',goal:'写交付文件',after:[]},
+      {key:'review',role:'reviewer',goal:'核对测试',after:['edit']},
+    ]})};
+    if(role.access==='write') await fs.writeFile(path.join(dir,'delivery.txt'),'实际交付');
+    if(schema?.properties.verdict) {
+      reviews++;
+      return {text:JSON.stringify({verdict:'unverified',summary:'需要另一项验收',checks:[]})};
+    }
+    return {text:'已完成'};
+  });
+  const requiredTest='npm:test:required',continuationTest='npm:test:review';
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{
+    'test:required':'node check.cjs required','test:review':'node check.cjs review',
+  }}));
+  await fs.writeFile(path.join(dir,'check.cjs'),`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    assert.equal(fs.readFileSync('delivery.txt','utf8'),'实际交付');
+    fs.appendFileSync('test-count.txt',process.argv[2]+'\\n');
+  `);
+  store.saveProjectTeam(dir,{roleIds:['manager','developer','reviewer'],autoReviewTest:requiredTest,
+    autoReviewTiming:'before-review',requiredTest});
+  const commands=new ProjectCommands(),browser={close(){}};
+  t.after(()=>commands.close());
+  const verification=new ProjectVerification({engine,commands,browser,dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  const ids=await engine.send({text:'请 @开发工程师 写交付文件，再请 @审查员 核对。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
+  const [pre]=run.verifications;
+  const original=run.steps.find(step=>step.kind==='review');
+  assert.deepEqual([reviews,pre.scriptId,pre.state,pre.exitCode,pre.workbenchTest,original.preReviewVerificationId],
+    [1,requiredTest,'passed',0,true,pre.id]);
+  const job=verification.run({...ids,kind:'test',scriptId:continuationTest,
+    reviewContinuation:{stepId:original.id,expectedAttempt:1}});
+  engine.closing=true;
+  const saved=await job;
+  assert.deepEqual([saved.state,saved.exitCode,saved.reviewContinuation.state,saved.savedReviewProof.recoverable],
+    ['passed',0,'skipped',true]);
+  const reopened=new Store(db),prompts=[];
+  const after=new Engine(reopened,{async runStep({schema,prompt}) {
+    if(!schema?.properties.verdict) return {text:'已汇总'};
+    prompts.push(prompt);
+    return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+  }});
+  const recovered=new ProjectVerification({engine:after,commands,browser,dataDir:dir});
+  after.preReviewValidation=(...args)=>recovered.runPreReviewTest(...args);
+  after.requiredValidation=(...args)=>recovered.runRequired(...args);
+  try {
+    recovered.recover();
+    recovered.continueReview({...ids,id:saved.id});
+    const current=after.resolve(ids).run;
+    await until(()=>!['running','queued'].includes(current.state) && !after.active.has(current.id));
+    assert.equal(current.state,'completed',current.error);
+    assert.equal(prompts.length,1);
+    assert.match(prompts[0],/触发继续原审查的验证回执\n项目测试 · 通过 · npm:test:review/);
+    assert.ok(prompts[0].includes('工作台审查前测试 · '+requiredTest+' · 通过 · 退出码 0 · 回执 '+pre.id));
+    const archived=reopened.readArchivedThread(ids.threadId).runs[0];
+    const review=archived.steps.find(step=>step.id===original.id);
+    assert.deepEqual([review.preReviewVerificationId,review.reviewVerificationId],[pre.id,saved.id]);
+    assert.deepEqual(archived.verifications.map(record=>[record.id,Boolean(record.required),record.reviewContinuation?.state]),
+      [[pre.id,true,undefined],[saved.id,false,'resumed']]);
+    assert.equal(await fs.readFile(path.join(dir,'test-count.txt'),'utf8'),'required\nreview\n');
+  } finally {await after.stop();reopened.close();}
+});
+
 test('a persisted real test can be claimed once after reopening without another test or write',async t=>{
   let writes=0,firstReviews=0;
   const {dir,store,engine}=await fixture(t,async({role,schema,sessionId})=>{

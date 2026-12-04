@@ -205,12 +205,15 @@ function registerHandlers() {
     taskBoard:options=>getTaskBoard(store.threads.values(),options),
     projectTeamVerification:async(project:string)=>verification.info(await directory(project)),
     projectTeamDraft:(project:string,source:string)=>store.projectTeamDraft(project,source),
-    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string}|null})=>{
+    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string}|null})=>{
       const project=await directory(ref.project);
       const saved=store.projectTeam(project);
       // An existing selection may outlive its script. Validate newly selected scripts against this project.
       if(ref.team?.requiredTest!==saved?.requiredTest) await verification.validateRequiredTest(project,ref.team?.requiredTest);
-      if(ref.team?.autoReviewTest!==saved?.autoReviewTest) await verification.validateRequiredTest(project,ref.team?.autoReviewTest,'自动补测脚本');
+      if(ref.team?.autoReviewTest!==saved?.autoReviewTest ||
+          ref.team?.autoReviewTiming==='before-review' && saved?.autoReviewTiming!=='before-review') {
+        await verification.validateRequiredTest(project,ref.team?.autoReviewTest,'自动审查测试脚本');
+      }
       return engine.saveProjectTeam(project,ref.team);
     },
     adoptionUndoPreview:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>})=>engine.adoptionUndoPreview(ref),
@@ -444,6 +447,7 @@ async function open() {
   verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:new LocalBrowser(BrowserWindow),dataDir});
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
   engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
   parallel=new ParallelJobs({engine,workspaces:new ParallelWorkspaces(dataDir),commands:verification.commands});
   verification.recover();
   plugins=new Plugins({store,builtinDir:path.join(__dirname,'extensions'),onChange:broadcast});

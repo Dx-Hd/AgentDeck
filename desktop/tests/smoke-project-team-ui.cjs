@@ -90,9 +90,10 @@ async function verify() {
     await choose(field('save'));
     await wait('团队已保存',async()=>!await read(field('editor'),'open'));
   }
-  async function checkTests() {
+  async function checkTests(timing='after-unverified') {
     assert.equal(await value('required-test'),initial.requiredTest);
     assert.equal(await value('auto-review-test'),initial.autoReviewTest);
+    assert.equal(await value('auto-review-timing'),timing);
   }
   await wait('职位页入口',()=>read('nav-roles','tagName'));
   await choose('nav-roles');
@@ -106,7 +107,11 @@ async function verify() {
     profiles:{developer:{provider:'codex',model:'source-developer',effort:'high'},reviewer:{provider:'codex',model:'obsolete',effort:''}},
     reviewFallback:{provider:'codex',model:'shared-reviewer',effort:'low'},
     requiredTest:'npm:test:source',autoReviewTest:'npm:test:source-review',
+    autoReviewTiming:'before-review',
   });
+  await assert.rejects(dom((project,team)=>window.agentDeck.saveProjectTeam({project,team}),target,{
+    ...initial,autoReviewTest:'npm:test:source-review',autoReviewTiming:'before-review',
+  }),/已不在项目测试清单/);
   await assert.rejects(dom((project,source)=>window.agentDeck.projectTeamDraft(project,source),target,blankKey),/找不到可沿用/);
   await assert.rejects(dom((project,source)=>window.agentDeck.projectTeamDraft(project,source),target,targetKey),/找不到可沿用/);
 
@@ -162,8 +167,19 @@ async function verify() {
   await openTeam();
   await checkTests();
   assert.equal(await value('model-developer'),'source-developer');
+  writeScripts(target,['test:target','test:target-review']);
+  await dom(selector=>{
+    const field=document.querySelector(selector);
+    field.value='before-review';
+    field.dispatchEvent(new Event('change',{bubbles:true}));
+  },id(field('auto-review-timing')));
+  await saveTeam();
+  saved.autoReviewTiming='before-review';
+  assert.deepEqual(savedTeams()[targetKey],saved);
+  await openTeam();
+  await checkTests('before-review');
   await close();
-  console.log('PASS 沿用显示来源及跳过原因，取消不保存，保存仅更新当前团队并保留当前两项测试。');
+  console.log('PASS 旧项目默认待验证时补测，沿用保留当前两项测试和时机，跨项目脚本被拒绝，审查前时机可保存并重开。');
 
   await dom(()=>window.agentDeck.selectProject());
   await openTeam();
@@ -180,10 +196,14 @@ async function verify() {
   },id(sourceControl),sourceKey);
   const secondResult=await wait('多来源选中指定项目',()=>read(field('source-result'),'textContent'));
   assert.ok(secondResult.includes(sourceKey));
-  await close();
-  assert.equal(savedTeams()[blankKey],undefined);
-  assert.deepEqual(savedTeams(),{[targetKey]:saved,[sourceKey]:originalSource});
-  console.log('PASS 新空白项目沿用默认，多来源可选择，未保存草稿不影响任一项目。');
+  assert.equal(await value('auto-review-timing'),undefined);
+  await saveTeam();
+  const teams=savedTeams();
+  assert.ok(teams[blankKey]);
+  for(const key of ['requiredTest','autoReviewTest','autoReviewTiming']) assert.equal(teams[blankKey][key],undefined);
+  assert.deepEqual(teams[targetKey],saved);
+  assert.deepEqual(teams[sourceKey],originalSource);
+  console.log('PASS 新空白项目默认关闭，沿用并保存后没有来源项目的脚本或时机。');
   app.quit();
 }
 

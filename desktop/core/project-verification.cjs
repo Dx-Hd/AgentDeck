@@ -75,7 +75,7 @@ function resumedReviewVerification(run,step,resumedAttempt) {
 }
 
 function automaticReviewStep(run) {
-  if(!isRequiredTestId(run.autoReviewTest) || run.reviewOnly || run.proposalId || run.parallel || run.workflow ||
+  if(run.autoReviewTiming==='before-review' || !isRequiredTestId(run.autoReviewTest) || run.reviewOnly || run.proposalId || run.parallel || run.workflow ||
       run.verifications?.some(record=>record?.automaticReview)) return null;
   const step=run.steps.find(item=>item.state==='failed');
   if(!step || reviewContinuationError(run,step,step.attempt || 1) ||
@@ -95,11 +95,18 @@ function automaticReviewStep(run) {
   return blocked.size===waiting.length+1?step:null;
 }
 
+function reviewWriteVersion(run) {
+  return createHash('sha256').update(JSON.stringify(run.steps
+    .filter(step=>step.access==='write' && (step.startedAt || step.finishedAt || step.attemptHistory?.length))
+    .map(step=>[step.id,step.attempt || 1,step.startedAt,step.finishedAt,step.state]))).digest('hex');
+}
+
 function requiredTestError(run) {
   if(!run.requiredTest) return '';
   const result=run.verifications?.findLast(record=>record?.kind==='test' && record.required && record.scriptId===run.requiredTest);
-  if(result?.state==='passed') return '';
-  if(!result || result.state==='running') return '项目必跑测试尚待完成。';
+  if(!result || result.state==='running' || result.preReview?.writeVersion && result.preReview.writeVersion!==reviewWriteVersion(run))
+    return '项目必跑测试尚待完成。';
+  if(result.state==='passed') return '';
   if(result.state==='interrupted') return '项目必跑测试已中断。';
   return '项目必跑测试未通过。'+(result.error || '');
 }
@@ -217,6 +224,7 @@ class ProjectVerification {
     const {thread,run}=this.engine.resolve(input);
     const project=projectTeamKey(thread.project);
     if(this.projectJobs(project).some(job=>job.automaticReview)) throw new Error('项目正在自动补测，请稍后验证。');
+    if(this.projectJobs(project).some(job=>job.preReview)) throw new Error('项目正在执行审查前测试，请稍后验证。');
     const kind=input.kind;
     let spec;
     if(kind==='browser') spec=checkedBrowser(input);
@@ -272,12 +280,43 @@ class ProjectVerification {
       }
     },inFlight);
   }
-  async runRequired(thread,run,project,signal) {
+  latestWrite(thread) {
+    const project=projectTeamKey(thread.project);
+    let at=latestProjectWrite(thread);
+    for(const other of this.engine.store.threads.values()) {
+      if(other!==thread && projectTeamKey(other.project)===project) at=Math.max(at,latestProjectWrite(other));
+    }
+    return at;
+  }
+  async runPreReviewTest(thread,run,signal) {
+    const writeVersion=reviewWriteVersion(run),lastWriteAt=this.latestWrite(thread);
+    const existing=run.verifications?.findLast(record=>record?.scriptId===run.autoReviewTest &&
+      record.preReview?.writeVersion===writeVersion && record.preReview.lastWriteAt===lastWriteAt);
+    if(existing) return this.active.get(existing.id)?.job || existing;
+    const inFlight=this.projectJobs(projectTeamKey(thread.project));
+    return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,preReview:{writeVersion,lastWriteAt}},signal,record=>{
+      if(record.state==='passed' && (!record.workbenchTest || record.exitCode!==0)) {
+        Object.assign(record,{state:'failed',error:'未取得工作台测试进程退出码 0 的回执。'});
+        if(!record.workbenchTest) delete record.exitCode;
+      }
+    },inFlight);
+  }
+  async runRequired(thread,run,project,signal,{reuseOnly=false}={}) {
     if(!run.requiredTest) return null;
     if(project!==thread.project || run.proposalId || run.parallel) throw new Error('必跑测试对应的项目或任务类型无效。');
     const active=[...this.active.values()].find(job=>job.runId===run.id);
     if(active) await awaitExisting(active.job,signal);
     if(signal?.aborted) return null;
+    if(run.autoReviewTiming==='before-review' && run.autoReviewTest===run.requiredTest) {
+      const existing=run.verifications?.findLast(record=>record?.kind==='test' && record.scriptId===run.requiredTest);
+      if(existing?.preReview?.writeVersion===reviewWriteVersion(run) &&
+          existing.preReview.lastWriteAt===this.latestWrite(thread) && existing.workbenchTest &&
+          existing.state==='passed' && existing.exitCode===0 && existing.startedAt>=existing.preReview.lastWriteAt) {
+        existing.required=true;
+        return existing;
+      }
+    }
+    if(reuseOnly) return null;
     if(run.source?.kind==='automation') {
       const existing=run.verifications?.findLast(record=>record?.kind==='test' && record.scriptId===run.requiredTest);
       if(existing?.automaticReview && existing.state==='passed' && existing.exitCode===0 &&
@@ -315,7 +354,7 @@ class ProjectVerification {
     if(!run.verifications) run.verifications=[];
     run.verifications.push(record);
     const controller=new AbortController();
-    const active={controller,runId:run.id,project:projectTeamKey(thread.project),automaticReview:spec.automaticReview};
+    const active={controller,runId:run.id,project:projectTeamKey(thread.project),automaticReview:spec.automaticReview,preReview:spec.preReview};
     this.active.set(record.id,active);
     try {this.engine.save(thread);} catch(error) {
       this.active.delete(record.id);run.verifications.pop();throw error;
@@ -342,7 +381,8 @@ class ProjectVerification {
       Object.assign(record,outcome);
       if(record.kind==='test' && isTestProcessResult(result)) record.workbenchTest=true;
     } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',
-      error:signal.aborted && record.automaticReview?'自动补测已停止。':String(e.message || e).slice(0,1600)});}
+      error:signal.aborted && record.automaticReview?'自动补测已停止。':
+        signal.aborted && record.preReview?'审查前测试已停止。':String(e.message || e).slice(0,1600)});}
     record.finishedAt=record.finishedAt || Date.now();
     if(!signal.aborted && binding && record.workbenchTest && record.state==='passed' && record.exitCode===0 &&
         record.startedAt>=binding.step.finishedAt && record.finishedAt>binding.step.finishedAt &&

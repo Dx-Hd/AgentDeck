@@ -4,7 +4,7 @@ const {isProjectTestScriptId}=require('./project-test-script.cjs');
 
 const verificationFailed=record=>record?.state==='failed' || record?.state==='interrupted';
 const verificationKind=record=>record.kind==='browser'?'浏览器验证':
-  record.automaticReview?'自动补测':record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
+  record.preReview?'审查前测试':record.automaticReview?'自动补测':record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
 
 function verificationKey(record) {
   if(record.kind==='browser') return JSON.stringify([record.kind,record.url,record.steps]);
@@ -30,6 +30,7 @@ function unresolvedVerifications(history=[]) {
     if(!record || record.state!=='passed' && !verificationFailed(record)) continue;
     const key=verificationKey(record);
     if(key) {
+      if(record.state==='passed' && record.preReview && record.required) checked.add(verificationKey({...record,required:false}));
       if(checked.has(key)) continue;
       checked.add(key);
     }

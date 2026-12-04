@@ -13,6 +13,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   const [profiles,setProfiles]=useState(()=>team?.profiles || {});
   const [requiredTest,setRequiredTest]=useState(()=>team?.requiredTest || '');
   const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
+  const [autoReviewTiming,setAutoReviewTiming]=useState(()=>team?.autoReviewTiming || 'after-unverified');
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
@@ -108,7 +109,8 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
       const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
-        ...(autoReviewTest?{autoReviewTest}:{}),...(reviewFallback?{reviewFallback}:{})};
+        ...(autoReviewTest?{autoReviewTest}:{}),
+        ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{})};
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
@@ -187,7 +189,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
     {fetchVerification && <section className="team-test" inert={busy}>
       {[
         {id:'required-test',label:'结项前必跑测试',empty:'按需运行',value:requiredTest,setValue:setRequiredTest},
-        {id:'auto-review-test',label:'审查待验证时自动测试',empty:'关闭',value:autoReviewTest,setValue:setAutoReviewTest},
+        {id:'auto-review-test',label:'自动审查测试脚本',empty:'关闭',value:autoReviewTest,setValue:setAutoReviewTest},
       ].map(({id,label,empty,value,setValue})=>{
         const script=tests.find(item=>item.id===value);
         return <React.Fragment key={id}>
@@ -201,6 +203,13 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
           {script && <code>{script.command}</code>}
         </React.Fragment>;
       })}
+      {autoReviewTest && <label className="field">测试时机
+        <select value={autoReviewTiming} disabled={busy} data-testid="project-team-auto-review-timing"
+          onChange={event=>setAutoReviewTiming(event.target.value)}>
+          <option value="after-unverified">审查待验证时自动补测</option>
+          <option value="before-review">审查前先跑</option>
+        </select>
+      </label>}
       {!verification && <p role="status">正在读取项目测试清单…</p>}
       {verification?.error && <p className="inline-error" role="alert">{verification.error}</p>}
       {verification && !verification.error && !tests.length && <p>这个项目的测试清单为空。</p>}

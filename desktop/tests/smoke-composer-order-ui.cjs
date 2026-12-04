@@ -28,7 +28,8 @@ try {
 } finally {seed.close();}
 
 let reviewConnected=true, useFallback=false;
-const plans=[], calls=[];
+let preReviewMarker='';
+const plans=[], calls=[], reviewPrompts=[];
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
 providers.createProviders=(...args)=>({...createProviders(...args),
@@ -59,6 +60,10 @@ providers.createProviders=(...args)=>({...createProviders(...args),
     else assert.match(prompt,/本次只读，不修改文件/);
     if(schema?.properties.verdict) {
       assert.equal(fs.readFileSync(delivery,'utf8'),'开发已写入\n');
+      if(preReviewMarker) {
+        assert.ok(prompt.includes(preReviewMarker),'审查调用须带有已结束的工作台测试输出');
+        reviewPrompts.push({model:role.model,prompt});
+      }
       if(useFallback && role.model==='project-reviewer') return {text:''};
       return {text:JSON.stringify({verdict:'pass',summary:'已核对交付',checks:[]})};
     }
@@ -267,6 +272,50 @@ async function verify() {
   assert.equal(analysis.steps[2].access,'read');
   assert.ok(analysis.steps[2].dependsOn.includes(analysis.steps[1].id));
   console.log('PASS 相同原文保留既有权限判定和手工点名行为；整轮只读仍按快捷项顺序执行。');
+
+  useFallback=true;
+  const script=path.join(project,'review.test.cjs'),ledger=path.join(project,'test-count.txt');
+  for(const exitCode of [0,1]) {
+    preReviewMarker='WINDOWS-PRE-REVIEW-'+exitCode;
+    fs.writeFileSync(script,`
+      const fs=require('node:fs'),assert=require('node:assert/strict');
+      require('node:test')('实际写入已完成',()=>{
+        assert.equal(fs.readFileSync('delivery.txt','utf8'),'开发已写入\\n');
+        fs.appendFileSync('test-count.txt','${exitCode}\\n');
+        console.log('${preReviewMarker}');
+        assert.equal(${exitCode},0);
+      });
+    `);
+    await saveTeam({...team,autoReviewTest:'node:test',autoReviewTiming:'before-review',
+      ...(exitCode===0?{requiredTest:'node:test'}:{})});
+    await click('new-thread');
+    await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+    await draft(task,0);
+    await mouse('insert-mention');
+    await waitCombo();
+    await mouse(combo);
+    const result=await sendAndWait('有真实审查前测试回执的任务结束');
+    assert.equal(result.state,'completed',result.error);
+    const owner=(await snapshot()).threads.find(thread=>thread.runs.some(run=>run.id===result.id));
+    const {records}=await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:owner.id,runId:result.id});
+    assert.equal(records.length,1);
+    const [receipt]=records;
+    assert.deepEqual([receipt.state,receipt.exitCode,receipt.workbenchTest,Boolean(receipt.required)],
+      [exitCode===0?'passed':'failed',exitCode,true,exitCode===0]);
+    assert.ok(receipt.preReview && !receipt.reviewContinuation);
+    assert.ok(receipt.log.includes(preReviewMarker));
+    const reviews=reviewPrompts.splice(0);
+    assert.deepEqual(reviews.map(item=>item.model),['project-reviewer','project-fallback']);
+    for(const item of reviews) {
+      assert.ok(item.prompt.includes('退出码 '+exitCode+' · 回执 '+receipt.id));
+      assert.doesNotMatch(item.prompt,/触发继续原审查的验证回执/);
+    }
+    const step=result.steps.find(item=>item.kind==='review');
+    assert.equal(step.preReviewVerificationId,receipt.id);
+    console.log(`PASS 审查前真实进程 ${preReviewMarker} 状态 ${receipt.state} 退出码 ${exitCode} 回执 ${receipt.id}，首审和备用审查均收到。`);
+  }
+  assert.equal(fs.readFileSync(ledger,'utf8'),'0\n1\n');
+  console.log('PASS 两轮各执行一次，通过轮的同脚本必跑测试复用原回执。');
   app.quit();
 }
 

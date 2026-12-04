@@ -372,6 +372,7 @@ class Engine {
     if(team?.requiredTest) run.requiredTest=team.requiredTest;
     if(team?.autoReviewTest && !workflow && !run.reviewOnly && (!source || ['followup','automation'].includes(source.kind))) {
       run.autoReviewTest=team.autoReviewTest;
+      if(team.autoReviewTiming==='before-review') run.autoReviewTiming=team.autoReviewTiming;
     }
     const spec=normalizeAcceptance(criteria);
     if(spec) {run.acceptance=spec;run.deliveryCheckPending=true;}
@@ -1082,8 +1083,17 @@ class Engine {
       this.save(thread);
       if(run.deliveryBaseline.state==='unreadable') throw new Error('无法建立运行前的交付文件基线。'+run.deliveryBaseline.detail);
     }
+    const preReviewEnabled=run.autoReviewTest && run.autoReviewTiming==='before-review' &&
+      P.ordinaryProjectRun(run) && !run.reviewOnly;
     while(!signal.aborted) {
-      const ready=run.steps.filter(s=>s.state==='queued' && s.dependsOn.every(id=>run.steps.find(other=>other.id===id)?.state==='completed'));
+      let ready=run.steps.filter(s=>s.state==='queued' && s.dependsOn.every(id=>run.steps.find(other=>other.id===id)?.state==='completed'));
+      // A write that needs an unfinished review belongs to a later phase.
+      // Let all other queued writes finish before dispatching this phase's reviews.
+      if(preReviewEnabled && ready.some(recovery.isProjectReviewStep) &&
+          run.steps.some(step=>step.access==='write' && step.state==='queued' &&
+            !P.upstream(run,step).some(item=>recovery.isProjectReviewStep(item) && item.state!=='completed'))) {
+        ready=ready.filter(step=>!recovery.isProjectReviewStep(step));
+      }
       if(!ready.length) break;
       const reserved=ready.find(step=>recovery.eventFor(run,step)?.status==='reserved');
       const first=reserved || ready[0], seen=new Set();
@@ -1091,7 +1101,15 @@ class Engine {
         if(s.access==='write' || seen.has(s.roleId)) return false;
         seen.add(s.roleId);return true;
       }).slice(0,3);
-      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt)));
+      let preReviewReceipt;
+      if(preReviewEnabled && group.some(recovery.isProjectReviewStep) &&
+          run.steps.some(step=>step.access==='write' && step.state==='completed')) {
+        if(!this.preReviewValidation) throw new Error('项目审查前测试服务尚未就绪。');
+        preReviewReceipt=await this.preReviewValidation(thread,run,signal);
+        if(signal.aborted) break;
+        if(this.closing) throw new Error('工作台关闭前未派发审查，审查前测试回执已保存。');
+      }
+      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt,preReviewReceipt)));
       if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind)))) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
@@ -1101,7 +1119,7 @@ class Engine {
               step.state='cancelled';step.detail='自动重试已停止';recovery.finishEvent(run,step);
               this.save(thread);break;
             }
-            await this.runOne(thread,run,step,signal,project);
+            await this.runOne(thread,run,step,signal,project,true,preReviewReceipt);
           }
         }
       }
@@ -1117,7 +1135,10 @@ class Engine {
       if(criteria) await this.recordDelivery(thread,run,{settle:!run.requiredTest});
       if(run.requiredTest && savedReviewReceipt) {
         if(savedReviewReceipt.scriptId===run.requiredTest) savedReviewReceipt.required=true;
-        settleRequiredTest(run);
+        else if(preReviewEnabled && run.autoReviewTest===run.requiredTest)
+          await this.requiredValidation?.(thread,run,project,signal,{reuseOnly:true});
+        if(signal.aborted) {run.state='cancelled';run.error='已停止项目必跑测试。';}
+        else settleRequiredTest(run);
       } else if(run.requiredTest) {
         if(!this.requiredValidation) throw new Error('项目必跑测试服务尚未就绪。');
         await this.requiredValidation(thread,run,project,signal);
@@ -1194,7 +1215,7 @@ class Engine {
     }
     throw new Error((review.verdict==='fail'?'验收未通过。':'验收仍待验证。')+review.summary);
   }
-  async runOne(thread,run,step,runSignal,project,allowRepair=true) {
+  async runOne(thread,run,step,runSignal,project,allowRepair=true,preReviewReceipt) {
     const mayHandoff=Boolean(run.handoffVersion && !step.deliveryRemediation && ['work','continue'].includes(step.kind));
     const peers=mayHandoff?H.peers(run,step):undefined;
     const schema=step.kind==='plan'?P.planSchema:step.kind==='review'?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined;
@@ -1213,6 +1234,7 @@ class Engine {
     };
     delete run.awaitingQuotaRecheck;
     step.state='running';step.startedAt=now();step.detail='正在连接工具';step.error='';step.output='';
+    if(preReviewReceipt && recovery.isProjectReviewStep(step)) step.preReviewVerificationId=preReviewReceipt.id;
     step.failure=undefined;
     step.rawOutput='';
     if(step.branchAcceptance) {delete step.branchProviderAttempt;delete step.branchCheckPending;}
@@ -1235,7 +1257,7 @@ class Engine {
       const context=project===thread.project?thread:{...thread,project};
       const options={
         role:{...step.role,access:step.access},project,
-        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements):P.workerPrompt(context,run,step,peers,supplements)+
+        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements):P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt)+
           (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):''),
         sessionId:this.sessionFor(thread,step,run.proposalId),signal,overrides:this.overrides,
         schema,
