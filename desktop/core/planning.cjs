@@ -101,8 +101,10 @@ function reviewOnly(text,{allowContentPreservation=true}={}) {
   let scoped=text.replace(/((?:最后|然后|随后|完成后|再请|再让|再找|并请|交给)[，,]?\s*(?:请|让|找)?\s*(?:[@＠]?[\p{L}\p{N}_-]{0,24}(?:同事|审查员|验收员|质检员))?\s*)(只读(?=审查|验收|检查|核对|验证|复核)|(?:审查|验收|检查|核对|验证|复核)\s*(?:只读|不改文件))/gu,(phrase,lead,restriction,index)=>
     explicitlyRequestsEdit(text.slice(0,index)) ? lead+restriction.replace(/只读|不改文件/u,' ') : phrase);
   if (explicitlyRequestsEdit(text)) {
-    // Mask only the read-only wording attached to a feature or reviewer.
+    // Mask wording attached to implementation behavior, a feature, or a reviewer.
     scoped=scoped
+      .replace(/((?:^|[。！？；;，,：:\r\n「『“"（(]|但|因为|由于)\s*(?:当前|现有)实现\s*)(?:只|仅)(?=\s*检查)/gu,'$1 ')
+      .replace(/(\bAntigravity\s+)只读(?=审查交接)/giu,'$1 ')
       .replace(/(原有|既有|原)只读(审查(?:步骤)?["”」』]?\s*(?:仍为|仍是|仍保持|继续保持|保持)\s*(?:同一|原))/gu,'$1$2')
       .replace(/((?:^|[。！？；;，,：:\r\n「『“"])\s*(?:审查|验收)(?:阶段|步骤)\s*)(?:仅查看(?:\s*[/／]\s*只读)?|只读)(?=\s*(?:[。！？；;，,、\r\n」』”"]|$))/gu,'$1 ')
       .replace(/((?:原有|既有|原|主|备用|后续)?(?:审查|验收)(?:角色|员)?\s*(?:(?:仍|继续)\s*|(?:仍|继续)?\s*(?:保持|使用|沿用|保留|维持|按|是)\s*)(?:原有|既有|原)?)(?:只读权限|查看权限|只读(?=\s*[。！？；;，,、\r\n」』”"）)]|\s*$))/gu,'$1 ')

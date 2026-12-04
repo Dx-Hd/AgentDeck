@@ -192,8 +192,19 @@ test('a request to restore the original review entry keeps both named workers wi
   const named='@开发工程师 @审查员 ';
   const historical='这是 AgentDeck 自开发第 33 轮。给一个真实测试已通过、但还没把这份结果送回原待验证审查的任务补一个『用这次结果继续审查』入口。原只读审查仍为同一步同一次待验证。';
   const repair='请修复任务结果入口，原只读审查仍是同一步。';
+  const sandboxRepair='请在当前项目修复 Codex 沙箱故障误判。';
+  const diagnostic=['当前实现','只','检查首个诊断'].join('')+'，后续诊断未被识别。';
+  const reviewHandoff='请保留 '+['Antigravity ','只','读审查交接'].join('')+'中的测试回执。';
+  const round53=sandboxRepair+diagnostic+reviewHandoff;
   const cases=[
     [historical,'write'],
+    [sandboxRepair+diagnostic,'write'],
+    [sandboxRepair+reviewHandoff,'write'],
+    [round53+'最后请审查员只读验收。','write'],
+    [round53+'本轮全程只读。','read'],
+    [round53+'本轮禁止修改任何文件。','read'],
+    [sandboxRepair+diagnostic+'但请对当前实现只检查首个诊断。','read'],
+    ['请只检查首个诊断。','read'],
     [repair+'审查阶段仅查看/只读。','write'],
     ['请修复入口，最后请质检同事只读验收。','write'],
     ['新增备用设置，规则为「备用审查保持查看权限」。','write'],
@@ -261,7 +272,10 @@ test('a request to restore the original review entry keeps both named workers wi
     assert.equal(run.state,'completed',run.error);
     assert.equal(run.noDelegation,true);
     const expected=[['developer',access],['reviewer','read']];
-    assert.deepEqual(run.steps.filter(step=>step.roleId!=='manager').map(step=>[step.roleId,step.access]),expected,instruction);
+    assert.equal(run.reviewOnly,access==='read',instruction);
+    const steps=run.steps.filter(step=>step.roleId!=='manager');
+    assert.deepEqual(steps.map(step=>[step.roleId,step.access]),expected,instruction);
+    assert.ok(steps[1].dependsOn.includes(steps[0].id),instruction);
     const workers=calls.slice(from);
     assert.deepEqual(workers.map(({role,access})=>[role,access]),expected,instruction);
     for(const {prompt} of workers) {
