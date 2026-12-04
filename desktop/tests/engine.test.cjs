@@ -15,7 +15,7 @@ const {ProjectVerification} = require('../core/project-verification.cjs');
 const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
 const {ParallelJobs} = require('../core/parallel-jobs.cjs');
-const {validatePlan,mentions,reviewOnly} = require('../core/planning.cjs');
+const {validatePlan,mentions,reviewOnly,workerPrompt} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
 
@@ -626,7 +626,7 @@ test('review retry receives the latest finished workbench verification of each k
         assert.ok(old.finishedAt<review.finishedAt);
         await until(()=>Date.now()>review.finishedAt);
 
-        let latest,label,details,testAfterBrowser;
+        let latest,label,details,superseded,testAfterBrowser;
         if(scenario.startsWith('browser')) {
           latest=await verification.run(input);
           label=pass;details='步骤通过 2/2';
@@ -636,7 +636,7 @@ test('review retry receives the latest finished workbench verification of each k
             label='浏览器验证 · 失败';details='步骤通过 1/2';
           } else {
             await until(()=>Date.now()>latest.finishedAt);
-            const superseded=await verification.run({...ids,kind:'test',scriptId:'npm:test:unit'});
+            superseded=await verification.run({...ids,kind:'test',scriptId:'npm:test:unit'});
             await until(()=>Date.now()>superseded.finishedAt);
             testState='passed';
             testAfterBrowser=await verification.run({...ids,kind:'test',scriptId:'npm:test:windows-ui'});
@@ -679,11 +679,12 @@ test('review retry receives the latest finished workbench verification of each k
         assert.ok(!prompt.includes('用户已把本步骤交给新的执行工具'));
         assert.ok(!reviewCalls[0].prompt.includes('结束时间 '));
         const expected=latest?[[label,'结束时间 '+new Date(latest.finishedAt).toISOString(),details].filter(Boolean).join(' · ')]:[];
+        if(superseded) expected.push(`项目测试 · 中断 · npm:test:unit · 结束时间 ${new Date(superseded.finishedAt).toISOString()}`);
         if(testAfterBrowser) expected.push(`项目测试 · 通过 · npm:test:windows-ui · 结束时间 ${new Date(testAfterBrowser.finishedAt).toISOString()} · 退出码 0`);
         assert.deepEqual(prompt.split('\n').filter(line=>line.includes('结束时间 ')),expected);
         assert.equal(prompt.includes(pass),expectedVerdict==='pass');
         for(const secret of [privateUrl,formValue,pageOutput,testLog,testCommand,'#private-input',
-          'npm:test:old','npm:test:unit','private-script']) assert.ok(!prompt.includes(secret));
+          'npm:test:old','private-script']) assert.ok(!prompt.includes(secret));
         assert.equal(verification.cancel({...ids,id:run.verifications.at(-1).id}),true);
         assert.equal((await pending).state,'interrupted');
       } finally {
@@ -1317,5 +1318,66 @@ test('edit requests mentioning a read-only reviewer or read-only/writable hints 
   ]);
   assert.equal(dispatches.at(-2).access,'read');
   assert.equal(dispatches.at(-1).access,'read');
+});
+
+test('resumed review prompts distinguish scripts, anonymize legacy records, prefer latest failures, and bound long lists',()=>{
+  const base=Date.UTC(2026,11,4,10,0,0);
+  const iso=offset=>new Date(base+offset).toISOString();
+  const trigger={id:'trig',kind:'test',scriptId:'npm:test:windows-ui',state:'passed',exitCode:0,finishedAt:base+400,
+    reviewContinuation:{stepId:'rev',expectedAttempt:1,state:'resumed'},
+    command:'npm run test:windows-ui -- --secret-arg',log:'PRIVATE_TRIGGER_LOG'};
+  const step={
+    id:'rev',roleId:'reviewer',roleName:'审查员',kind:'review',access:'read',dependsOn:[],attempt:2,
+    reviewVerificationId:'trig',
+    role:{id:'reviewer',name:'审查员',provider:'antigravity',model:'m',effort:'low',prompt:''},
+    attemptHistory:[{attempt:1,state:'failed',verdict:'unverified',provider:'antigravity',model:'m',finishedAt:base,output:'初审待验证'}],
+  };
+  const run={
+    id:'r1',prompt:'核对',steps:[step],
+    verifications:[
+      {id:'stale',kind:'test',scriptId:'npm:test',state:'passed',exitCode:0,finishedAt:base-100},
+      {id:'pre',kind:'test',scriptId:'npm:test',preReview:true,state:'passed',exitCode:0,finishedAt:base+50},
+      {id:'invalid',kind:'test',scriptId:'evil:cmd',state:'passed',exitCode:0,finishedAt:base+60},
+      {id:'running',kind:'test',scriptId:'npm:test:running',state:'running',finishedAt:base+70},
+      {id:'ui-old',kind:'test',scriptId:'npm:test:windows-ui',state:'failed',exitCode:1,finishedAt:base+100},
+      {id:'unit-old-pass',kind:'test',scriptId:'npm:test',state:'passed',exitCode:0,finishedAt:base+150,log:'PRIVATE_UNIT_LOG'},
+      {id:'unit-new-fail',kind:'test',scriptId:'npm:test',state:'failed',exitCode:1,finishedAt:base+250,command:'npm test -- --private'},
+      {id:'lint-pass',kind:'test',scriptId:'npm:test:lint',state:'passed',exitCode:0,finishedAt:base+200},
+      {id:'lint-int',kind:'test',scriptId:'npm:test:lint',state:'interrupted',finishedAt:base+300},
+      trigger,
+      {id:'extra-after',kind:'test',scriptId:'npm:test:extra',state:'passed',exitCode:0,finishedAt:base+500},
+      {id:'ui-after-fail',kind:'test',scriptId:'npm:test:windows-ui',state:'failed',exitCode:2,finishedAt:base+600},
+      {id:'browser',kind:'browser',state:'passed',finishedAt:base+550,url:'http://127.0.0.1:9999/private',
+        steps:[{action:'click',value:'secret-input'}],results:[{state:'passed'}]},
+    ],
+  };
+  const prompt=workerPrompt({project:path.resolve('fixture'),runs:[run]},run,step);
+  assert.match(prompt,new RegExp(`触发继续原审查的验证回执\\n项目测试 · 通过 · npm:test:windows-ui · 结束时间 ${iso(400)} · 退出码 0`));
+  assert.match(prompt,new RegExp(`触发回执之后的同类验证结果\\n项目测试 · 失败 · npm:test:windows-ui · 结束时间 ${iso(600)} · 退出码 2`));
+  assert.doesNotMatch(prompt,new RegExp(iso(100)));
+  assert.match(prompt,new RegExp(`项目测试 · 失败 · npm:test · 结束时间 ${iso(250)} · 退出码 1`));
+  assert.doesNotMatch(prompt,new RegExp(`npm:test · 结束时间 ${iso(150)}`));
+  assert.match(prompt,new RegExp(`项目测试 · 中断 · npm:test:lint · 结束时间 ${iso(300)}`));
+  assert.doesNotMatch(prompt,new RegExp(`npm:test:lint · 结束时间 ${iso(200)}`));
+  assert.match(prompt,new RegExp(`项目测试 · 通过 · npm:test:extra · 结束时间 ${iso(500)} · 退出码 0`));
+  assert.match(prompt,new RegExp(`项目测试 · 通过 · 结束时间 ${iso(60)} · 退出码 0`));
+  assert.match(prompt,new RegExp(`浏览器验证 · 通过 · 结束时间 ${iso(550)} · 步骤通过 1/1`));
+  assert.doesNotMatch(prompt,/evil:cmd|npm:test:running|PRIVATE_TRIGGER_LOG|PRIVATE_UNIT_LOG|--secret-arg|--private|127\.0\.0\.1:9999|secret-input/);
+  assert.doesNotMatch(prompt,new RegExp(iso(-100)));
+  assert.doesNotMatch(prompt,new RegExp(iso(50)));
+
+  const manyVerifications=[
+    {id:'early-pass',kind:'test',scriptId:'npm:test:s01',state:'passed',exitCode:0,finishedAt:base+50},
+    ...Array.from({length:19},(_,i)=>({
+      id:'f'+i,kind:'test',scriptId:'npm:test:s'+String(i+2).padStart(2,'0'),
+      state:'failed',exitCode:1,finishedAt:base+100+i*10,
+    })),
+    {id:'late-fail',kind:'test',scriptId:'npm:test:s01',state:'failed',exitCode:1,finishedAt:base+500},
+  ];
+  const boundedPrompt=workerPrompt({project:path.resolve('fixture'),runs:[{...run,verifications:manyVerifications}]},{...run,verifications:manyVerifications},step);
+  assert.match(boundedPrompt,/项目测试 · 失败 · npm:test:s01/);
+  assert.match(boundedPrompt,/已优先保留最新失败与中断记录，其余 4 条已省略/);
+  assert.doesNotMatch(boundedPrompt,/npm:test:s02\b/);
+  assert.match(boundedPrompt,/npm:test:s20\b/);
 });
 
