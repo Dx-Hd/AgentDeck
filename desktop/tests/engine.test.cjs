@@ -235,6 +235,9 @@ test('pre-review tests wait for project writes and share real receipts across re
           return {text:'已写入'};
         }
         if(role.id==='reviewer') {
+          assert.equal(role.access,'read');
+          if(role.provider==='antigravity') assert.match(prompt,/项目测试由工作台执行/);
+          else assert.doesNotMatch(prompt,/项目测试由工作台执行/);
           calls.push({model:role.model,prompt});
           if(scenario==='no write') return {text:'已核对资料'};
           assert.match(await fs.readFile(path.join(project,'delivery.txt'),'utf8'),/^AB/);
@@ -273,7 +276,7 @@ test('pre-review tests wait for project writes and share real receipts across re
         ${scenario==='cancel test'?"setInterval(()=>{},1000);":`process.exitCode=delivery==='ABR'?0:${firstExit};`}
       `);
       const config={roleIds:store.roles.map(role=>role.id),autoReviewTest:scriptId,
-        profiles:{reviewer:{provider:'codex',model:'primary'}},reviewFallback:{provider:'codex',model:'backup'}};
+        profiles:{reviewer:{provider:'antigravity',model:'primary'}},reviewFallback:{provider:'codex',model:'backup'}};
       store.saveProjectTeam(dir,{...config,autoReviewTiming:'before-review',
         ...((scenario==='pass' || repair)?{requiredTest:scriptId}:{})});
       if(scenario==='missing') await fs.writeFile(manifest,'{"scripts":{}}');

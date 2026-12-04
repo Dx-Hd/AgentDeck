@@ -227,6 +227,44 @@ function workspaceRoutingError(error) {
   return /^workspace routing discovery failed(?:\s*$|\s*[:—])/i.test(error.message);
 }
 
+function reportedSandboxFailure(text) {
+  const unableToDeliver = /^(?:(?:因此|所以|导致)\s*)?(?:(?:本轮|本次|我)\s*)?(?:未能|无法|不能)\s*(?:交付|完成\s*(?:(?:本轮|本次|当前|该)\s*)?(?:任务|交付|请求|(?:代码)?修改(?:和|及)测试))|^(?:(?:so|as a result)\s*,?\s+)?(?:(?:I|we)\s+)?(?:could not|couldn't|cannot|can't|was unable to|were unable to)\s+(?:deliver\b|complete\s+(?:(?:this|the|my)\s+)?(?:task|request|delivery)\b)/i;
+  const currentFailure = /^(?:(?:(?:本轮|本次)\s*(?:执行|操作|命令)?|我)\s*(?:执行失败|执行受阻|失败|遇到了?|因|被)(?:\s*Windows 沙箱(?:故障|报错)?)?|(?:Codex 的 )?Windows 沙箱(?:未能|无法)执行项目操作|(?:this (?:turn|run)|the current (?:turn|run))\s+(?:failed(?: with)?|was blocked by|hit|encountered)|(?:I|we)\s+(?:hit|encountered))$/i;
+  const directCause = /(?:原因(?:是)?|(?:是)?因为|由于|因|because(?: of)?|due to)(?:\s*(?:Windows 沙箱(?:报错|故障)?|a Windows sandbox error))?$/i;
+  const startupFailure = /^(?:(?<outcome>.+?)\s*[，,]\s*)?(?:本轮|本次)?\s*本地执行环境启动失败\s*[，,]\s*(?:报错(?:为|是)?|错误(?:为|是)?)$/u;
+  const historicalHeading = /^(?:上一轮|此前|旧|历史)[^，,：:]*?(?:回执|示例)(?:如下)?\s*[:：]$/u;
+  const historicalAttribution = /^(?:以上|上述|前述|上面)(?:内容|描述|说法|结论)?\s*(?:是|为|系|来自|摘自|引用自|转述自)[^，,]*?(?:旧回执|历史回执|此前的回执|上一轮的回执)[^，,]*(?:[，,]\s*|$)/u;
+  const diagnostic = new RegExp(windowsRuntimeError.source, `${windowsRuntimeError.flags}g`);
+  const statements = text.split(/[。！？；.!?;\r\n]+/u).map(statement => statement.trim()).filter(Boolean);
+
+  for (const [index, statement] of statements.entries()) {
+    const previous = statements[index - 1] || '';
+    const next = statements[index + 1] || '';
+    const report = statement.replace(historicalAttribution, '');
+    let precedingEnd = 0;
+    for (const issue of report.matchAll(diagnostic)) {
+      const before = report.slice(precedingEnd, issue.index).trim().replace(/[（(:：`]+$/u, '').trimEnd();
+      precedingEnd = issue.index + issue[0].length;
+      const after = report.slice(precedingEnd).replace(/^[\s`）)，,.:：]+/u, '');
+      const outcome = before.replace(directCause, '').replace(/[\s，,]+$/u, '');
+      const blockedBefore = directCause.test(before) && unableToDeliver.exec(outcome)?.[0] === outcome;
+      const blockedAfter = (!before || currentFailure.test(before)) && unableToDeliver.test(after || next);
+      const startup = startupFailure.exec(before);
+      const inlineOutcome = startup?.groups.outcome;
+      const startupOutcome = inlineOutcome || previous;
+      const blockedAtStartup = startup && unableToDeliver.exec(startupOutcome)?.[0] === startupOutcome;
+      if (!blockedBefore && !blockedAfter && !blockedAtStartup) continue;
+
+      // Adjacent attribution can identify a blocker as part of a historical receipt.
+      const heading = blockedAtStartup && !inlineOutcome ? statements[index - 2] || '' : previous;
+      const conclusion = blockedAfter ? (after ? next : statements[index + 2] || '') : after || next;
+      if (historicalHeading.test(heading.replace(/^\*\*\s*(.*?)\s*\*\*$/u, '$1')) || historicalAttribution.test(conclusion)) continue;
+      return issue[0];
+    }
+  }
+  return '';
+}
+
 async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
@@ -326,8 +364,9 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       for (const item of current.items || []) recordItem(item);
       const ordered = [...messages.values()].filter(entry => entry.text.trim());
       const answer = ordered.filter(entry => entry.phase === 'final_answer').at(-1) || ordered.filter(entry => !entry.phase).at(-1);
-      const issue = sandboxFailure || answer?.text.match(windowsRuntimeError)?.[0];
-      if (issue && !successfulTool && !files.size) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
+      const executionIssue = !successfulTool && !files.size ? sandboxFailure : '';
+      const issue = executionIssue || (answer && reportedSandboxFailure(answer.text));
+      if (issue) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
       else if (!answer) completed.reject(new Error('Codex 已结束，但未返回最终答复。'));
       else completed.resolve({ text: answer.text, sessionId: threadId, model, effort, files: [...files], diff,
         ...(contextUsage ? { contextUsage } : {}) });

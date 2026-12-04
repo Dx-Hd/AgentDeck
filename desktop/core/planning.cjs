@@ -350,7 +350,8 @@ function preReviewContext(record) {
 function workerPrompt(thread,run,step,peers,supplements=[],preReviewReceipt) {
   const returned=step.returnFromStepId && run.steps.find(s=>s.id===step.returnFromStepId);
   const source=step.resumeFromStepId && run.steps.find(s=>s.id===step.resumeFromStepId);
-  const scopedReview=ordinaryProjectRun(run) && step.access==='read' && (step.kind==='review' || step.roleId==='reviewer');
+  const readOnlyReview=step.access==='read' && (step.kind==='review' || step.roleId==='reviewer');
+  const scopedReview=ordinaryProjectRun(run) && readOnlyReview;
   const upstreamSteps=upstream(run,step).filter(s=>!scopedReview || s.state==='completed');
   const prior=upstreamSteps.filter(s=>s.id!==returned?.id && s.id!==source?.id).map(s=>{
     const names=!scopedReview && s.files?.length ? '\n改动文件：'+s.files.join('、') : '';
@@ -380,6 +381,9 @@ function workerPrompt(thread,run,step,peers,supplements=[],preReviewReceipt) {
   }
   else if(run.noDelegation) base.push('用户禁止进一步委派，直接由本职位完成本阶段。');
   else if (peers) base.push(H.instructions(step,peers));
+  if(readOnlyReview && step.role.provider==='antigravity') base.push(
+    '审查工具限于项目内的文件读取和搜索。项目测试由工作台执行。结合工作台测试回执与源码给出独立结论，注明回执中的实际通过、失败或中断。'+
+    '必要的测试缺少回执或覆盖不足时，说明仍待验证的场景和需要工作台补跑的检查。');
   if(step.kind==='review') base.push('返回 JSON 对象 {"verdict":"pass、fail 或 unverified 三者之一","summary":"验收结论","checks":["逐项给出实际观察及证据"]}。无法验证时使用 unverified。');
   if(step.kind==='summary') base.push('面向用户汇总，指出实际使用的工具、修改的文件和验证结果。明确任何没有验证的部分。无需再次执行任务。');
   return base.filter(Boolean).join('\n\n');
