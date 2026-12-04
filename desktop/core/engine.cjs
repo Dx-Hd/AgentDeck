@@ -948,6 +948,9 @@ class Engine {
     const saved=continuation?.saved && continuation.record;
     const previous=saved && {step:structuredClone(step),state:run.state,error:run.error,finishedAt:run.finishedAt,
       receipt:{...saved.reviewContinuation}};
+    const originalReview=run.source?.kind==='automation'
+      ?run.steps.find(item=>item.originalReviewContinuation)?.originalReviewContinuation:undefined;
+    const manualAt=originalReview?.manualContinuationAt;
     for(const s of run.steps) {
       if(s===step || (!continuation && !run.parallel && ['cancelled','interrupted'].includes(s.state))) {
         requeueStep(s,s===step?replacement:null);
@@ -962,8 +965,10 @@ class Engine {
       delete saved.reviewContinuation.error;
     }
     run.state='queued';run.error='';run.finishedAt=undefined;
+    if(originalReview) originalReview.manualContinuationAt??=now();
     try {this.save(thread);}
     catch(error) {
+      if(originalReview && manualAt===undefined) delete originalReview.manualContinuationAt;
       if(previous) {
         for(const key of Object.keys(step)) delete step[key];
         Object.assign(step,previous.step);

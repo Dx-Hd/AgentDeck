@@ -1,7 +1,7 @@
 'use strict';
 
 const {codeSpan,saveMarkdownFile,resolveAutomationDeliveryPath}=require('./delivery-record.cjs');
-const {preReviewTestLabels}=require('./verification-results.cjs');
+const {preReviewTestLabels,originalReviewLabels}=require('./verification-results.cjs');
 
 const ranges={today:'今天',day:'最近 24 小时',week:'最近 7 天'};
 const categories={all:'全部',delivered:'已交付',recovered:'已自动恢复',attention:'需要处理',running:'执行中',skipped:'已跳过'};
@@ -35,6 +35,8 @@ function summaryRow(entry,store) {
   const reasons=new Set([entry.error,testAttention?'':entry.deliveryAttention,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
   if(reasons.size) lines.push('- 原因 · '+[...reasons].map(markdownText).join(' · '));
   if(entry.deliveryPreview) lines.push('- 交付预览 · '+markdownText(entry.deliveryPreview));
+  const originalReview=originalReviewLabels[entry.originalReview?.state];
+  if(originalReview) lines.push('- '+originalReview);
   if(testLabel) {
     const details=testAttention?[entry.preReviewTest.scriptId,entry.preReviewTest.reason]:[];
     lines.push('- '+[testLabel,...details].filter(Boolean).map(markdownText).join(' · '));

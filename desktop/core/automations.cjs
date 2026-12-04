@@ -6,7 +6,7 @@ const {directory} = require('./workspace.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
-const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,projectKey} = require('./automation-recovery.cjs');
+const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,originalReviewStatus,projectKey} = require('./automation-recovery.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
 
 const setting = 'automations.v1';
@@ -149,8 +149,10 @@ class Automations {
     const linked=rule && source?.kind==='automation' && source.id===rule.id && source.occurrence===entry.occurrence;
     const matched=linked && thread?.project && projectKey(thread.project)===projectKey(rule.project);
     const preReviewTest=linked?preReviewTestStatus(run):undefined;
+    const preview=matched?automationDeliveryPreview(run,delivery):{};
     return {...entry,state:run.state,error:run.error || stepError || (entry.state===run.state?entry.error:'') || '',finishedAt:run.finishedAt || null,
-      waitingForProject:run.waitingForProject,...delivery,...(matched && automationDeliveryPreview(run,delivery)),autoReview:automaticReviewStatus(run),preReviewTest};
+      waitingForProject:run.waitingForProject,...delivery,...preview,autoReview:automaticReviewStatus(run),preReviewTest,
+      originalReview:matched?originalReviewStatus(run,{...delivery,...preview}):undefined};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {

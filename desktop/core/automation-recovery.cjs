@@ -8,7 +8,7 @@ const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
 const {reviewWriteVersion}=require('./project-verification.cjs');
 const {eventFor,isProjectReviewStep}=require('./run-recovery.cjs');
 const {isRequiredTestId}=require('./project-team.cjs');
-const {preReviewTestLabels,verificationFailed}=require('./verification-results.cjs');
+const {preReviewTestLabels,originalReviewLabels,verificationFailed}=require('./verification-results.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
 const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 
@@ -82,7 +82,36 @@ function preReviewTestStatus(run) {
   return result;
 }
 
-function runningProgress(run,preReviewTest) {
+function originalReviewStatus(run,delivery={}) {
+  const step=run.steps?.find(item=>item.kind==='review' && isProjectReviewStep(item) && item.originalReviewContinuation);
+  const record=step?.originalReviewContinuation;
+  if(!record || !Number.isInteger(record.attempt) || step.attempt!==record.attempt) return;
+  const submitted=Number.isFinite(record.submittedAt) && record.submittedAt>0;
+  if(run.state==='running' && step.state==='running' && ['connecting','running'].includes(record.state)) {
+    return {stepId:step.id,state:submitted && record.state==='running'?'running':'connecting'};
+  }
+  if(!submitted) {
+    if(['failed','interrupted','cancelled','completed'].includes(record.state)) return {state:'unsent'};
+    return;
+  }
+  if(record.verdict==='fail' || record.verdict==='unverified') return {state:record.verdict};
+  if(['failed','interrupted','cancelled'].includes(record.state)) return {state:record.state};
+  if(run.state!=='completed' || record.state!=='completed' || record.verdict!=='pass' ||
+      step.state!=='completed' || step.verdict!=='pass' || step.sessionId!==record.sessionId ||
+      !record.sessionId || !Number.isFinite(record.finishedAt) || record.finishedAt<record.submittedAt ||
+      record.manualContinuationAt || run.recovery?.manualContinuationAt || run.deliveryCheckPending ||
+      delivery.deliveryAttention || delivery.canRetryDelivery ||
+      run.deliveryChecks?.some(check=>check.state==='failed') ||
+      run.verifications?.some(check=>check?.required && (check.manualRecheck ||
+        verificationFailed(check) && check.finishedAt>=record.submittedAt)) ||
+      run.recovery?.events?.some(event=>event.at>=record.submittedAt &&
+        run.steps.some(item=>item.id===event.stepId && isProjectReviewStep(item))) ||
+      run.steps.some(item=>item.attemptHistory?.some(attempt=>attempt.finishedAt>=record.submittedAt &&
+        (item!==step || attempt.attempt!==record.originalAttempt)))) return;
+  return {state:'recovered'};
+}
+
+function runningProgress(run,preReviewTest,originalReview) {
   if(run.state!=='running') return;
   const stages=new Map();
   const add=label=>stages.set(label,(stages.get(label) || 0)+1);
@@ -94,7 +123,8 @@ function runningProgress(run,preReviewTest) {
     else if(isProjectReviewStep(step)) {
       const handoff=run.recovery?.scope==='project-review'?eventFor(run,step):null;
       if(handoff?.status==='reserved') continue;
-      add(handoff?.status==='running' && Number.isFinite(handoff.startedAt)?'正在审查（备用）':'正在审查');
+      if(handoff?.status==='running' && Number.isFinite(handoff.startedAt)) add('正在审查（备用）');
+      else add(originalReview?.stepId===step.id?originalReviewLabels[originalReview.state]:'正在审查');
     } else if(step.access==='write') add('正在开发');
     else add(step.roleName?'正在执行（'+step.roleName+'）':'正在执行');
   }
@@ -147,13 +177,15 @@ function overview(store,rules,now) {
       const stepError=run.state==='failed'?step?.error:
         ['skipped','cancelled','interrupted'].includes(run.state)?run.steps?.find(s=>s.state===run.state && s.error)?.error:'';
       const delivery=automationDeliveryStatus(thread,run);
+      const preview=automationDeliveryPreview(run,delivery);
       const preReviewTest=preReviewTestStatus(run);
+      const originalReview=originalReviewStatus(run,{...delivery,...preview});
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         waitingForProject:run.waitingForProject,
         error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
-        roleName:step?.roleName || '',progress:runningProgress(run,preReviewTest),threadId:thread.id,runId:run.id,recovery:run.recovery,
-        ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),preReviewTest,
+        roleName:step?.roleName || '',progress:runningProgress(run,preReviewTest,originalReview),threadId:thread.id,runId:run.id,recovery:run.recovery,
+        ...delivery,...preview,autoReview:automaticReviewStatus(run),preReviewTest,originalReview,
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
   }
@@ -163,14 +195,15 @@ function overview(store,rules,now) {
     record.recovery=record.recovery || {used:0,events:[]};
     const automatic=!record.recovery.manualContinuationAt && !record.manuallyVerified &&
       record.recovery.events?.some(event=>event.status==='completed');
-    record.category=record.deliveryAttention || record.canRetryDelivery?'attention':category(record.state,automatic);
+    record.category=record.deliveryAttention || record.canRetryDelivery?'attention':
+      category(record.state,automatic || record.originalReview?.state==='recovered');
     counts[record.category]++;
     const event=record.recovery.events?.at(-1);
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
       record.category,record.error,record.runId,record.roleName,record.progress,record.waitingForProject,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
-      record.autoReview?.state,record.autoReview?.recordId,record.preReviewTest?.state,record.preReviewTest?.recordId,
+      record.autoReview?.state,record.autoReview?.recordId,record.originalReview?.state,record.preReviewTest?.state,record.preReviewTest?.recordId,
       record.preReviewTest?.hasLog,record.preReviewTest?.scriptId,record.preReviewTest?.reason,
       record.deliveryAttention,record.deliveryAttentionRecordId,record.deliveryPreview].join('\0')+'\n');
   }
@@ -199,4 +232,5 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,runningProgress,projectKey};
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,
+  originalReviewStatus,runningProgress,projectKey};

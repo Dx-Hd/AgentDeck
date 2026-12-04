@@ -345,7 +345,10 @@ class ProjectVerification {
     if(this.closing || this.engine.closing || this.engine.busyProjects.has(thread.project.toLowerCase())) throw new Error('项目正在执行，请稍后复测。');
     this.engine.setProjectBusy(thread,true);
     try {
-      return await this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true},undefined,()=>settleRequiredTest(run));
+      const manualRecheck=run.state!=='completed' && run.source?.kind==='automation' &&
+        run.steps.some(step=>step.originalReviewContinuation);
+      return await this.begin(thread,run,{kind:'test',scriptId:run.requiredTest,required:true,
+        ...(manualRecheck && {manualRecheck:true})},undefined,()=>settleRequiredTest(run));
     } finally {
       this.engine.setProjectBusy(thread,false);
       this.engine.pump();

@@ -3,8 +3,9 @@ import {Icon, projectName} from './components.jsx';
 import {ConditionFields,conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
-import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
-import {automationStateLabel,readAutomationArea,writeAutomationArea} from './recovery-view.mjs';
+import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OriginalReviewStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import {automationStateLabel,readAutomationArea,recoveryCategories,writeAutomationArea} from './recovery-view.mjs';
+import {originalReviewLabels} from '../core/verification-results.cjs';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -152,13 +153,16 @@ function History({rule,onOpenThread,overview,api}) {
     {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
       <ol>{rule.history.map(entry=><li key={entry.occurrence}>
         <span className={'automation-history-dot state-'+(entry.deliveryAttention?'failed':entry.state)} aria-hidden="true"/>
-        <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':automationStateLabel(entry)}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
+        <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':
+          entry.originalReview?.state==='recovered'?recoveryCategories.recovered:
+          entry.originalReview?.stepId?originalReviewLabels[entry.originalReview.state]:automationStateLabel(entry)}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
           {entry.error && <p>{entry.error}</p>}
           {entry.deliveryAttention && entry.deliveryAttention!==entry.error &&
             !(entry.preReviewTest && entry.preReviewTest.recordId===entry.deliveryAttentionRecordId) && <p>{entry.deliveryAttention}</p>}
           {entry.deliveryPreview && <p className="automation-delivery-preview" data-testid={'automation-history-delivery-preview-'+entry.runId}>{entry.deliveryPreview}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
+          <OriginalReviewStatus review={entry.originalReview} testId={'automation-history-original-review-'+entry.runId}/>
           <PreReviewTestStatus test={entry.preReviewTest} testId={'automation-history-pre-review-test-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
           <DeliveryRecordStatus record={entry.deliveryRecord} canRetry={entry.canRetryDelivery} threadId={entry.threadId} runId={entry.runId}

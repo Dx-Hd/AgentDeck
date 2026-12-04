@@ -2,7 +2,8 @@
 
 const {randomUUID}=require('node:crypto');
 const {StreamDetail}=require('./stream-detail.cjs');
-const {automaticReviewStatus,preReviewTestStatus,runningProgress}=require('./automation-recovery.cjs');
+const {automaticReviewStatus,preReviewTestStatus,originalReviewStatus,runningProgress}=require('./automation-recovery.cjs');
+const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
 
 function requireThreadId(id) {
@@ -19,10 +20,13 @@ function automationStatus(thread) {
     if(run.source?.kind!=='automation') continue;
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
     const test=preReviewTestStatus(run);
+    const delivery=automationDeliveryStatus(thread,run);
+    const preview=automationDeliveryPreview(run,delivery);
+    const originalReview=originalReviewStatus(run,{...delivery,...preview});
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
-      runningProgress(run,test),run.waitingForProject,run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,
+      runningProgress(run,test,originalReview),run.waitingForProject,run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,originalReview,
       Boolean(run.deliveryChecks?.some(check=>check.state==='failed')),
-      automationDeliveryPreview(run)]);
+      preview]);
   }
   return rows.length?JSON.stringify(rows):'';
 }

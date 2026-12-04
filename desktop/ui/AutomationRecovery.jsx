@@ -2,7 +2,7 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
 import {automationStateLabel,filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
-import {preReviewTestLabels} from '../core/verification-results.cjs';
+import {preReviewTestLabels,originalReviewLabels} from '../core/verification-results.cjs';
 import './recovery.css';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -99,6 +99,10 @@ export function PreReviewTestStatus({test,onOpenLog,testId,logOnly=false}) {
     {test.scriptId && <>（{test.scriptId}）</>}{test.reason && <> · {test.reason}</>}
     {log && <> · {log}</>}
   </p>;
+}
+
+export function OriginalReviewStatus({review,testId}) {
+  return review && !review.stepId?<p data-testid={testId}>{originalReviewLabels[review.state]}</p>:null;
 }
 
 export function RecoveryLog({recovery,policy,steps=[],testId}) {
@@ -283,6 +287,7 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
             {item.deliveryPreview && <p className="automation-delivery-preview" data-testid={'overview-delivery-preview-'+id}>{item.deliveryPreview}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={reviewId}
               onOpenLog={recordId=>openTask(recordId,reviewId+'-log')}/>
+            <OriginalReviewStatus review={item.originalReview} testId={'overview-original-review-'+id}/>
             <PreReviewTestStatus test={item.preReviewTest} testId={testId}
               logOnly={Boolean(active && item.progress && item.preReviewTest?.state==='running')}
               onOpenLog={recordId=>openTask(recordId,testId+'-log')}/>

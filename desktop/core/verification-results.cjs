@@ -3,6 +3,17 @@
 const {isProjectTestScriptId}=require('./project-test-script.cjs');
 
 const preReviewTestLabels={running:'审查前测试中',passed:'审查前测试通过',failed:'审查前测试失败',interrupted:'审查前测试中断'};
+const originalReviewLabels={
+  connecting:'正在连接原审查会话',
+  running:'正在继续原审查（已发送）',
+  unsent:'原审查续审未确认发送',
+  failed:'原审查续审失败',
+  interrupted:'原审查续审已中断',
+  cancelled:'原审查续审已停止',
+  fail:'原审查续审未通过',
+  unverified:'原审查续审仍待验证',
+  recovered:'原审查自动续审通过',
+};
 
 const verificationFailed=record=>record?.state==='failed' || record?.state==='interrupted';
 const verificationKind=record=>record.kind==='browser'?'浏览器验证':
@@ -59,4 +70,5 @@ function verificationLabel(record) {
   return detail?kind+'（'+detail+'）':kind;
 }
 
-module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,preReviewTestLabels,legacyNpmScriptId};
+module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,
+  preReviewTestLabels,originalReviewLabels,legacyNpmScriptId};
