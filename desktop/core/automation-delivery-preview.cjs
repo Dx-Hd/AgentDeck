@@ -25,7 +25,8 @@ function excerpt(output) {
 function automationDeliveryPreview(run,{canRetryDelivery=false}={}) {
   if(run.state!=='completed') return {};
   const failure=completedVerificationFailure(run);
-  if(failure) return {deliveryAttention:verificationLabel(failure)+(failure.state==='interrupted'?'已中断':'失败')};
+  if(failure) return {deliveryAttention:verificationLabel(failure)+(failure.state==='interrupted'?'已中断':'失败'),
+    deliveryAttentionRecordId:failure.id};
   const receipt=run.deliveryChecks?.at(-1);
   if(receipt?.state==='failed') return {deliveryAttention:receipt.detail || '交付验收未通过。'};
   if(canRetryDelivery || run.deliveryCheckPending || acceptanceFor(run) && receipt?.state!=='passed') return {};

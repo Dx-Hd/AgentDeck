@@ -18,8 +18,10 @@ process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.jo
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const {Automations}=require(path.join(bundle,'desktop/core/automations.cjs'));
 const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
+const {reviewWriteVersion}=require(path.join(bundle,'desktop/core/project-verification.cjs'));
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
 const logId='second-page-test',logText='第二页自动补测回执';
+const preLogId='second-page-pre-review-current',preLogText='第二页返工后的审查前测试回执';
 const preview='本轮已完成第二页交付。',replyTail='完整原回复中保留的第二段。',foreignPreview='其他项目最终回复。';
 const singleFailure='项目测试（npm:test）失败',singleReply='单职位原交付正文。',singleLog='单职位项目测试的失败日志';
 let deliveryFile,saveChoice;
@@ -47,6 +49,30 @@ if(!reopened) {
     recent[65].verifications=[{id:logId,kind:'test',scriptId:'node:test',state:'passed',exitCode:0,log:logText,
       startedAt:at-100,finishedAt:at-65,automaticReview:true,
       reviewContinuation:{state:'resumed',stepId:'s-recent-65',expectedAttempt:1}}];
+    const reviewed=recent[66],review=reviewed.steps[0];
+    const writer={id:'reviewed-writer',kind:'work',roleId:'developer',roleName:'开发工程师',access:'write',state:'completed',
+      startedAt:at-100,finishedAt:at-94};
+    reviewed.steps.unshift(writer);
+    Object.assign(reviewed,{autoReviewTiming:'before-review',autoReviewTest:'node:test'});
+    Object.assign(review,{attempt:2,verdict:'pass',startedAt:at-70,preReviewVerificationId:preLogId,
+      attemptHistory:[{attempt:1,state:'failed',verdict:'fail',startedAt:at-86,finishedAt:at-84,preReviewVerificationId:'before-rework'}]});
+    const firstVersion={writeVersion:reviewWriteVersion(reviewed),lastWriteAt:writer.finishedAt};
+    Object.assign(writer,{attempt:2,startedAt:at-82,finishedAt:at-79});
+    const currentVersion={writeVersion:reviewWriteVersion(reviewed),lastWriteAt:writer.finishedAt};
+    reviewed.verifications=[
+      {id:'before-rework',kind:'test',scriptId:'node:test',state:'failed',exitCode:1,workbenchTest:true,
+        preReview:firstVersion,startedAt:at-93,finishedAt:at-87,log:'返工前的测试回执'},
+      {id:preLogId,kind:'test',scriptId:'node:test',state:'passed',exitCode:0,workbenchTest:true,
+        preReview:currentVersion,startedAt:at-78,finishedAt:at-71,log:preLogText},
+      {id:'unbound-test',kind:'test',scriptId:'node:test',state:'passed',exitCode:0,workbenchTest:true,
+        preReview:currentVersion,startedAt:at-65,finishedAt:at-64,log:'未绑定审查尝试的回执'},
+    ];
+    const history=[reviewed,recent[65],recent[63]].map(entry=>{
+      Object.assign(entry.source,{id:'review-rule',name:'审查测试历史'});
+      return {occurrence:entry.source.occurrence,at:entry.createdAt,state:entry.state,trigger:'manual',threadId:'recent',runId:entry.id};
+    });
+    store.set('automations.v1',[{id:'review-rule',name:'审查测试历史',project:first,roleId:'reviewer',enabled:true,
+      schedule:{type:'manual'},text:'核对本轮实际回执。',history}]);
     const archived=recent[143];
     archived.source.name='分页后的归档规则';
     archived.source.deliveryDirectory=fs.realpathSync(first);
@@ -207,6 +233,8 @@ async function verify() {
   assert.ok(body.includes('` '+path.basename(deliveryFile)+' `'));
   assert.ok(body.includes('` '+deliveryFile+' `'));
   assert.equal(body.split(preview).length-1,1);
+  assert.deepEqual(body.split('\n').filter(line=>line.startsWith('- 审查前测试')),['- 审查前测试通过']);
+  assert.ok(!body.includes(preLogText));
   assert.doesNotMatch(body,/较早项目|其他项目最终回复|此前交付需要重新验证|完整原回复中保留|交付全文只在原文件中/);
   assert.deepEqual(summaryRequests,Array.from({length:2},()=>({range:'day',project:first,category:'delivered'})));
   assert.equal(await read('automation-overview-page'),'61–120 / 144');
@@ -215,6 +243,7 @@ async function verify() {
   win.showInactive();
   assert.equal(win.isVisible(),true);
   const back='return-automation-overview',task='automation-entry-task-recent-64',log='overview-auto-review-recent-65-log';
+  const preTest='overview-pre-review-test-recent-66',preLog=preTest+'-log';
   async function checkDeliveredFilters() {
     assert.equal(await read('automation-overview-range','value'),'day');
     assert.equal(await read('automation-overview-project','value'),first);
@@ -243,6 +272,14 @@ async function verify() {
     return button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
   },back));
   await checkSecondPageReturn(log);
+
+  assert.match(await read(preTest),/^审查前测试通过/);
+  assert.equal(await read('overview-auto-review-recent-66'),undefined);
+  await click(preLog);
+  await wait('打开返工后绑定的审查前日志',async()=>(await read('verification-log-'+preLogId))===preLogText);
+  assert.equal(await read('verification-log-before-rework'),undefined);
+  assert.equal(await read('verification-log-unbound-test'),undefined);
+  await checkSecondPageReturn(preLog);
 
   await click(log);
   await wait('再打开第二页测试日志',async()=>(await read('verification-log-'+logId))===logText);
@@ -299,6 +336,18 @@ async function verify() {
   await click('automation-overview-tab');
   await checkSavedFilters();
   assert.ok(requests.some(query=>query.offset===120) && requests.some(query=>query.project===older && query.category==='skipped'));
+  await click('automation-rules-tab');
+  await wait('规则历史显示本轮审查前测试通过',async()=>/^审查前测试通过/.test(await read('automation-history-pre-review-test-recent-66')));
+  assert.equal(await read('automation-history-pre-review-test-recent-63'),undefined);
+  assert.equal(await read('automation-history-pre-review-test-recent-65'),undefined);
+  assert.match(await read('automation-history-auto-review-recent-65'),/^自动补测后已接回原审查/);
+  await click('automation-history-auto-review-recent-65-log');
+  await wait('旧规则历史仍能打开原自动补测日志',async()=>(await read('verification-log-'+logId))===logText);
+  await click('nav-automations');
+  await wait('返回规则历史',()=>read('automation-history-pre-review-test-recent-66-log'));
+  await click('automation-history-pre-review-test-recent-66-log');
+  await wait('规则历史打开同一份审查前测试回执',async()=>(await read('verification-log-'+preLogId))===preLogText);
+  console.log('PASS · 总览及规则历史打开返工后绑定的审查前日志，返回总览恢复筛选、页码和焦点，旧规则历史保留原呈现。');
   console.log('PASS · 148 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
   console.log('PASS · 单职位任务顶部显示与总览一致的待处理原因，可打开原失败日志，原回复保留在提示下方。');
   console.log('PASS · 第二页保存当前筛选的全部 144 条，第二页预览只写一次，保留第三页交付路径，取消未写入，分页与筛选保持原值。');

@@ -2,6 +2,7 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
 import {filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
+import {preReviewTestLabels} from '../core/verification-results.cjs';
 import './recovery.css';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -86,6 +87,15 @@ export function AutomaticReviewStatus({review,onOpenLog,testId}) {
   return <p data-testid={testId}>{labels[review.state]}
     {review.recordId && review.state!=='testing' && <> · <button type="button" className="automation-link"
       data-testid={testId+'-log'} onClick={()=>onOpenLog(review.recordId)}>查看测试日志</button></>}
+  </p>;
+}
+
+export function PreReviewTestStatus({test,onOpenLog,testId}) {
+  if(!test) return null;
+  return <p data-testid={testId} className={test.scriptId?'overview-error':undefined}>{preReviewTestLabels[test.state]}
+    {test.scriptId && <>（{test.scriptId}）</>}{test.reason && <> · {test.reason}</>}
+    {test.hasLog && <> · <button type="button" className="automation-link"
+      data-testid={testId+'-log'} onClick={()=>onOpenLog(test.recordId)}>查看测试日志</button></>}
   </p>;
 }
 
@@ -239,6 +249,8 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
         const label=item.category==='skipped'?stateName(item.state):recoveryCategories[item.category] || stateName(item.state);
         const canOpenRule=item.ruleAvailable!==false && Boolean(item.ruleId);
         const taskId='automation-entry-task-'+id, reviewId='overview-auto-review-'+item.runId;
+        const testId='overview-pre-review-test-'+item.runId;
+        const testAttention=item.preReviewTest && item.preReviewTest.recordId===item.deliveryAttentionRecordId;
         return <li key={item.key || id} data-testid={'automation-entry-'+id}>
           <div className="overview-main"><div className="overview-entry-head"><strong>{item.ruleName || '原自动化'}</strong><span className={'overview-state '+item.category}><i className={'overview-dot '+item.category}/>{label}</span></div>
             <div className="overview-meta"><span title={item.project}><Icon name="folder" size={12}/>{item.project?projectName(item.project):'项目未记录'}</span>
@@ -246,10 +258,12 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
               {item.roleName && <span>{item.roleName}</span>}</div>
             {item.canRetryDelivery && <p>任务已完成</p>}
             {item.error && <p className="overview-error">{item.error}</p>}
-            {item.deliveryAttention && item.deliveryAttention!==item.error && <p className="overview-error">{item.deliveryAttention}</p>}
+            {item.deliveryAttention && item.deliveryAttention!==item.error && !testAttention && <p className="overview-error">{item.deliveryAttention}</p>}
             {item.deliveryPreview && <p className="automation-delivery-preview" data-testid={'overview-delivery-preview-'+id}>{item.deliveryPreview}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={reviewId}
               onOpenLog={recordId=>openTask(item,index,recordId,reviewId+'-log')}/>
+            <PreReviewTestStatus test={item.preReviewTest} testId={testId}
+              onOpenLog={recordId=>openTask(item,index,recordId,testId+'-log')}/>
             <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} threadId={item.threadId} runId={item.runId}
               api={api} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}

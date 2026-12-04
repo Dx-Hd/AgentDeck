@@ -10,6 +10,7 @@ const {setTimeout:delay} = require('node:timers/promises');
 const {Store,defaults} = require('../core/store.cjs');
 const {Engine} = require('../core/engine.cjs');
 const {ProjectVerification} = require('../core/project-verification.cjs');
+const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
 const {ParallelJobs} = require('../core/parallel-jobs.cjs');
 const {validatePlan,mentions} = require('../core/planning.cjs');
@@ -270,6 +271,7 @@ test('pre-review tests wait for project writes and share real receipts across re
       if(scenario==='cancel test') {
         await until(()=>require('node:fs').existsSync(ledger));
         assert.equal(calls.length,0);
+        assert.deepEqual(preReviewTestStatus(run),{state:'running',recordId:run.verifications[0].id,hasLog:false});
         assert.equal(verification.cancel({...ids,id:run.verifications[0].id}),true);
       }
       await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
@@ -278,12 +280,17 @@ test('pre-review tests wait for project writes and share real receipts across re
       if(scenario==='no write') {
         assert.equal(calls.length,1);
         assert.equal(records.length,0);
+        assert.equal(preReviewTestStatus(run),undefined);
         assert.doesNotMatch(calls[0].prompt,/工作台审查前测试/);
         return;
       }
       if(['missing','cancel test'].includes(scenario)) {
         assert.equal(records.length,1);
         assert.equal(records[0].state,scenario==='missing'?'failed':'interrupted');
+        const shown=preReviewTestStatus(run);
+        assert.deepEqual([shown.state,shown.recordId,shown.hasLog,shown.scriptId],[records[0].state,records[0].id,true,scriptId]);
+        assert.match(shown.reason,scenario==='missing'?/测试清单/:/停止|中断/);
+        assert.ok(run.steps.filter(step=>step.kind==='review').every(step=>step.verdict==='pass'));
         assert.equal(calls.length,2);
         for(const {prompt} of calls) {
           assert.match(prompt,scenario==='missing'?/工作台审查前测试.*失败[\s\S]*测试清单/:
@@ -295,6 +302,7 @@ test('pre-review tests wait for project writes and share real receipts across re
       assert.deepEqual(records.map(item=>[item.state,item.exitCode,item.workbenchTest,Boolean(item.required)]),
         repair?[[firstExit?'failed':'passed',firstExit,true,false],['passed',0,true,true]]:[['passed',0,true,true]]);
       assert.ok(records.every(item=>item.preReview && !item.reviewContinuation && !item.savedReviewProof));
+      assert.deepEqual(preReviewTestStatus(run),{state:'passed',recordId:records.at(-1).id,hasLog:true});
       assert.deepEqual(calls.map(call=>call.model),repair?['primary','backup','backup','primary']:['primary','backup','primary']);
       for(const [i,{prompt}] of calls.entries()) {
         const next=repair && i>=2;

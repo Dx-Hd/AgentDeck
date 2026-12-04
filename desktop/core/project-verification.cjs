@@ -426,4 +426,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose,reviewWriteVersion};

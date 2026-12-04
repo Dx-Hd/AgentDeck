@@ -5,6 +5,10 @@ const {createHash} = require('node:crypto');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
 const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
+const {reviewWriteVersion}=require('./project-verification.cjs');
+const {isProjectReviewStep}=require('./run-recovery.cjs');
+const {isRequiredTestId}=require('./project-team.cjs');
+const {preReviewTestLabels,verificationFailed}=require('./verification-results.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
 const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 
@@ -45,6 +49,37 @@ function automaticReviewStatus(run) {
     state=resumed?.verdict==='unverified'?'unverified':'resumed';
   }
   return {state,recordId:record.id};
+}
+
+function preReviewTestStatus(run) {
+  if(run.autoReviewTiming!=='before-review' || !isRequiredTestId(run.autoReviewTest) ||
+      run.reviewOnly || run.workflow || run.parallel || run.proposalId || !run.verifications?.length) return;
+  const writes=run.steps.filter(step=>step.access==='write');
+  if(!writes.some(step=>step.state==='completed')) return;
+  const lastWriteAt=Math.max(...writes.map(step=>Math.max(step.startedAt || 0,step.finishedAt || 0)));
+  const writeVersion=reviewWriteVersion(run);
+  const attempts=run.steps.filter(isProjectReviewStep).flatMap(step=>[step,...(step.attemptHistory || [])]);
+  if(!attempts.length) return;
+  const dispatched=attempts.filter(attempt=>Number.isFinite(attempt.startedAt) && attempt.startedAt>=lastWriteAt);
+  const record=run.verifications.findLast(item=>{
+    if(typeof item?.id!=='string' || !item.id || item.automaticReview || item.kind!=='test' || item.scriptId!==run.autoReviewTest ||
+        item.preReview?.writeVersion!==writeVersion || !Number.isFinite(item.preReview.lastWriteAt) ||
+        item.preReview.lastWriteAt<lastWriteAt || !Number.isFinite(item.startedAt) || item.startedAt<item.preReview.lastWriteAt ||
+        !Object.hasOwn(preReviewTestLabels,item.state)) return false;
+    if(item.state!=='running' && (!Number.isFinite(item.finishedAt) || item.finishedAt<item.startedAt)) return false;
+    if(item.state==='passed' && (item.workbenchTest!==true || item.exitCode!==0)) return false;
+    // The attempt keeps the original binding even after retry. Before dispatch there is only the test record.
+    return !dispatched.length || dispatched.some(attempt=>attempt.preReviewVerificationId===item.id && item.finishedAt<=attempt.startedAt);
+  });
+  if(!record) return;
+  const result={state:record.state,recordId:record.id,hasLog:record.state!=='running' || Boolean(record.log)};
+  if(verificationFailed(record)) {
+    const reason=typeof record.error==='string'?record.error.trim().replace(/\s+/g,' '):'';
+    result.scriptId=record.scriptId;
+    result.reason=reason.length>120?reason.slice(0,119)+'…':reason ||
+      (Number.isInteger(record.exitCode)?'退出码 '+record.exitCode:'');
+  }
+  return result;
 }
 
 function fromRule(rule,entry) {
@@ -93,11 +128,12 @@ function overview(store,rules,now) {
       const stepError=run.state==='failed'?step?.error:
         ['skipped','cancelled','interrupted'].includes(run.state)?run.steps?.find(s=>s.state===run.state && s.error)?.error:'';
       const delivery=automationDeliveryStatus(thread,run);
+      const preReviewTest=preReviewTestStatus(run);
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
-        ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),
+        ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),preReviewTest,
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
   }
@@ -114,7 +150,9 @@ function overview(store,rules,now) {
       record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
-      record.autoReview?.state,record.autoReview?.recordId,record.deliveryAttention,record.deliveryPreview].join('\0')+'\n');
+      record.autoReview?.state,record.autoReview?.recordId,record.preReviewTest?.state,record.preReviewTest?.recordId,
+      record.preReviewTest?.hasLog,record.preReviewTest?.scriptId,record.preReviewTest?.reason,
+      record.deliveryAttention,record.deliveryAttentionRecordId,record.deliveryPreview].join('\0')+'\n');
   }
   return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
 }
@@ -141,4 +179,4 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,projectKey};
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,projectKey};

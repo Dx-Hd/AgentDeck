@@ -8,6 +8,7 @@ const path=require('node:path');
 const {Automations}=require('../core/automations.cjs');
 const {automationDeliveryPlan}=require('../core/delivery-record.cjs');
 const {saveAutomationOverviewSummary}=require('../core/automation-overview-summary.cjs');
+const {reviewWriteVersion}=require('../core/project-verification.cjs');
 
 process.env.TZ='America/Los_Angeles';
 const now=Date.parse('2026-12-02T23:15:00.123-08:00');
@@ -139,4 +140,72 @@ test('the overview and rule history follow the final reply and outstanding verif
   delivery.verifications.push({...verification,state:'passed'});
   assert.equal(read().rules[0].history[0].deliveryPreview,preview);
   assert.equal(delivery.steps[2].output,final);
+});
+
+test('pre-review summaries follow the current write, preserve original attempt bindings and ignore other runs',async t=>{
+  const current=run('reviewed',now-1000,'running');
+  Object.assign(current,{autoReviewTiming:'before-review',autoReviewTest:'node:test'});
+  const writer={id:'write',access:'write',state:'completed',startedAt:now-900,finishedAt:now-800};
+  const review={id:'review',kind:'review',access:'read',state:'failed',startedAt:now-600,verdict:'unverified',
+    preReviewVerificationId:'original'};
+  current.steps=[writer,review];
+  const original={id:'original',kind:'test',scriptId:'node:test',state:'passed',workbenchTest:true,exitCode:0,
+    preReview:{writeVersion:reviewWriteVersion(current),lastWriteAt:writer.finishedAt},startedAt:now-750,finishedAt:now-700};
+  current.verifications=[original,{...original,id:'manual',preReview:undefined}];
+  const other=run('other',now-100);
+  other.steps.push({id:'other-write',access:'write',state:'completed',startedAt:now-99,finishedAt:now-98});
+  other.verifications=[{...original,id:'other-test'}];
+  const rule={id:current.source.id,project,history:[{occurrence:current.source.occurrence,at:current.createdAt,threadId:'own',runId:current.id}]};
+  const own={id:'own',project,runs:[current,other]};
+  const store={settings:new Map([['automations.v1',[rule]]]),threads:new Map([[own.id,own]])};
+  const automations=new Automations({store,now:()=>now});
+  function check(recordId,state,details={}) {
+    const {overview,rules}=automations.snapshot();
+    const expected=recordId?{recordId,state,hasLog:state!=='running',...details}:undefined;
+    assert.deepEqual(overview.entries.find(entry=>entry.runId===current.id).preReviewTest,expected);
+    assert.deepEqual(rules[0].history[0].preReviewTest,expected);
+    return overview.revision;
+  }
+  check('original','passed');
+  Object.assign(review,{state:'queued',startedAt:undefined,preReviewVerificationId:undefined,attemptHistory:[{...review}]});
+  check('original','passed');
+  Object.assign(writer,{attempt:2,startedAt:now-550,finishedAt:now-500});
+  check();
+  const latest={id:'latest',kind:'test',scriptId:'node:test',state:'running',startedAt:now-450,
+    preReview:{writeVersion:reviewWriteVersion(current),lastWriteAt:writer.finishedAt}};
+  current.verifications.push(latest,{...latest,id:'wrong-script',scriptId:'npm:test'});
+  const revision=check('latest','running');
+  Object.assign(latest,{state:'interrupted',finishedAt:now-400});
+  const interrupted={scriptId:'node:test',reason:''};
+  assert.notEqual(check('latest','interrupted',interrupted),revision);
+  Object.assign(review,{state:'completed',startedAt:now-350,verdict:'pass'});
+  check();
+  Object.assign(review,{preReviewVerificationId:latest.id});
+  check('latest','interrupted',interrupted);
+  Object.assign(latest,{state:'failed',workbenchTest:true,exitCode:3});
+  current.verifications.push({...latest,id:'unbound',state:'passed',exitCode:0});
+  check('latest','failed',{scriptId:'node:test',reason:'退出码 3'});
+  current.verifications.pop();
+  current.state='completed';
+  const attention=automations.readOverview({category:'attention'}).entries[0];
+  assert.equal(attention.runId,current.id);
+  assert.equal(attention.deliveryAttentionRecordId,latest.id);
+  assert.match(attention.deliveryAttention,/node:test/);
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-overview-pre-review-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const filePath=path.join(root,'summary.md');
+  assert.equal(await saveAutomationOverviewSummary(store,automations,{range:'week',project,category:'attention'},()=>({filePath})),true);
+  const body=await fs.readFile(filePath,'utf8');
+  assert.deepEqual(body.split('\n').filter(line=>line.startsWith('- 审查前测试')),['- 审查前测试失败 · node\\:test · 退出码 3']);
+  assert.doesNotMatch(body,/^- 原因/m);
+  Object.assign(latest,{state:'interrupted',error:'停止 <runner>\n[原回执]'});
+  assert.equal(await saveAutomationOverviewSummary(store,automations,{range:'week',project,category:'attention'},()=>({filePath})),true);
+  const interruptedBody=await fs.readFile(filePath,'utf8');
+  assert.deepEqual(interruptedBody.split('\n').filter(line=>line.startsWith('- 审查前测试')),
+    ['- 审查前测试中断 · node\\:test · 停止 \\<runner\\> \\[原回执\\]']);
+  assert.doesNotMatch(interruptedBody,/^- 原因/m);
+  assert.equal(review.verdict,'pass');
+  current.verifications=[{...latest,automaticReview:true,reviewContinuation:{state:'skipped'}}];
+  check();
+  assert.deepEqual(automations.snapshot().rules[0].history[0].autoReview,{state:'unverified',recordId:latest.id});
 });

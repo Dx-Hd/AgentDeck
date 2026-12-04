@@ -1,6 +1,7 @@
 'use strict';
 
 const {codeSpan,saveMarkdownFile,resolveAutomationDeliveryPath}=require('./delivery-record.cjs');
+const {preReviewTestLabels}=require('./verification-results.cjs');
 
 const ranges={today:'今天',day:'最近 24 小时',week:'最近 7 天'};
 const categories={all:'全部',delivered:'已交付',recovered:'已自动恢复',attention:'需要处理',running:'执行中',skipped:'已跳过'};
@@ -29,9 +30,15 @@ function summaryRow(entry,store) {
     '- 项目 · '+(entry.project?code(entry.project):'项目未记录'),
     '- 结果 · '+result,'- 时间 · '+time(entry.at)];
   const stopReason=entry.category==='attention' || entry.category==='skipped'?entry.recovery?.lastStop?.detail:'';
-  const reasons=new Set([entry.error,entry.deliveryAttention,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
+  const testLabel=preReviewTestLabels[entry.preReviewTest?.state];
+  const testAttention=entry.preReviewTest && entry.preReviewTest.recordId===entry.deliveryAttentionRecordId;
+  const reasons=new Set([entry.error,testAttention?'':entry.deliveryAttention,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
   if(reasons.size) lines.push('- 原因 · '+[...reasons].map(markdownText).join(' · '));
   if(entry.deliveryPreview) lines.push('- 交付预览 · '+markdownText(entry.deliveryPreview));
+  if(testLabel) {
+    const details=testAttention?[entry.preReviewTest.scriptId,entry.preReviewTest.reason]:[];
+    lines.push('- '+[testLabel,...details].filter(Boolean).map(markdownText).join(' · '));
+  }
 
   const filename=receipt?.filename;
   const hasFilename=typeof filename==='string' && filename!=='.' && filename!=='..' && filename.length>0 &&

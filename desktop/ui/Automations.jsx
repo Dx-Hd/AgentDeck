@@ -3,7 +3,7 @@ import {Icon, projectName} from './components.jsx';
 import {ConditionFields,conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
-import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -154,9 +154,12 @@ function History({rule,onOpenThread,overview,api}) {
         <span className={'automation-history-dot state-'+(entry.deliveryAttention?'failed':entry.state)} aria-hidden="true"/>
         <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
           {entry.error && <p>{entry.error}</p>}
-          {entry.deliveryAttention && entry.deliveryAttention!==entry.error && <p>{entry.deliveryAttention}</p>}
+          {entry.deliveryAttention && entry.deliveryAttention!==entry.error &&
+            !(entry.preReviewTest && entry.preReviewTest.recordId===entry.deliveryAttentionRecordId) && <p>{entry.deliveryAttention}</p>}
           {entry.deliveryPreview && <p className="automation-delivery-preview" data-testid={'automation-history-delivery-preview-'+entry.runId}>{entry.deliveryPreview}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
+            onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
+          <PreReviewTestStatus test={entry.preReviewTest} testId={'automation-history-pre-review-test-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
           <DeliveryRecordStatus record={entry.deliveryRecord} canRetry={entry.canRetryDelivery} threadId={entry.threadId} runId={entry.runId}
             api={api} testId={'automation-history-delivery-record-'+entry.runId}/>
