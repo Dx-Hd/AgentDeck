@@ -300,3 +300,105 @@ test('project receipt',()=>{
   assert.deepEqual(run.verifications.map(record=>record.state),['passed','failed','passed']);
   await assert.rejects(verification.recheckRequired({...ref,id:'someone-elses-receipt'}),/找不到本轮/);
 });
+
+test('runPreReviewTest reruns when retried review already used prior receipt, safely reuses for untouched reviews and in-flight jobs, and handles interrupted or legacy records',async t=>{
+  const temp=await fs.realpath(os.tmpdir());
+  const folder=await fs.realpath(await fs.mkdtemp(path.join(temp,'ad-prereview-retry-')));
+  await fs.writeFile(path.join(folder,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(folder,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(folder,'check.cjs'),`
+    const fs=require('node:fs');
+    fs.appendFileSync('count.txt','x');
+    if(fs.existsSync('slow.lock')) {
+      const wait=()=>{if(fs.existsSync('slow.lock')) setTimeout(wait,20); else process.exit(fs.existsSync('pass.ok')?0:1);};
+      wait();
+    } else {
+      process.exitCode=fs.existsSync('pass.ok')?0:1;
+    }
+  `);
+  const commands=new ProjectCommands({testTimeoutMs:25000});
+  const review1={id:'rev1',kind:'review',access:'read',state:'queued',attempt:1};
+  const review2={id:'rev2',kind:'review',access:'read',state:'queued',attempt:1};
+  const run={id:'run',autoReviewTest:'npm:test',autoReviewTiming:'before-review',steps:[
+    {id:'write',access:'write',state:'completed',startedAt:100,finishedAt:200},
+    review1,
+    review2,
+  ]};
+  const thread={id:'chat',project:folder,runs:[run]};
+  const engine={resolve:()=>({thread,run}),store:{threads:new Map([[thread.id,thread]])},save(){},onChange(){}};
+  const work=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:folder});
+  t.after(async()=>{
+    await work.close();
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:4,retryDelay:40});
+  });
+
+  // 1. 首次运行：失败回执 R1
+  const r1=await work.runPreReviewTest(thread,run,undefined,[review1]);
+  assert.equal(r1.state,'failed');
+  assert.equal(r1.exitCode,1);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,1);
+
+  // 2. 同写入阶段另一未运行审查 review2 安全复用 R1（不重复运行测试）
+  const reusedForPeer=await work.runPreReviewTest(thread,run,undefined,[review2]);
+  assert.equal(reusedForPeer.id,r1.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,1);
+
+  // 3. 隔离探针复现：review1 手动重试（attempt=2，attemptHistory 引用旧失败回执 R1）-> 必须重跑，外部修复后得到 R2(passed)
+  await fs.writeFile(path.join(folder,'pass.ok'),'1');
+  review1.attempt=2;
+  review1.attemptHistory=[{attempt:1,state:'failed',startedAt:r1.finishedAt+1,preReviewVerificationId:r1.id}];
+  const r2=await work.runPreReviewTest(thread,run,undefined,[review1]);
+  assert.notEqual(r2.id,r1.id);
+  assert.equal(r2.state,'passed');
+  assert.equal(r2.exitCode,0);
+  assert.equal(r1.state,'failed');
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,2);
+
+  // 4. 首次通过后再次手动重试（attempt=3，attemptHistory 引用旧通过回执 R2）-> 仍须重跑得到 R3
+  review1.attempt=3;
+  review1.attemptHistory.push({attempt:2,state:'failed',startedAt:r2.finishedAt+1,preReviewVerificationId:r2.id});
+  const r3=await work.runPreReviewTest(thread,run,undefined,[review1]);
+  assert.notEqual(r3.id,r2.id);
+  assert.equal(r3.state,'passed');
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,3);
+
+  // 5. 不传 targets 时按 queued 审查判断：此时仅 review2 为 queued 且未用过 R3，安全复用 R3
+  review1.state='completed';
+  const reusedDefault=await work.runPreReviewTest(thread,run);
+  assert.equal(reusedDefault.id,r3.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,3);
+
+  // 6. 中断回执：同阶段未重试审查仍复用 interrupted 避免循环重跑；手动重试审查则重跑新测试
+  r3.state='interrupted';
+  const reusedInterrupted=await work.runPreReviewTest(thread,run,undefined,[review2]);
+  assert.equal(reusedInterrupted.id,r3.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,3);
+
+  review2.attempt=2;
+  review2.attemptHistory=[{attempt:1,state:'cancelled'}];
+  review2.preReviewRetryOf=r3.id;
+  const r4=await work.runPreReviewTest(thread,run,undefined,[review2]);
+  assert.notEqual(r4.id,r3.id);
+  assert.equal(r4.state,'passed');
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,4);
+
+  // 7. 在途请求安全复用：并发调用共享同一在途测试，不重复启动进程
+  review2.attempt=3;
+  review2.attemptHistory.push({attempt:2,state:'failed',startedAt:r4.finishedAt+1,preReviewVerificationId:r4.id});
+  await fs.writeFile(path.join(folder,'slow.lock'),'1');
+  const pA=work.runPreReviewTest(thread,run,undefined,[review2]);
+  const pB=work.runPreReviewTest(thread,run,undefined,[review2]);
+  await delay(60);
+  await fs.rm(path.join(folder,'slow.lock'),{force:true});
+  const [r5a,r5b]=await Promise.all([pA,pB]);
+  assert.equal(r5a.id,r5b.id);
+  assert.notEqual(r5a.id,r4.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,5);
+
+  // 8. 兼容旧项目数据：attemptHistory 无 preReviewVerificationId，但 startedAt >= r5a.startedAt 仍触发重跑
+  review2.attempt=4;
+  review2.attemptHistory.push({attempt:3,state:'failed',startedAt:r5a.finishedAt+1});
+  const r6=await work.runPreReviewTest(thread,run,undefined,[review2]);
+  assert.notEqual(r6.id,r5a.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,6);
+});

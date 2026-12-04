@@ -59,7 +59,7 @@ test('a failed reviewer is independently retryable without repeating a successfu
   });
   const ids=await engine.send({text:'让 @交互设计师 写文案，@开发工程师 实施，最后 @审查员 验证。'});
   const {run}=engine.resolve(ids);
-  await until(()=>run.state==='failed');
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
   assert.equal(writes,1);assert.equal(await fs.readFile(path.join(dir,'result.txt'),'utf8'),token);
   const review=run.steps.find(s=>s.kind==='review'), developer=run.steps.find(s=>s.roleId==='developer');
   assert.ok(developer.files.includes('result.txt'));assert.ok(developer.diff.includes(token));
@@ -1476,5 +1476,230 @@ test('edit requests referencing a read-only summary feature or completed read-on
   assert.equal(roleRestrictedRun.reviewOnly,false);
   assert.equal(roleRestrictedRun.steps.find(step=>step.roleId==='developer').access,'read');
   assert.ok(received.some(item=>item.roleId==='developer' && item.prompt.includes(summaryPrompt)));
+});
+
+test('manual retry of review reruns pre-review test after failure or pass and preserves old attempt receipt',async t=>{
+  const {dir,store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'开发后审查',tasks:[
+      {key:'dev',role:'developer',goal:'完成开发',after:[]},
+      {key:'rev',role:'reviewer',goal:'核对验证',after:['dev']},
+    ]})};
+    if(role.id==='developer') {
+      assert.equal(role.access,'write');
+      return {text:'写入完成'};
+    }
+    if(role.id==='reviewer') {
+      assert.equal(role.access,'read');
+      if(prompt.includes('失败 · 退出码') || !require('node:fs').existsSync(path.join(dir,'allow-pass.ok'))) {
+        return {text:JSON.stringify({verdict:'unverified',summary:'测试尚未通过或需人工复核',checks:[]})};
+      }
+      return {text:JSON.stringify({verdict:'pass',summary:'新版测试通过，审查通过',checks:['测试退出码 0']})};
+    }
+    return {text:'汇总完成'};
+  });
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node short.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'short.cjs'),`
+    const fs=require('node:fs');
+    fs.appendFileSync('runs.txt','1');
+    process.exitCode=fs.existsSync('pass.ok')?0:1;
+  `);
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+
+  const ids=await engine.send({text:'请 @开发工程师 修改项目，再由 @审查员 核对。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
+  const rev=run.steps.find(step=>step.kind==='review');
+  assert.equal(rev.state,'failed');
+  assert.equal(rev.verdict,'unverified');
+  assert.equal(run.verifications.length,1);
+  const r1=run.verifications[0];
+  assert.equal(r1.state,'failed');
+  assert.equal(r1.exitCode,1);
+  assert.equal(rev.preReviewVerificationId,r1.id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,1);
+
+  // 未手动重试时不会自发再跑测试
+  await delay(40);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,1);
+
+  // 外部修复测试脚本条件，但先不放 allow-pass.ok，验证第一次手动重试拿到新通过回执 R2，再手动重试仍重跑得到 R3
+  await fs.writeFile(path.join(dir,'pass.ok'),'1');
+  engine.retry({threadId:ids.threadId,runId:ids.runId,stepId:rev.id});
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
+  assert.equal(rev.attempt,2);
+  assert.equal(rev.attemptHistory[0].preReviewVerificationId,r1.id);
+  assert.equal(run.verifications.length,2);
+  const r2=run.verifications[1];
+  assert.equal(r2.state,'passed');
+  assert.equal(r2.exitCode,0);
+  assert.equal(r1.state,'failed');
+  assert.equal(rev.preReviewVerificationId,r2.id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,2);
+
+  // 上次测试已通过后再次手动重试原审查 -> 必须重新运行测试，不复用旧通过回执 R2
+  await fs.writeFile(path.join(dir,'allow-pass.ok'),'1');
+  engine.retry({threadId:ids.threadId,runId:ids.runId,stepId:rev.id});
+  await until(()=>run.state==='completed');
+  assert.equal(rev.attempt,3);
+  assert.equal(rev.verdict,'pass');
+  assert.equal(rev.attemptHistory.map(item=>item.preReviewVerificationId).join(','),`${r1.id},${r2.id}`);
+  assert.equal(run.verifications.length,3);
+  const r3=run.verifications[2];
+  assert.equal(r3.state,'passed');
+  assert.equal(rev.preReviewVerificationId,r3.id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,3);
+});
+
+test('shared phase reviews do not repeat tests, cancellation does not loop, and original review continuation keeps using the same receipt',async t=>{
+  const {AntigravityEmptyAfterDenial}=require('../core/provider-errors.cjs');
+  let denialCount=0;
+  const reviewCalls=[];
+  const {dir,store,engine}=await fixture(t,async({role,prompt,schema,sessionId,onUpdate})=>{
+    if(role.id==='manager' && schema) {
+      if(prompt.includes('并行两路审查')) return {text:JSON.stringify({reply:'并行两路审查',tasks:[
+        {key:'dev',role:'developer',goal:'修改代码',after:[]},
+        {key:'rev1',role:'reviewer',goal:'首次审查',after:['dev']},
+        {key:'rev2',role:'reviewer',goal:'复核审查',after:['dev']},
+      ]})};
+      return {text:JSON.stringify({reply:'单路审查',tasks:[
+        {key:'dev',role:'developer',goal:'修改代码',after:[]},
+        {key:'rev',role:'reviewer',goal:'核对审查',after:['dev']},
+      ]})};
+    }
+    if(role.id==='developer') return {text:'已修改'};
+    if(role.id==='reviewer') {
+      assert.equal(role.access,'read');
+      reviewCalls.push({sessionId,prompt});
+      if(++denialCount===1) {
+        onUpdate({sessionId:'agy-rev-1',model:'gemini-2.5-pro'});
+        throw new AntigravityEmptyAfterDenial('agy-rev-1','gemini-2.5-pro','');
+      }
+      return {text:JSON.stringify({verdict:'pass',summary:'审查通过',checks:['同一回执']})};
+    }
+    return {text:'汇总完成'};
+  });
+  store.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-2.5-pro',access:'read'});
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node short.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'short.cjs'),`
+    const fs=require('node:fs');
+    fs.appendFileSync('shared-runs.txt','1');
+    if(fs.existsSync('hold.lock')) {
+      const wait=()=>fs.existsSync('hold.lock')?setTimeout(wait,20):process.exit(0);
+      wait();
+    } else process.exitCode=0;
+  `);
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review',continueOriginalReview:true});
+
+  // 1. 两个互不依赖审查共享一次测试回执 + Antigravity 原审查自动续接复用同一真实回执与会话
+  const ids=await engine.send({text:'并行两路审查：请 @开发工程师 修改，然后 @审查员 核对。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='completed');
+  assert.equal((await fs.readFile(path.join(dir,'shared-runs.txt'),'utf8')).length,1);
+  assert.equal(run.verifications.length,1);
+  const [rev1,rev2]=run.steps.filter(step=>step.kind==='review');
+  assert.equal(rev1.preReviewVerificationId,run.verifications[0].id);
+  assert.equal(rev2.preReviewVerificationId,run.verifications[0].id);
+  assert.equal(rev1.originalReviewContinuation.state,'completed');
+  assert.equal(rev1.originalReviewContinuation.verificationId,run.verifications[0].id);
+  assert.equal(rev1.originalReviewContinuation.sessionId,'agy-rev-1');
+  assert.equal(reviewCalls[1].sessionId,'agy-rev-1');
+
+  // 2. 取消进行中的审查前测试不循环，手动重试后重新运行
+  await fs.writeFile(path.join(dir,'hold.lock'),'1');
+  const ids2=await engine.send({text:'请 @开发工程师 再改一处，再由 @审查员 审查。'});
+  const {run:run2}=engine.resolve(ids2);
+  await until(()=>run2.verifications?.length===1 && run2.verifications[0].state==='running');
+  await until(()=>require('node:fs').readFileSync(path.join(dir,'shared-runs.txt'),'utf8').length===2);
+  engine.cancel(ids2);
+  await until(()=>run2.state==='cancelled' && !engine.active.has(run2.id));
+  await fs.rm(path.join(dir,'hold.lock'),{force:true});
+  assert.equal(run2.verifications[0].state,'interrupted');
+  const cancelledRev=run2.steps.find(step=>step.kind==='review');
+  assert.equal(cancelledRev.state,'cancelled');
+  await delay(40);
+  assert.equal((await fs.readFile(path.join(dir,'shared-runs.txt'),'utf8')).length,2);
+
+  engine.retry({threadId:ids2.threadId,runId:ids2.runId,stepId:cancelledRev.id});
+  await until(()=>run2.state==='completed');
+  assert.equal(run2.verifications.length,2);
+  assert.equal(run2.verifications[1].state,'passed');
+  assert.equal((await fs.readFile(path.join(dir,'shared-runs.txt'),'utf8')).length,3);
+});
+
+test('a reviewer work step receives a fresh real test receipt when manually retried',async t=>{
+  let reviewCalls=0,writes=0;
+  const prompts=[];
+  const {dir,store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'先安排两个职位',tasks:[
+      {key:'check',role:'reviewer',goal:'核对实际结果',after:[]},
+      {key:'edit',role:'developer',goal:'完成修改',after:[]},
+    ]})};
+    if(role.id==='developer') {writes++;return {text:'已完成修改'};}
+    if(role.id==='reviewer') {
+      assert.equal(role.access,'read');prompts.push(prompt);
+      if(++reviewCalls===1) throw new Error('模拟审查中断');
+      return {text:'已按新回执核对'};
+    }
+    return {text:'已汇总'};
+  });
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'check.cjs'),"const fs=require('node:fs');fs.appendFileSync('count.txt','x');process.exitCode=fs.existsSync('pass.ok')?0:1;\n");
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+  const ids=await engine.send({text:'请 @开发工程师 修改，再由 @审查员 核对。'}),{run}=engine.resolve(ids);
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
+  const review=run.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(review.kind,'work');assert.equal(review.access,'read');assert.equal(writes,1);
+  const old=run.verifications[0];assert.equal(old.state,'failed');assert.equal(old.exitCode,1);
+  assert.equal(review.preReviewVerificationId,old.id);
+  await fs.writeFile(path.join(dir,'pass.ok'),'1');
+  engine.retry({threadId:ids.threadId,runId:ids.runId,stepId:review.id});
+  await until(()=>run.state==='completed' && !engine.active.has(run.id));
+  const fresh=run.verifications.at(-1);
+  assert.equal(run.verifications.length,2);assert.notEqual(fresh.id,old.id);
+  assert.equal(fresh.state,'passed');assert.equal(fresh.exitCode,0);
+  assert.equal(review.attemptHistory[0].preReviewVerificationId,old.id);
+  assert.equal(review.preReviewVerificationId,fresh.id);assert.equal(review.preReviewRetryOf,undefined);
+  assert.match(prompts[1],/工作台审查前测试[\s\S]*通过[\s\S]*退出码 0/);
+  assert.ok(prompts[1].includes(fresh.id));assert.equal(writes,1);
+  assert.equal(await fs.readFile(path.join(dir,'count.txt'),'utf8'),'xx');
+});
+
+test('cancelled pre-review test is shared with later reviews until an explicit retry',async t=>{
+  const {dir,store,engine}=await fixture(t,async({role,schema})=>{
+    if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'开发后两次审查',tasks:[
+      {key:'edit',role:'developer',goal:'完成修改',after:[]},
+      {key:'check1',role:'reviewer',goal:'初审',after:['edit']},
+      {key:'check2',role:'reviewer',goal:'复审',after:['check1']},
+    ]})};
+    if(role.id==='reviewer') return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已完成'};
+  });
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node wait.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'wait.cjs'),"require('node:fs').appendFileSync('count.txt','x');setInterval(()=>{},1000);\n");
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(role=>role.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+  const ids=await engine.send({text:'请 @开发工程师 修改，再由 @审查员 核对。'}),{run}=engine.resolve(ids);
+  await until(()=>run.verifications?.[0]?.state==='running' && require('node:fs').existsSync(path.join(dir,'count.txt')));
+  assert.equal(verification.cancel({...ids,id:run.verifications[0].id}),true);
+  await until(()=>run.state==='completed' && !engine.active.has(run.id));
+  assert.equal(run.verifications.length,1);assert.equal(run.verifications[0].state,'interrupted');
+  const reviews=run.steps.filter(step=>step.kind==='review');assert.equal(reviews.length,2);
+  assert.ok(reviews.every(step=>step.preReviewVerificationId===run.verifications[0].id));
+  assert.equal(await fs.readFile(path.join(dir,'count.txt'),'utf8'),'x');
 });
 

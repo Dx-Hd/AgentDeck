@@ -95,6 +95,24 @@ function automaticReviewStep(run) {
   return blocked.size===waiting.length+1?step:null;
 }
 
+function isProjectReviewStep(step) {
+  return step?.access==='read' && (step.kind==='review' || step.roleId==='reviewer');
+}
+
+function reviewUsedVerification(step,record) {
+  if(!step || !record?.id) return false;
+  if(step.preReviewVerificationId===record.id) return true;
+  return Boolean(step.attemptHistory?.some(item=>{
+    if(item?.preReviewVerificationId) return item.preReviewVerificationId===record.id;
+    return Number.isFinite(record.startedAt) && Number.isFinite(item?.startedAt) && item.startedAt>=record.startedAt;
+  }));
+}
+
+function isManualReviewRetry(step,record) {
+  if(!step || step.reviewVerificationId) return false;
+  return Boolean(record?.id && (step.preReviewRetryOf===record.id || reviewUsedVerification(step,record)));
+}
+
 function reviewWriteVersion(run) {
   return createHash('sha256').update(JSON.stringify(run.steps
     .filter(step=>step.access==='write' && (step.startedAt || step.finishedAt || step.attemptHistory?.length))
@@ -288,11 +306,24 @@ class ProjectVerification {
     }
     return at;
   }
-  async runPreReviewTest(thread,run,signal) {
+  async runPreReviewTest(thread,run,signal,targets) {
     const writeVersion=reviewWriteVersion(run),lastWriteAt=this.latestWrite(thread);
     const existing=run.verifications?.findLast(record=>record?.scriptId===run.autoReviewTest &&
       record.preReview?.writeVersion===writeVersion && record.preReview.lastWriteAt===lastWriteAt);
-    if(existing) return this.active.get(existing.id)?.job || existing;
+    if(existing) {
+      const active=this.active.get(existing.id);
+      if(existing.state==='running') {
+        if(active) return active.job;
+      } else {
+        const reviews=Array.isArray(targets) && targets.length
+          ? targets.filter(isProjectReviewStep)
+          : (()=>{
+            const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
+            return queued?.length?queued:(run.steps?.filter(isProjectReviewStep) || []);
+          })();
+        if(!reviews.some(step=>isManualReviewRetry(step,existing))) return existing;
+      }
+    }
     const inFlight=this.projectJobs(projectTeamKey(thread.project));
     return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,preReview:{writeVersion,lastWriteAt}},signal,record=>{
       if(record.state==='passed' && (!record.workbenchTest || record.exitCode!==0)) {

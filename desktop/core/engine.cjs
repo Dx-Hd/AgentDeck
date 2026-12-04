@@ -951,9 +951,15 @@ class Engine {
     const originalReview=run.source?.kind==='automation'
       ?run.steps.find(item=>item.originalReviewContinuation)?.originalReviewContinuation:undefined;
     const manualAt=originalReview?.manualContinuationAt;
+    const retryReceipt=!continuation && recovery.isProjectReviewStep(step)
+      ?run.verifications?.findLast(record=>record?.preReview && record.scriptId===run.autoReviewTest):null;
     for(const s of run.steps) {
       if(s===step || (!continuation && !run.parallel && ['cancelled','interrupted'].includes(s.state))) {
         requeueStep(s,s===step?replacement:null);
+        if(s===step && recovery.isProjectReviewStep(s)) {
+          delete s.preReviewRetryOf;
+          if(retryReceipt?.id) s.preReviewRetryOf=retryReceipt.id;
+        }
         if(run.recovery?.used) s.manualContinuationPending=true;
       }
     }
@@ -1116,7 +1122,7 @@ class Engine {
       if(preReviewEnabled && group.some(recovery.isProjectReviewStep) &&
           run.steps.some(step=>step.access==='write' && step.state==='completed')) {
         if(!this.preReviewValidation) throw new Error('项目审查前测试服务尚未就绪。');
-        preReviewReceipt=await this.preReviewValidation(thread,run,signal);
+        preReviewReceipt=await this.preReviewValidation(thread,run,signal,group.filter(recovery.isProjectReviewStep));
         if(signal.aborted) break;
         if(this.closing) throw new Error('工作台关闭前未派发审查，审查前测试回执已保存。');
       }
@@ -1284,7 +1290,10 @@ class Engine {
     };
     delete run.awaitingQuotaRecheck;
     step.state='running';step.startedAt=now();step.detail=continuation?'正在连接原审查会话':'正在连接工具';step.error='';step.output='';
-    if(preReviewReceipt && recovery.isProjectReviewStep(step)) step.preReviewVerificationId=preReviewReceipt.id;
+    if(preReviewReceipt && recovery.isProjectReviewStep(step)) {
+      step.preReviewVerificationId=preReviewReceipt.id;
+      delete step.preReviewRetryOf;
+    }
     step.failure=undefined;
     step.rawOutput='';
     if(step.branchAcceptance) {delete step.branchProviderAttempt;delete step.branchCheckPending;}
