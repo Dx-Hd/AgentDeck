@@ -13,6 +13,7 @@ const {Workflows}=require('../core/workflows.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
 const {workerPrompt}=require('../core/planning.cjs');
+const {providerFailure}=require('../core/provider-errors.cjs');
 const transport=require('../core/rpc.cjs');
 
 const fallback={provider:'antigravity',model:'backup',effort:'low'};
@@ -53,17 +54,49 @@ const timeoutCli=String.raw`
   const [provider,mode]=process.argv.slice(1);
   const send=data=>process.stdout.write(JSON.stringify(data)+'\n');
   const assert=require('node:assert/strict');
+  let promptId, setupId;
+  const active='fixture-session';
+  const setupDenial=mode.startsWith('before-prompt');
+  const finishAcp=()=>send({id:promptId,result:{stopReason:mode==='permission-stop'?'max_tokens':'end_turn'}});
+  const acpText=(text,sessionId=active)=>send({method:'session/update',params:{sessionId,
+    update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}});
+  const requestPermission=(id,sessionId)=>send({id,method:'session/request_permission',params:{sessionId,
+    toolCall:{kind:'edit',title:'private-tool-title',rawInput:{path:'private-request-path'}},
+    options:[{kind:'reject_once',optionId:'reject'}]}});
   require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
     const {id,method,params,result,error}=JSON.parse(line);
     const codex=(method,params)=>send({method,params:{threadId:'fixture-thread',turnId:'fixture-turn',...params}});
     if(!method) {
+      if(id==='permission') {
+        assert.deepEqual(result,{outcome:{outcome:'selected',optionId:'reject'}});
+        if(mode==='permission-body') acpText('核对完成');
+        if(mode!=='permission') finishAcp();
+      }
+      if(id==='stale-permission') {
+        assert.equal(error.code,-32000);
+        finishAcp();
+      }
+      if(id==='setup-permission' || id==='setup-write') {
+        if(id==='setup-permission') assert.deepEqual(result,{outcome:{outcome:'selected',optionId:'reject'}});
+        else {
+          assert.equal(error.code,-32000);
+          assert.match(error.message,/无权写入/);
+        }
+        send({id:setupId,result:{}});
+      }
+      if(id==='write-file') {
+        assert.equal(error.code,-32000);
+        assert.match(error.message,mode==='write-outside'?/文件位于项目目录以外/:/无权写入/);
+        finishAcp();
+      }
       if(id==='approval') {
         assert.deepEqual(result,mode==='approval-permissions'?{permissions:{},scope:'turn'}:{decision:'decline'});
         codex('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:1}}});
       }
       if(id==='read-file') {
         assert.equal(error.code,-32000);
-        assert.match(error.message,mode==='read-outside'?/文件位于项目目录以外/:/ENOENT/);
+        assert.match(error.message,mode.startsWith('read-outside')?/文件位于项目目录以外/:/ENOENT/);
+        if(mode.endsWith('-end')) return finishAcp();
         send({method:'session/update',params:{sessionId:'fixture-session',update:{sessionUpdate:'usage_update',used:1,size:100}}});
       }
       return;
@@ -79,9 +112,16 @@ const timeoutCli=String.raw`
       return answer({thread:{id:'fixture-thread',cwd:params.cwd},model:params.model || 'primary',reasoningEffort:params.config.model_reasoning_effort,
         sandbox:{type:writable?'workspaceWrite':'readOnly',excludeTmpdirEnvVar:true,excludeSlashTmp:true}});
     }
-    if(method==='session/new' || method==='session/resume') return answer({sessionId:params.sessionId || 'fixture-session',
-      modes:{currentModeId:'plan',availableModes:[{id:'plan'}]},configOptions:[
+    if(method==='session/new' || method==='session/resume') return answer({sessionId:params.sessionId || active,
+      modes:{currentModeId:setupDenial?'default':'plan',availableModes:[{id:'plan'},{id:'default'}]},configOptions:[
         {id:'model',currentValue:'backup',options:[{value:'backup'}]}, {id:'reasoning_effort',currentValue:'low',options:[{value:'low'}]}]});
+    if(method==='session/set_mode') {
+      if(!setupDenial) return answer({});
+      setupId=id;
+      if(mode==='before-prompt-write-timeout') return send({id:'setup-write',method:'fs/write_text_file',params:{
+        sessionId:params.sessionId,path:'private-request-path',content:'private-request-content'}});
+      return requestPermission('setup-permission',params.sessionId);
+    }
     if(method==='turn/start' && mode==='no-ack') return;
     if(method==='turn/start' || method==='session/prompt') {
       if(mode==='service') return send({id,error:{code:-32000,message:'upstream request timeout'}});
@@ -116,10 +156,17 @@ const timeoutCli=String.raw`
         }[mode],params:{threadId:'fixture-thread',turnId:mode==='approval-other-turn'?'previous':'fixture-turn'}});
         return;
       }
-      if(mode==='permission') return send({id:'permission',method:'session/request_permission',params:{sessionId:params.sessionId,
-        toolCall:{kind:'edit'},options:[{kind:'reject_once',optionId:'reject'}]}});
-      if(mode==='read-outside' || mode==='read-missing') return send({id:'read-file',method:'fs/read_text_file',params:{
-        sessionId:params.sessionId,path:mode==='read-outside'?'../outside.txt':'missing.txt'}});
+      promptId=id;
+      if(['plain-empty','before-prompt'].includes(mode)) {acpText(' \n ');return finishAcp();}
+      if(mode==='stale') {
+        acpText('过期正文', 'previous-session');
+        return requestPermission('stale-permission','previous-session');
+      }
+      if(mode.startsWith('permission')) return requestPermission('permission',params.sessionId);
+      if(mode.startsWith('read-outside') || mode.startsWith('read-missing')) return send({id:'read-file',method:'fs/read_text_file',params:{
+        sessionId:params.sessionId,path:mode.startsWith('read-outside')?'../private-request-path':'private-missing-path'}});
+      if(mode.startsWith('write-')) return send({id:'write-file',method:'fs/write_text_file',params:{
+        sessionId:params.sessionId,path:'../private-request-path',content:'private-request-content'}});
       if(mode==='partial') acp({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'正在核对的正文'}});
       if(mode!=='silent') acp({sessionUpdate:'tool_call',toolCallId:'read',kind:'read'});
       return;
@@ -200,6 +247,68 @@ const agyEmpty='Antigravity 已结束，但未返回文本答复。';
 async function configureReviewFallback(f,reviewFallback=fallback) {
   return f.engine.saveProjectTeam(f.first,{roleIds:['developer','reviewer','designer'],reviewFallback});
 }
+
+test('Antigravity empty end_turn reports only permission denials in the active prompt',async t=>{
+  const cases={
+    'permission-end':'denied','read-outside-end':'denied','write-readonly':'denied','write-outside':'denied',
+    'permission-body':'body','plain-empty':'empty','read-missing-end':'empty','stale':'empty','before-prompt':'empty',
+    'permission-stop':'early',
+  };
+  for(const [mode,expected] of Object.entries(cases)) {
+    await t.test(mode,async t=>{
+      const cli=timedProvider(t),updates=[];
+      const {first}=await fixture(t);
+      const result=cli.run({project:first,prompt:'核对',onUpdate:patch=>updates.push(patch),
+        role:{provider:'antigravity',access:mode==='write-outside'?'write':'read'}},mode);
+      if(expected==='body') {
+        assert.equal((await result).text,'核对完成');
+        return;
+      }
+      await assert.rejects(result,error=>{
+        assert.doesNotMatch(error.message,/private-|过期正文/);
+        if(expected==='early') assert.equal(error.message,'Antigravity 提前结束，结束原因为 max_tokens。');
+        else {
+          assert.equal(providerFailure(error).kind,'empty');
+          if(expected==='empty') assert.equal(error.message,agyEmpty);
+          else {
+            assert.ok(error.message.startsWith(agyEmpty));
+            assert.match(error.message,/本轮观察到权限拒绝.*与空正文的关系未确认.*工作台的「项目验证」.*运行项目测试/);
+          }
+        }
+        return true;
+      });
+      assert.ok(updates.every(patch=>!JSON.stringify(patch).includes('private-')));
+      assert.equal(updates.some(patch=>patch.text?.includes('过期正文')),false);
+    });
+  }
+});
+
+test('Antigravity permission denial with an empty reply takes over once as a read-only project review',async t=>{
+  const cli=timedProvider(t),calls=[];
+  const backup={...fallback,provider:'codex'};
+  const f=await fixture(t,call=>{
+    calls.push(call);
+    if(calls.length===1) return cli.run(call,'permission-end');
+    assert.deepEqual(cli.events.at(-1),['antigravity','closed']);
+    return {text:'备用审查已核对',sessionId:'backup-session'};
+  });
+  await configureReviewFallback(f,backup);
+  const ids=await f.engine.send({text:'@审查员 请完成核对。',modelOverrides:{reviewer:{provider:'antigravity'}}});
+  const run=await settle(f.engine,ids),step=run.steps[0];
+  assert.equal(run.state,'completed',run.error);
+  assert.deepEqual(calls.map(({role,sessionId})=>[role.access,role.provider,sessionId]),[
+    ['read','antigravity',undefined],['read','codex',undefined],
+  ]);
+  assert.equal(step.sessionId,'backup-session');
+  assert.equal(step.attemptHistory.length,1);
+  const [original]=step.attemptHistory;
+  assert.equal(original.sessionId,'fixture-session');
+  assert.equal(original.failure.kind,'empty');
+  assert.equal(original.failure.recoverableKind,'empty');
+  assert.match(original.error,/本轮观察到权限拒绝.*运行项目测试/);
+  assert.doesNotMatch(original.error,/private-/);
+  assert.deepEqual(run.recovery.events.map(({reason,status})=>[reason,status]),[['empty','completed']]);
+});
 
 test('only Codex routing failure without a reply reopens a review bound to a real passed test',async t=>{
   const secondFailures={
@@ -348,6 +457,8 @@ test('local reply deadlines permit one project review takeover only after the or
     {mode:'partial'},
     {mode:'partial',provider:'antigravity'},
     {mode:'permission',provider:'antigravity'},
+    {mode:'before-prompt-permission-timeout',provider:'antigravity'},
+    {mode:'before-prompt-write-timeout',provider:'antigravity'},
     {mode:'approval-permissions'},
     {mode:'approval-command'},
     {mode:'approval-file'},
@@ -418,6 +529,10 @@ test('local reply deadlines permit one project review takeover only after the or
           assert.equal(step.attempt,1);
           if(!noBackup) assert.notEqual(step.failure?.recoverableKind,'reply-timeout');
           if(mode.startsWith('approval-') || mode==='read-outside') assert.match(step.error,/超过 30 分钟|响应超时/);
+          if(mode.startsWith('before-prompt')) {
+            assert.equal(step.error,'session/prompt 等待 CLI 响应超时。');
+            assert.equal(step.failure.recoverableKind,undefined);
+          }
           if(mode==='forged') assert.match(step.error,/超过 30 分钟|响应超时/);
           if(mode==='service') assert.match(step.error,/upstream request timeout/);
           if(mode==='unwritten') {

@@ -2,6 +2,9 @@
 
 class CodexWorkspaceRoutingError extends Error {}
 
+const antigravityEmpty = 'Antigravity 已结束，但未返回文本答复。';
+const antigravityEmptyAfterDenial = antigravityEmpty + '本轮观察到权限拒绝，具体操作及其与空正文的关系未确认。可在工作台的「项目验证」中运行项目测试并查看回执。';
+
 function providerFailure(error) {
   const message=String(error?.message || error || '请求未完成').slice(0,3000);
   if(/Antigravity 要求完成账号验证|(?:^|\n)\s*⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?\s*$/iu.test(message)) {
@@ -25,7 +28,7 @@ function providerFailure(error) {
   if(/找不到.*CLI|未找到.*CLI|CLI 路径|ENOENT/i.test(message)) {
     return {kind:'cli',title:'CLI 尚未就绪',hint:'选择本机官方 CLI 程序，重新检测后再试。'};
   }
-  if(message==='Antigravity 已结束，但未返回文本答复。') {
+  if(message===antigravityEmpty || message===antigravityEmptyAfterDenial) {
     return {kind:'empty',title:'Antigravity 未返回正文',hint:'可以重试当前步骤，也可以换模型继续。'};
   }
   if(message==='Codex 已结束，但未返回最终答复。' || message==='工具没有返回有效正文。') {
@@ -34,4 +37,4 @@ function providerFailure(error) {
   return {kind:'other',title:'请求未完成',hint:'展开服务返回的信息核对原因，处理后可重新实测或重试当前步骤。'};
 }
 
-module.exports={providerFailure,CodexWorkspaceRoutingError};
+module.exports={providerFailure,CodexWorkspaceRoutingError,antigravityEmpty,antigravityEmptyAfterDenial};

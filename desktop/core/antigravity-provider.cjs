@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { openRpc, abortError, deferred, LocalReplyTimeout } = require('./rpc.cjs');
+const { antigravityEmpty, antigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
 const { version } = require('../../package.json');
@@ -227,10 +228,16 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
   const calls = new Map();
   const context = {}, earlyContext = new Map();
   let activeSession, model, effort, streaming = false, text = '';
-  let permissionDenied = false;
+  let deniedDuringPrompt = false, suppressReplyTimeoutRecovery = false;
+
+  function recordDenial(duringPrompt) {
+    suppressReplyTimeoutRecovery = true;
+    deniedDuringPrompt ||= duringPrompt;
+  }
 
   async function onRequest(method, params) {
     if (params.sessionId !== activeSession || !activeSession) throw new Error('当前会话无权执行这项操作。');
+    const duringPrompt = streaming;
     if (method === 'session/request_permission') {
       const call = params.toolCall || {};
       const options = params.options || [];
@@ -243,13 +250,12 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       }
       const option = options.find(choice => choice.kind === (permitted ? 'allow_once' : 'reject_once'));
       if (!permitted || !option) {
-        permissionDenied = true;
+        recordDenial(duringPrompt);
         onUpdate({ detail: '已按职位权限拒绝 Antigravity 的工具请求。' });
       }
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
     }
     if (method === 'fs/read_text_file') {
-      const duringPrompt = streaming;
       try {
         const file = await safeFile(project, params.path, false);
         const stat = await fs.stat(file);
@@ -260,29 +266,34 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
         const start = Math.max(0, (params.line || 1) - 1);
         return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
       } catch (error) {
-        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) permissionDenied = true;
+        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) recordDenial(duringPrompt);
         throw error;
       }
     }
     if (method === 'fs/write_text_file') {
       if (!writable || !streaming) {
-        permissionDenied = true;
+        recordDenial(duringPrompt);
         throw new Error('这个职位无权写入文件。');
       }
       if (typeof params.content !== 'string') throw new Error('无效的文件内容。');
-      const file = await safeFile(project, params.path, true);
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const priorMode = await fs.stat(file).then(s => s.mode, e => { if (e.code !== 'ENOENT') throw e; return 0o644; });
-      // Replace our own temporary file so an existing hard link cannot redirect
-      // writes to a file outside the workspace.
-      const tmp = path.join(path.dirname(file), `.agentdeck-${randomUUID()}.tmp`);
       try {
-        await fs.writeFile(tmp, params.content, { flag: 'wx', mode: priorMode });
-        await safeFile(project, file, true);
-        if (signal?.aborted || !streaming) throw abortError();
-        await fs.rename(tmp, file);
-      } finally { await fs.rm(tmp, { force: true }); }
-      files.add(path.relative(project, file).split(path.sep).join('/'));
+        const file = await safeFile(project, params.path, true);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        const priorMode = await fs.stat(file).then(s => s.mode, e => { if (e.code !== 'ENOENT') throw e; return 0o644; });
+        // Replace our own temporary file so an existing hard link cannot redirect
+        // writes to a file outside the workspace.
+        const tmp = path.join(path.dirname(file), `.agentdeck-${randomUUID()}.tmp`);
+        try {
+          await fs.writeFile(tmp, params.content, { flag: 'wx', mode: priorMode });
+          await safeFile(project, file, true);
+          if (signal?.aborted || !streaming) throw abortError();
+          await fs.rename(tmp, file);
+        } finally { await fs.rm(tmp, { force: true }); }
+        files.add(path.relative(project, file).split(path.sep).join('/'));
+      } catch (error) {
+        if (error.code === 'EACCES' || error.code === 'EPERM') deniedDuringPrompt = true;
+        throw error;
+      }
       onUpdate({ files: [...files] });
       return {};
     }
@@ -362,7 +373,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       (message, written) => written && !signal?.aborted && !text.trim()
         ? new LocalReplyTimeout(message) : undefined);
     if (result.stopReason !== 'end_turn') throw new Error(`Antigravity 提前结束，结束原因为 ${result.stopReason || '未知'}。`);
-    if (!text.trim()) throw new Error('Antigravity 已结束，但未返回文本答复。');
+    if (!text.trim()) throw new Error(deniedDuringPrompt ? antigravityEmptyAfterDenial : antigravityEmpty);
     const failure=antigravityFailure(text);
     if(failure) throw Object.assign(new Error(failure),{providerOutput:text});
     return { text, sessionId: activeSession, model, effort, files: [...files], ...context };
@@ -373,8 +384,9 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     streaming = false;
     await rpc.close();
   }
-  // A read already in progress can be denied while close drains RPC handlers.
-  throw permissionDenied ? new Error(replyTimeout.message) : replyTimeout;
+  // The existing reply-timeout policy includes setup denials. A pending read
+  // can also be denied while close drains RPC handlers.
+  throw suppressReplyTimeoutRecovery ? new Error(replyTimeout.message) : replyTimeout;
 }
 
 module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, readAntigravityContext, compactAntigravity };
