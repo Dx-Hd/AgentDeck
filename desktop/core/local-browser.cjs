@@ -2,6 +2,7 @@
 
 const {randomUUID}=require('node:crypto');
 const {setTimeout:delay}=require('node:timers/promises');
+const {parseExpectedCount}=require('./verification-results.cjs');
 
 function localUrl(raw) {
   if(typeof raw!=='string' || !raw.trim() || raw.length>2048) throw new Error('请输入本机开发服务地址。');
@@ -18,10 +19,15 @@ function checkedBrowser(input) {
   const url=localUrl(input?.url).href;
   if(!Array.isArray(input.steps) || !input.steps.length || input.steps.length>24) throw new Error('请添加 1 至 24 个浏览器验收步骤。');
   const steps=input.steps.map(step=>{
-    if(!step || !['fill','click','assertText'].includes(step.action)) throw new Error('浏览器步骤类型无效。');
+    if(!step || !['fill','click','assertText','assertCount'].includes(step.action)) throw new Error('浏览器步骤类型无效。');
     const {action,selector,value}=step;
     if(typeof selector!=='string' || !selector.trim() || selector.length>512 || /[\x00-\x1f]/.test(selector)) throw new Error('请填写有效的 CSS 选择器。');
     if(action==='click') return {action,selector:selector.trim()};
+    if(action==='assertCount') {
+      const count=parseExpectedCount(value);
+      if(count===null) throw new Error('请填写非负安全整数的期望元素数量。');
+      return {action,selector:selector.trim(),value:count};
+    }
     if(typeof value!=='string' || value.length>2000 || (action==='assertText' && !value.trim())) throw new Error('请填写要输入或核对的文字。');
     return {action,selector:selector.trim(),value};
   });
@@ -32,6 +38,12 @@ function checkedBrowser(input) {
 function locate(step) {
   let nodes;
   try {nodes=document.querySelectorAll(step.selector);} catch {return {error:'CSS 选择器格式无效。'};}
+  if(step.action==='assertCount') {
+    const actual=nodes.length;
+    return actual===step.value
+      ? {actualCount:actual,detail:'期望 '+step.value+' 个，实际 '+actual+' 个。'}
+      : {wait:'匹配元素数量与预期不符（期望 '+step.value+'，实际 '+actual+'）。',actualCount:actual};
+  }
   if(nodes.length!==1) return {wait:nodes.length?'选择器匹配了多个元素。':'未找到指定元素。'};
   const node=nodes[0];
   if(!node.checkVisibility({opacityProperty:true,visibilityProperty:true})) return {wait:'元素当前不可见。'};
@@ -124,13 +136,14 @@ class LocalBrowser {
       const send=(method,params)=>bounded(wc.debugger.sendCommand(method,params),5000,'浏览器没有确认操作。');
       for (const step of steps) {
         signal.throwIfAborted();
-        const row={action:step.action,selector:step.selector,state:'failed',startedAt:Date.now()};
+        const row={action:step.action,selector:step.selector,...(step.action==='assertCount'?{expectedCount:step.value}:{}),state:'failed',startedAt:Date.now()};
         report.results.push(row);
         const code='('+locate.toString()+')('+JSON.stringify(step)+')';
         let found;
         do {
           signal.throwIfAborted();
           found=await bounded(wc.executeJavaScriptInIsolatedWorld(1013,[{code}]),4500,'页面没有响应。');
+          if(step.action==='assertCount' && Number.isSafeInteger(found.actualCount)) row.actualCount=found.actualCount;
           if(found.error) throw new Error(found.error);
           if(!found.wait) break;
           if(Date.now()-row.startedAt>=5000) throw new Error(found.wait+(found.detail?' 当前文字为「'+found.detail+'」。':''));
@@ -182,4 +195,4 @@ class LocalBrowser {
   }
   close() {for(const win of this.windows) if(!win.isDestroyed()) win.destroy();}
 }
-module.exports={LocalBrowser,localUrl,checkedBrowser};
+module.exports={LocalBrowser,localUrl,checkedBrowser,parseExpectedCount};

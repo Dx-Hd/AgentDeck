@@ -2,7 +2,7 @@
 
 const {app,BrowserWindow}=require('electron');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const fs=require('node:fs'),http=require('node:http'),os=require('node:os'),path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 const database=path.join(profile,'workspace.sqlite');
@@ -337,6 +337,114 @@ async function verify() {
   assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'test\n');
   assert.equal((await records()).length,3);
   console.log('PASS · 真实项目测试日志：连续跟随、滚轮暂停、鼠标和键盘恢复、记录隔离、关闭重开、截断、窄窗、焦点与测试次数。');
+
+  // Verify assertCount in the real Electron UI and Chromium LocalBrowser:
+  // selection, validation (rejecting empty/invalid without defaulting to 0), 0/1(hidden)/3(mixed), display, rerun, invalid selector, mismatch.
+  const setField=(id,val)=>dom((query,next)=>{
+    const node=document.querySelector(query);
+    if(!node) throw new Error('missing field '+query);
+    const proto=node.tagName==='SELECT'?HTMLSelectElement.prototype:node.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto,'value').set.call(node,next);
+    node.dispatchEvent(new Event(node.tagName==='SELECT'?'change':'input',{bubbles:true}));
+  },selector(id),val);
+  const server=http.createServer((_req,res)=>{
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8'});
+    res.end(`<!doctype html><html><body>
+      <div class="hidden-only" style="display:none">hidden</div>
+      <ul class="list">
+        <li class="card">one</li>
+        <li class="card" style="display:none">two</li>
+        <li class="card" hidden>three</li>
+      </ul>
+    </body></html>`);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const {port}=server.address();
+  const pageUrl=`http://127.0.0.1:${port}/`;
+  try {
+    await setField('verification-url',pageUrl);
+    await wait('本机地址已写入',async()=>(await read('verification-url','value'))===pageUrl);
+    await setField('verification-step-action-0','assertCount');
+    await wait('界面切换为断言数量输入',async()=>(await read('verification-step-action-0','value'))==='assertCount' && (await read('verification-step-value-0','tagName'))==='INPUT');
+    const countHint=await dom(query=>{
+      const node=document.querySelector(query);
+      return node?{text:node.textContent,visible:Boolean(node.checkVisibility({visibilityProperty:true}))}:null;
+    },selector('verification-step-count-hint-0'));
+    assert.ok(countHint?.visible && countHint.text.includes('统计所有匹配元素') && countHint.text.includes('隐藏元素'),JSON.stringify(countHint));
+    await setField('verification-step-selector-0','.empty-item');
+    await wait('步骤 1 选择器已写入',async()=>(await read('verification-step-selector-0','value'))==='.empty-item');
+    for(const invalid of ['','-1','1.5','abc']) {
+      await setField('verification-step-value-0',invalid);
+      await wait('非法数量禁用提交 '+invalid,async()=>(await read('verification-step-value-0','value'))===invalid && (await read('verification-browser-run','disabled'))===true);
+    }
+    await setField('verification-step-value-0','0');
+    await wait('期望数量 0 允许提交',async()=>(await read('verification-browser-run','disabled'))===false);
+
+    await click('verification-add-step');
+    await wait('步骤 2 已添加',()=>read('verification-step-action-1','tagName'));
+    await setField('verification-step-action-1','assertCount');
+    await wait('步骤 2 切换为断言数量',async()=>(await read('verification-step-value-1','tagName'))==='INPUT');
+    await setField('verification-step-selector-1','.hidden-only');
+    await setField('verification-step-value-1','1');
+    await wait('步骤 2 参数已写入',async()=>(await read('verification-step-selector-1','value'))==='.hidden-only' && (await read('verification-step-value-1','value'))==='1');
+
+    await click('verification-add-step');
+    await wait('步骤 3 已添加',()=>read('verification-step-action-2','tagName'));
+    await setField('verification-step-action-2','assertCount');
+    await wait('步骤 3 切换为断言数量',async()=>(await read('verification-step-value-2','tagName'))==='INPUT');
+    await setField('verification-step-selector-2','.card');
+    await setField('verification-step-value-2','3');
+    await wait('三步配置就绪允许提交',async()=>(await read('verification-step-selector-2','value'))==='.card' && (await read('verification-step-value-2','value'))==='3' && (await read('verification-browser-run','disabled'))===false);
+
+    await click('verification-browser-run');
+    const firstBrowser=await wait('浏览器数量断言通过',async()=>(await records()).find(record=>record.kind==='browser' && record.state==='passed'));
+    assert.deepEqual(firstBrowser.steps,[
+      {action:'assertCount',selector:'.empty-item',value:0},
+      {action:'assertCount',selector:'.hidden-only',value:1},
+      {action:'assertCount',selector:'.card',value:3},
+    ]);
+    assert.deepEqual(firstBrowser.results.map(item=>[item.selector,item.expectedCount,item.actualCount,item.state]),[
+      ['.empty-item',0,0,'passed'],
+      ['.hidden-only',1,1,'passed'],
+      ['.card',3,3,'passed'],
+    ]);
+    await wait('界面展示数量断言结果',async()=>(await read('verification-result-'+firstBrowser.id+'-0'))?.includes('期望数量 0'));
+    for(const [idx,sel,exp,act] of [[0,'.empty-item',0,0],[1,'.hidden-only',1,1],[2,'.card',3,3]]) {
+      const text=await read('verification-result-'+firstBrowser.id+'-'+idx);
+      assert.ok(text.includes('断言数量') && text.includes(sel) && text.includes('期望数量 '+exp) && text.includes('实际数量 '+act),text);
+    }
+
+    await wait('重跑按钮可用',async()=>(await read('verification-rerun-'+firstBrowser.id,'disabled'))===false);
+    await click('verification-rerun-'+firstBrowser.id);
+    const rerunBrowser=await wait('重跑保留数量断言配置并再次通过',async()=>(await records()).find(record=>record.kind==='browser' && record.id!==firstBrowser.id && record.state==='passed'));
+    assert.deepEqual(rerunBrowser.steps,firstBrowser.steps);
+    assert.deepEqual(rerunBrowser.results.map(item=>[item.expectedCount,item.actualCount]),[[0,0],[1,1],[3,3]]);
+    await wait('重跑收尾完成',async()=>(await read('verification-rerun-'+rerunBrowser.id,'disabled'))===false);
+
+    // Real Chromium invalid selector and mismatch failure
+    const invalidSel=await dom(url=>window.agentDeck.verifyProject({
+      threadId:'logs',runId:'log-run',kind:'browser',url,steps:[{action:'assertCount',selector:'???',value:0}],
+    }),pageUrl);
+    assert.equal(invalidSel.state,'failed');
+    assert.match(invalidSel.error,/CSS 选择器格式无效/);
+    assert.deepEqual(invalidSel.steps,[{action:'assertCount',selector:'???',value:0}]);
+
+    const mismatch=await dom(url=>window.agentDeck.verifyProject({
+      threadId:'logs',runId:'log-run',kind:'browser',url,steps:[{action:'assertCount',selector:'.card',value:0}],
+    }),pageUrl);
+    assert.equal(mismatch.state,'failed');
+    assert.match(mismatch.error,/期望 0.*实际 3/);
+    assert.equal(mismatch.results[0].expectedCount,0);
+    assert.equal(mismatch.results[0].actualCount,3);
+    await wait('界面展示数量不符的期望与实际数量',async()=>{
+      const text=await read('verification-result-'+mismatch.id+'-0');
+      return text?.includes('期望数量 0') && text?.includes('实际数量 3');
+    });
+    console.log('PASS · 浏览器数量断言：0/1(隐藏)/多元素匹配、非法数量拒绝、结果展示、重跑保留、非法选择器与数量不符。');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve=>server.close(resolve));
+  }
 }
 
 verify().then(()=>app.exit(0),error=>{console.error(error);app.exit(1);});

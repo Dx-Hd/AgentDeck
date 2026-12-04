@@ -1,7 +1,8 @@
 import {receiptId} from '../core/history-search-content.cjs';
-import {legacyNpmScriptId} from '../core/verification-results.cjs';
+import {legacyNpmScriptId,parseExpectedCount} from '../core/verification-results.cjs';
 
-const actions=new Set(['fill','click','assertText']);
+export {parseExpectedCount};
+const actions=new Set(['fill','click','assertText','assertCount']);
 
 export function failedTestSelection(records,id,project,catalog) {
   if(!id || !catalog || catalog.project!==project) return;
@@ -23,9 +24,23 @@ export function localVerificationUrl(input) {
 }
 
 export function verificationSteps(fields) {
-  if(fields.length<1 || fields.length>24 || fields.some(item=>!actions.has(item.action) || !item.selector.trim() || item.selector.length>512 ||
-    (item.action==='assertText' && !item.value.trim()) || (item.action!=='click' && item.value.length>2000))) return null;
-  return fields.map(({action,selector,value})=>({action,selector:selector.trim(),...(action==='click'?{}:{value})}));
+  if(!Array.isArray(fields) || fields.length<1 || fields.length>24) return null;
+  const steps=[];
+  for(const item of fields) {
+    if(!item || !actions.has(item.action) || typeof item.selector!=='string' || !item.selector.trim() ||
+      item.selector.length>512 || /[\x00-\x1f]/.test(item.selector)) return null;
+    const selector=item.selector.trim();
+    if(item.action==='click') {steps.push({action:item.action,selector}); continue;}
+    if(item.action==='assertCount') {
+      const count=parseExpectedCount(item.value);
+      if(count===null) return null;
+      steps.push({action:item.action,selector,value:count});
+      continue;
+    }
+    if(typeof item.value!=='string' || item.value.length>2000 || (item.action==='assertText' && !item.value.trim())) return null;
+    steps.push({action:item.action,selector,value:item.value});
+  }
+  return steps;
 }
 
 export function mergeVerifications(...groups) {

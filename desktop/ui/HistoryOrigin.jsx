@@ -77,7 +77,7 @@ export function sourceValue(hit,record,anchor) {
     if(value==null || !Object.hasOwn(value,key))return null;
     value=value[key];
   }
-  return typeof value==='string'?value:null;
+  return typeof value==='string'?value:Number.isSafeInteger(value)?String(value):null;
 }
 export function Origin({hit,record,anchor,as:Tag='span'}) {
   const target=useRef(null),mark=useRef(null);

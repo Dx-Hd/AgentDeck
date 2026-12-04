@@ -1,11 +1,11 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,timeText} from './components.jsx';
-import {failedTestSelection,localVerificationUrl,mergeVerifications,verificationDuration,verificationSteps} from './verification-view.mjs';
+import {failedTestSelection,localVerificationUrl,mergeVerifications,parseExpectedCount,verificationDuration,verificationSteps} from './verification-view.mjs';
 import {Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import VerificationLog from './VerificationLog.jsx';
 import './verification.css';
 
-const actionNames={fill:'填写',click:'点击',assertText:'断言文字'};
+const actionNames={fill:'填写',click:'点击',assertText:'断言文字',assertCount:'断言数量'};
 const statusNames={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
 const continuationNames={pending:'验证通过后继续审查',resumed:'已接回原审查',skipped:'未接回原审查'};
 const serverNames={running:'运行中',starting:'启动中',stopping:'停止中',stopped:'已停止',failed:'启动失败',idle:'未启动'};
@@ -104,14 +104,21 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continu
       {record.error && <p className="inline-error">{key==='error'?origin:record.error}</p>}
       {record.reviewContinuation?.error && <p className="verify-note">{record.reviewContinuation.error}</p>}
       {rows.length>0 && <ol className="verify-result-list">{rows.map(({step,result},index)=>{
+        const action=result?.action || step.action;
         const duration=verificationDuration(result?.durationMs ?? result?.elapsedMs ?? (result?.finishedAt-result?.startedAt));
         const state=result?.state || (running?'waiting':'skipped');
+        const expectedCount=action==='assertCount'?(parseExpectedCount(step.value) ?? parseExpectedCount(result?.expectedCount)):null;
+        const actualCount=action==='assertCount'?parseExpectedCount(result?.actualCount):null;
         return <li key={index} data-testid={'verification-result-'+record.id+'-'+index}>
-          <div><strong>{index+1}. {actionNames[result?.action || step.action] || '操作'}</strong><span className={'verify-state '+state}>{state==='waiting'?'等待':statusNames[state] || state}</span>{duration && <small>{duration}</small>}</div>
+          <div><strong>{index+1}. {actionNames[action] || '操作'}</strong><span className={'verify-state '+state}>{state==='waiting'?'等待':statusNames[state] || state}</span>{duration && <small>{duration}</small>}</div>
           <code>{number===index && part==='selector'?origin:result?.selector || step.selector}</code>
-          {(step.action==='assertText' || number===index && part==='value') && <p>预期文字 <span>{number===index && part==='value'?origin:step.value}</span></p>}
+          {(step.action==='assertText' || number===index && part==='value' && action!=='assertCount') && <p>预期文字 <span>{number===index && part==='value'?origin:step.value}</span></p>}
+          {action==='assertCount' && (expectedCount!==null || actualCount!==null) && <p>
+            {expectedCount!==null && <>期望数量 <span>{number===index && (part==='value' || part==='expectedCount')?origin:String(expectedCount)}</span></>}
+            {actualCount!==null && <>{expectedCount!==null?' · ':''}实际数量 <span>{number===index && part==='actualCount'?origin:String(actualCount)}</span></>}
+          </p>}
           {result?.detail && <p>{number===index && part==='detail'?origin:result.detail}</p>}
-          {number===index && !['selector','value','detail'].includes(part) && origin}
+          {number===index && !['selector','value','expectedCount','actualCount','detail'].includes(part) && origin}
         </li>;
       })}</ol>}
       {record.log && <VerificationLog id={record.id} log={record.log} active={visible && liveLog} visible={visible}
@@ -134,28 +141,35 @@ function ScriptChoice({scripts,selected,onChange,id,label}) {
 
 function BrowserSteps({fields,onChange}) {
   const group=useRef(null);
-  const edit=(key,patch)=>onChange(fields.map(item=>item.key===key?{...item,...patch}:item));
+  const edit=(key,patch)=>onChange(current=>current.map(item=>item.key===key?{...item,...patch}:item));
   function move(index,direction) {
-    const next=[...fields],target=index+direction;
-    [next[index],next[target]]=[next[target],next[index]];
-    onChange(next);
+    const target=index+direction;
+    onChange(current=>{
+      const next=[...current];
+      [next[index],next[target]]=[next[target],next[index]];
+      return next;
+    });
     requestAnimationFrame(()=>group.current?.querySelector('[data-testid="verification-step-action-'+target+'"]')?.focus({preventScroll:true}));
   }
   function add() {
-    onChange([...fields,newStep()]);
+    onChange(current=>[...current,newStep()]);
     requestAnimationFrame(()=>group.current?.querySelector('[data-testid="verification-step-action-'+fields.length+'"]')?.focus());
   }
   return <div ref={group}><ol className="verify-step-list">{fields.map((step,i)=><li key={step.key}>
     <div className="verify-step-head"><span>步骤 {i+1}</span><div>
       <button type="button" disabled={!i} onClick={()=>move(i,-1)} data-testid={'verification-step-up-'+i} aria-label={'上移步骤 '+(i+1)} title="上移">↑</button>
       <button type="button" disabled={i===fields.length-1} onClick={()=>move(i,1)} data-testid={'verification-step-down-'+i} aria-label={'下移步骤 '+(i+1)} title="下移">↓</button>
-      <button type="button" disabled={fields.length===1} onClick={()=>onChange(fields.filter(item=>item.key!==step.key))} data-testid={'verification-step-remove-'+i} aria-label={'移除步骤 '+(i+1)} title="移除"><Icon name="close" size={12}/></button>
+      <button type="button" disabled={fields.length===1} onClick={()=>onChange(current=>current.filter(item=>item.key!==step.key))} data-testid={'verification-step-remove-'+i} aria-label={'移除步骤 '+(i+1)} title="移除"><Icon name="close" size={12}/></button>
     </div></div>
     <div className="verify-step-target"><label className="field">操作<select data-testid={'verification-step-action-'+i} value={step.action} onChange={e=>edit(step.key,{action:e.target.value})}>
       {Object.entries(actionNames).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
-      <label className="field">CSS 选择器<input data-testid={'verification-step-selector-'+i} maxLength={512} value={step.selector} placeholder={step.action==='fill'?'例如，#search':step.action==='click'?'例如，button[type="submit"]':'例如，#result'} onChange={e=>edit(step.key,{selector:e.target.value})}/></label>
+      <label className="field">CSS 选择器<input data-testid={'verification-step-selector-'+i} maxLength={512} value={step.selector} placeholder={step.action==='fill'?'例如，#search':step.action==='click'?'例如，button[type="submit"]':step.action==='assertCount'?'例如，.result-item':'例如，#result'} onChange={e=>edit(step.key,{selector:e.target.value})}/></label>
     </div>
-    {step.action!=='click' && <label className="field">{step.action==='fill'?'填写内容':'必须包含的文字'}<textarea data-testid={'verification-step-value-'+i} rows={2} maxLength={2000} value={step.value}
+    {step.action==='assertCount' ? <label className="field">期望数量<input type="text" inputMode="numeric" data-testid={'verification-step-value-'+i} maxLength={24} value={step.value ?? ''}
+      placeholder="例如，0" onChange={e=>edit(step.key,{value:e.target.value})}/>
+      <small className="verify-note" data-testid={'verification-step-count-hint-'+i}>统计所有匹配元素，包括隐藏元素。</small>
+      {String(step.value ?? '').trim()!=='' && parseExpectedCount(step.value)===null && <span className="inline-error">请输入非负安全整数（如 0、1、3）。</span>}
+    </label> : step.action!=='click' && <label className="field">{step.action==='fill'?'填写内容':'必须包含的文字'}<textarea data-testid={'verification-step-value-'+i} rows={2} maxLength={2000} value={step.value ?? ''}
       placeholder={step.action==='fill'?'可留空以清除输入':'输入页面元素应包含的原文'} onChange={e=>edit(step.key,{value:e.target.value})}/></label>}
   </li>)}</ol><button type="button" className="project-text-action" data-testid="verification-add-step" disabled={fields.length>=24} onClick={add}><Icon name="plus" size={13}/>添加步骤</button></div>;
 }
@@ -200,7 +214,7 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
   const plan=useMemo(()=>verificationSteps(draft.steps),[draft.steps]);
   const expected=(items,choice,defaultId)=>items?.find(item=>item.id===choice) || items?.find(item=>item.id===defaultId) || items?.[0];
   const dev=expected(info?.servers,draft.serverScript),test=expected(info?.tests,draft.testScript,info?.defaultTest);
-  const update=(key,value)=>onDraft({...draft,[key]:value});
+  const update=(key,value)=>onDraft(current=>({...current,[key]:typeof value==='function'?value(current[key]):value}));
   const selectingTest=Boolean(testRequest && handledTestRequest!==testRequest);
   useEffect(()=>{
     if(!visible || !selectingTest || (canRun && state?.testRequest!==testRequest)) return;
@@ -325,7 +339,10 @@ export default function VerificationPane({project,thread,runId,request,visible,a
       {run && <label className="project-select">记录到任务轮次<select data-testid="verification-run" value={run.id} onChange={event=>setChoice(event.target.value)}>
         {runs.map((item,i)=><option value={item.id} key={item.id}>{i+1} · {item.prompt || '任务'}</option>)}</select></label>}
       <VerificationWorkspace key={key} project={project} threadId={thread?.id || ''} run={run} request={request} reviewContinuation={reviewContinuation} visible={visible} api={api} draft={drafts[key] || emptyDraft}
-        onDraft={draft=>setDrafts(old=>({...old,[key]:draft}))}/>
+        onDraft={next=>setDrafts(old=>{
+          const current=old[key] || emptyDraft;
+          return {...old,[key]:typeof next==='function'?next(current):next};
+        })}/>
     </>}
   </div>;
 }

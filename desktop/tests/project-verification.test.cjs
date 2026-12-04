@@ -10,7 +10,8 @@ const {Store}=require('../core/store.cjs');
 const {Engine}=require('../core/engine.cjs');
 const {ProjectVerification,requiredTestError,settleRequiredTest}=require('../core/project-verification.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
-const {checkedBrowser,localUrl}=require('../core/local-browser.cjs');
+const {LocalBrowser,checkedBrowser,localUrl,parseExpectedCount}=require('../core/local-browser.cjs');
+const {searchContent}=require('../core/history-search-content.cjs');
 const {unresolvedVerifications}=require('../core/verification-results.cjs');
 const {preReviewTestStatus}=require('../core/automation-recovery.cjs');
 
@@ -440,4 +441,262 @@ test('runPreReviewTest treats custom review steps (kind=review, access=read) ide
   const r2=await work.runPreReviewTest(thread,run,undefined,[customReview]);
   assert.notEqual(r2.id,r1.id);
   assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,2);
+});
+
+test('assertCount validation stays consistent between backend and frontend and rejects invalid counts without defaulting to zero',async()=>{
+  const {verificationSteps}=await import('../ui/verification-view.mjs');
+  for(const [raw,expected] of [
+    [0,0],['0',0],[' 0 ',0],[1,1],['1',1],[3,3],['3',3],
+    [Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER],[String(Number.MAX_SAFE_INTEGER),Number.MAX_SAFE_INTEGER],
+  ]) {
+    assert.equal(parseExpectedCount(raw),expected);
+    assert.deepEqual(
+      checkedBrowser({url:'http://localhost:5173/',steps:[{action:'assertCount',selector:' .card ',value:raw}]}),
+      {url:'http://localhost:5173/',steps:[{action:'assertCount',selector:'.card',value:expected}]},
+    );
+    assert.deepEqual(
+      verificationSteps([{action:'assertCount',selector:' .card ',value:raw}]),
+      [{action:'assertCount',selector:'.card',value:expected}],
+    );
+  }
+  for(const invalid of [
+    '','   ',null,undefined,false,true,[],{},-1,'-1','-0',1.5,'1.5','1.0','0.0',
+    NaN,Infinity,-Infinity,'abc','1e2','0x1','+1',Number.MAX_SAFE_INTEGER+1,'9007199254740992',
+  ]) {
+    assert.equal(parseExpectedCount(invalid),null,'expected null for '+String(invalid));
+    assert.throws(
+      ()=>checkedBrowser({url:'http://localhost:5173/',steps:[{action:'assertCount',selector:'.card',value:invalid}]}),
+      /非负安全整数/,
+      'backend should reject '+String(invalid),
+    );
+    assert.equal(
+      verificationSteps([{action:'assertCount',selector:'.card',value:invalid}]),
+      null,
+      'frontend should reject '+String(invalid),
+    );
+  }
+  assert.deepEqual(
+    verificationSteps([{action:'fill',selector:'#q',value:''},{action:'click',selector:'#go'},{action:'assertText',selector:'#msg',value:'空结果'}]),
+    [{action:'fill',selector:'#q',value:''},{action:'click',selector:'#go'},{action:'assertText',selector:'#msg',value:'空结果'}],
+  );
+  assert.equal(verificationSteps([{action:'assertText',selector:'#msg',value:'   '}]),null);
+  assert.throws(()=>checkedBrowser({url:'https://example.com/',steps:[{action:'assertCount',selector:'.card',value:0}]}));
+});
+
+test('LocalBrowser assertCount matches 0/1/multiple elements including hidden nodes, waits on mismatch, fails fast on invalid selector, and preserves old action boundaries',async()=>{
+  const node=(opts={})=>({
+    checkVisibility:()=>opts.visible!==false,
+    innerText:opts.text ?? '',
+    textContent:opts.text ?? '',
+    matches:selector=>{
+      if(selector===':disabled') return Boolean(opts.disabled);
+      if(selector.startsWith('textarea,input')) return Boolean(opts.editable);
+      return false;
+    },
+    getAttribute:name=>name==='aria-disabled' && opts.ariaDisabled?'true':null,
+    readOnly:Boolean(opts.readOnly),
+    value:opts.value ?? '',
+    focus(){},
+    select(){},
+    scrollIntoView(){},
+    getBoundingClientRect:()=>({left:10,top:10,right:90,bottom:40,width:80,height:30}),
+    contains:target=>target===this,
+  });
+  function createHarness(queryFor,onResult) {
+    let loadedUrl='about:blank';
+    class FakeBrowserWindow {
+      constructor() {
+        this.destroyed=false;
+        this.listeners=new Map();
+        const session={
+          webRequest:{onBeforeRequest(){}},
+          setPermissionRequestHandler(){},
+          setPermissionCheckHandler(){},
+          on(){},
+          async setProxy(){},
+        };
+        this.webContents={
+          session,
+          setWindowOpenHandler(){},
+          on(){},
+          debugger:{
+            attached:false,
+            attach(){this.attached=true;},
+            isAttached(){return this.attached;},
+            async sendCommand(){return {};},
+          },
+          getURL:()=>loadedUrl,
+          getTitle:()=>'Test Page',
+          async capturePage(){return {isEmpty:()=>true};},
+          executeJavaScriptInIsolatedWorld:async(_world,[{code}])=>{
+            if(code.includes('requestAnimationFrame')) return undefined;
+            const fakeDoc={
+              activeElement:null,
+              querySelectorAll:selector=>queryFor(selector),
+              querySelector:selector=>queryFor(selector)[0] ?? null,
+              elementFromPoint:()=>null,
+              execCommand:()=>true,
+            };
+            const fakeWin={addEventListener(){}};
+            const result=new Function('document','window','innerWidth','innerHeight','return ('+code+')')(fakeDoc,fakeWin,1100,740);
+            onResult?.(result);
+            return result;
+          },
+        };
+      }
+      removeMenu(){}
+      once(event,fn){this.listeners.set(event,fn);}
+      isDestroyed(){return this.destroyed;}
+      destroy(){
+        this.destroyed=true;
+        this.listeners.get('closed')?.();
+      }
+      async loadURL(url){loadedUrl=url;}
+    }
+    return new LocalBrowser(FakeBrowserWindow);
+  }
+
+  // 1. 0, 1 (hidden), and multiple (visible + hidden) matches all pass
+  const visibleNode=node({visible:true,text:'hello'});
+  const hiddenNode=node({visible:false,text:'secret'});
+  const browserPass=createHarness(selector=>{
+    if(selector==='.empty') return [];
+    if(selector==='.hidden-one') return [hiddenNode];
+    if(selector==='.cards') return [visibleNode,hiddenNode,hiddenNode];
+    return [];
+  });
+  const passed=await browserPass.run({
+    url:'http://localhost:5173/',
+    steps:[
+      {action:'assertCount',selector:'.empty',value:0},
+      {action:'assertCount',selector:'.hidden-one',value:1},
+      {action:'assertCount',selector:'.cards',value:3},
+    ],
+  },new AbortController().signal);
+  assert.equal(passed.state,'passed');
+  assert.equal(passed.results.length,3);
+  assert.deepEqual(passed.results.map(r=>[r.action,r.selector,r.state,r.expectedCount,r.actualCount]),[
+    ['assertCount','.empty','passed',0,0],
+    ['assertCount','.hidden-one','passed',1,1],
+    ['assertCount','.cards','passed',3,3],
+  ]);
+
+  // 2. Dynamic convergence waits until count matches 0
+  let polls=0;
+  const browserWaitPass=createHarness(()=>++polls<3?[visibleNode,hiddenNode]:[]);
+  const converged=await browserWaitPass.run({
+    url:'http://127.0.0.1:5173/',
+    steps:[{action:'assertCount',selector:'.loading',value:0}],
+  },new AbortController().signal);
+  assert.equal(converged.state,'passed');
+  assert.equal(polls,3);
+  assert.equal(converged.results[0].expectedCount,0);
+  assert.equal(converged.results[0].actualCount,0);
+
+  // 3. Invalid CSS selector fails immediately without waiting 5s
+  const browserInvalid=createHarness(()=>{throw new SyntaxError('invalid selector');});
+  const invalidReport=await browserInvalid.run({
+    url:'http://localhost:5173/',
+    steps:[{action:'assertCount',selector:'???',value:0}],
+  },new AbortController().signal);
+  assert.equal(invalidReport.state,'failed');
+  assert.match(invalidReport.error,/CSS 选择器格式无效/);
+  assert.equal(invalidReport.results[0].expectedCount,0);
+  assert.equal(invalidReport.results[0].actualCount,undefined);
+  assert.ok(invalidReport.results[0].finishedAt-invalidReport.results[0].startedAt<1000);
+
+  // 4. Mismatch waits and fails recording both expected and actual counts
+  const browserMismatch=createHarness(()=>[visibleNode,hiddenNode]);
+  const mismatch=await browserMismatch.run({
+    url:'http://localhost:5173/',
+    steps:[{action:'assertCount',selector:'.cards',value:0}],
+  },new AbortController().signal);
+  assert.equal(mismatch.state,'failed');
+  assert.match(mismatch.error,/期望 0.*实际 2/);
+  assert.equal(mismatch.results[0].state,'failed');
+  assert.equal(mismatch.results[0].expectedCount,0);
+  assert.equal(mismatch.results[0].actualCount,2);
+  assert.match(mismatch.results[0].detail,/期望 0.*实际 2/);
+
+  // 5. Old action boundaries remain intact (visibility, unique match, disabled, non-editable)
+  const seenWaits=[];
+  const browserBoundaries=createHarness(selector=>{
+    if(selector==='.hidden-text') return [hiddenNode];
+    if(selector==='.dup') return [visibleNode,visibleNode];
+    if(selector==='.disabled-btn') return [node({visible:true,disabled:true})];
+    if(selector==='.readonly-div') return [node({visible:true,editable:false})];
+    return [];
+  },result=>{if(result?.wait) seenWaits.push(result.wait);});
+
+  const nonEditable=await browserBoundaries.run({
+    url:'http://localhost:5173/',
+    steps:[{action:'fill',selector:'.readonly-div',value:'abc'}],
+  },new AbortController().signal);
+  assert.equal(nonEditable.state,'failed');
+  assert.match(nonEditable.error,/无法填写普通文字/);
+
+  for(const [step,expectedWait] of [
+    [{action:'assertText',selector:'.hidden-text',value:'secret'},'元素当前不可见。'],
+    [{action:'assertText',selector:'.dup',value:'hello'},'选择器匹配了多个元素。'],
+    [{action:'click',selector:'.disabled-btn'},'元素已禁用。'],
+  ]) {
+    seenWaits.length=0;
+    const ac=new AbortController();
+    setTimeout(()=>ac.abort(),180);
+    const outcome=await browserBoundaries.run({url:'http://localhost:5173/',steps:[step]},ac.signal);
+    assert.equal(outcome.state,'interrupted');
+    assert.ok(seenWaits.includes(expectedWait),'expected wait reason '+expectedWait);
+  }
+});
+
+test('ProjectVerification persists assertCount steps and results (including 0) and indexes them in history search',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'ad-assert-count-persist-'));
+  const db=path.join(folder,'workspace.sqlite'),ref={threadId:'t1',runId:'r1'};
+  let engine=new Engine(new Store(db),{});
+  t.after(async()=>{
+    if(engine.store.db.isOpen) engine.store.close();
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:4,retryDelay:40});
+  });
+  engine.store.save({id:'t1',project:folder,title:'数量断言持久化',createdAt:1,updatedAt:1,runs:[{id:'r1',state:'completed',steps:[]}]});
+  const commands={catalog:async()=>({tests:[],servers:[]}),serverState:()=>({state:'stopped'}),close:async()=>{}};
+  let runIndex=0;
+  const browser={
+    run:async record=>{
+      runIndex++;
+      const step=record.steps[0];
+      if(runIndex===1) {
+        return {state:'passed',url:record.url,results:[{action:'assertCount',selector:step.selector,expectedCount:step.value,actualCount:0,state:'passed',detail:'期望 0 个，实际 0 个。',startedAt:10,finishedAt:15}]};
+      }
+      return {state:'failed',url:record.url,error:'匹配元素数量与预期不符（期望 0，实际 2）。',results:[{action:'assertCount',selector:step.selector,expectedCount:step.value,actualCount:2,state:'failed',detail:'匹配元素数量与预期不符（期望 0，实际 2）。',startedAt:20,finishedAt:5020}]};
+    },
+    close(){},
+  };
+  let verification=new ProjectVerification({engine,commands,browser,dataDir:folder});
+  const passRecord=await verification.run({...ref,kind:'browser',url:'http://localhost:5173/',steps:[{action:'assertCount',selector:'.empty-list',value:'0'}]});
+  const failRecord=await verification.run({...ref,kind:'browser',url:'http://localhost:5173/',steps:[{action:'assertCount',selector:'.result-item',value:0}]});
+  assert.deepEqual(passRecord.steps,[{action:'assertCount',selector:'.empty-list',value:0}]);
+  assert.deepEqual(failRecord.steps,[{action:'assertCount',selector:'.result-item',value:0}]);
+  await verification.close();await engine.stop();engine.store.close();
+
+  engine=new Engine(new Store(db),{});
+  const reloaded=engine.store.threads.get('t1');
+  const [savedPass,savedFail]=reloaded.runs[0].verifications;
+  assert.deepEqual(savedPass.steps,[{action:'assertCount',selector:'.empty-list',value:0}]);
+  assert.equal(savedPass.results[0].expectedCount,0);
+  assert.equal(savedPass.results[0].actualCount,0);
+  assert.deepEqual(savedFail.steps,[{action:'assertCount',selector:'.result-item',value:0}]);
+  assert.equal(savedFail.results[0].expectedCount,0);
+  assert.equal(savedFail.results[0].actualCount,2);
+
+  const entries=searchContent(reloaded);
+  const hasEntry=(recordId,tail,value)=>entries.some(entry=>
+    entry.location.scope==='verification' && entry.location.recordId===recordId &&
+    JSON.stringify(entry.location.valuePath.slice(-tail.length))===JSON.stringify(tail) && entry.value===value);
+  assert.ok(hasEntry(savedPass.id,['results',0,'selector'],'.empty-list'));
+  assert.ok(hasEntry(savedPass.id,['steps',0,'value'],'0'));
+  assert.ok(hasEntry(savedPass.id,['results',0,'actualCount'],'0'));
+  assert.ok(hasEntry(savedPass.id,['results',0,'detail'],'期望 0 个，实际 0 个。'));
+  assert.ok(hasEntry(savedFail.id,['results',0,'selector'],'.result-item'));
+  assert.ok(hasEntry(savedFail.id,['steps',0,'value'],'0'));
+  assert.ok(hasEntry(savedFail.id,['results',0,'actualCount'],'2'));
 });

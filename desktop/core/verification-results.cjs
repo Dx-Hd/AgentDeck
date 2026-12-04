@@ -81,5 +81,16 @@ function verificationLabel(record) {
   return detail?kind+'（'+detail+'）':kind;
 }
 
+function parseExpectedCount(raw) {
+  if(typeof raw==='number') return Number.isSafeInteger(raw) && raw>=0 ? (raw===0?0:raw) : null;
+  if(typeof raw==='string') {
+    const text=raw.trim();
+    if(!/^\d+$/.test(text)) return null;
+    const count=Number(text);
+    return Number.isSafeInteger(count) && count>=0 ? count : null;
+  }
+  return null;
+}
+
 module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,
-  preReviewTestLabels,originalReviewLabels,originalReviewTarget,legacyNpmScriptId};
+  preReviewTestLabels,originalReviewLabels,originalReviewTarget,legacyNpmScriptId,parseExpectedCount};

@@ -1,6 +1,7 @@
 'use strict';
 
 const {attemptDisplayError,summaryRecoveryVisibleErrors}=require('./summary-recovery-view.cjs');
+const {parseExpectedCount}=require('./verification-results.cjs');
 const array=value=>Array.isArray(value)?value:[];
 const receiptId=(record,index)=>String((record?.id || record?.checkedAt) ?? 'index:'+index);
 
@@ -83,9 +84,20 @@ function searchContent(thread) {
       fields('error',loc,record,b,'error','evidenceError');
       const results=array(record.results),plan=array(record.steps);
       for(let j=0;j<Math.max(plan.length,results.length);j++) {
+        const action=results[j]?.action || plan[j]?.action;
         if(results[j]?.selector) fields('verification',loc,results[j],[...b,'results',j],'selector');
         else fields('verification',loc,plan[j],[...b,'steps',j],'selector');
         if(plan[j]?.action==='assertText') fields('verification',loc,plan[j],[...b,'steps',j],'value');
+        else if(action==='assertCount') {
+          const expected=parseExpectedCount(plan[j]?.value);
+          if(expected!==null) add('verification',loc,[...b,'steps',j,'value'],String(expected));
+          else if(Number.isSafeInteger(results[j]?.expectedCount) && results[j].expectedCount>=0) {
+            add('verification',loc,[...b,'results',j,'expectedCount'],String(results[j].expectedCount));
+          }
+          if(Number.isSafeInteger(results[j]?.actualCount) && results[j].actualCount>=0) {
+            add('verification',loc,[...b,'results',j,'actualCount'],String(results[j].actualCount));
+          }
+        }
         fields('verification',loc,results[j],[...b,'results',j],'detail');
       }
     }
