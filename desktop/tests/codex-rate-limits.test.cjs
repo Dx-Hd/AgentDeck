@@ -77,11 +77,12 @@ test('Codex account quota uses the selected app-server and only returns display 
       const rule = await rules.save({name:'小数额度',project:options.cwd,roleId:'reviewer',text:'检查额度边界。',
         schedule:{type:'manual'},codexReservePercent:0.2});
       ruleId = rule.id;
-      reply = {result:{rateLimits:{primary:{usedPercent:99.8},secondary:{usedPercent:20}}}};
+      reply = {result:{rateLimits:{primary:{usedPercent:99.8,windowDurationMins:300,resetsAt:1900000000},secondary:{usedPercent:20}}}};
       assert.equal(await rules.run(rule.id),null);
       assert.equal(dispatches,0);
       assert.equal(rules.get(rule.id).history[0].state,'skipped');
       assert.match(rules.get(rule.id).history[0].error,/最低剩余额度 0\.2%，保留 0\.2%/);
+      assert.match(rules.get(rule.id).history[0].error,/主窗口（5 小时）剩余 0\.2%，检查时账户报告重置于/);
       assert.equal(closed,true);
 
       reply = {result:{rateLimits:{primary:{usedPercent:99.79999999999998}}}};
@@ -105,7 +106,7 @@ test('Codex account quota uses the selected app-server and only returns display 
       assert.equal(dispatches,2);
 
       await rules.save({...rule,codexReservePercent:100});
-      reply = {result:{rateLimits:{primary:{usedPercent:0.000000000001}}}};
+      reply = {result:{rateLimits:{primary:{usedPercent:0.000000000001,resetsAt:1}}}};
       assert.equal(await rules.run(rule.id),null);
       assert.equal(dispatches,2);
       assert.equal(closed,true);
@@ -113,11 +114,17 @@ test('Codex account quota uses the selected app-server and only returns display 
 
     const reopened = new Store(dbFile);
     try {
-      const [nearFull, nearReserve] = new Automations({store:reopened}).get(ruleId).history;
+      const automations = new Automations({store:reopened});
+      const history = automations.get(ruleId).history;
+      const [nearFull, nearReserve] = history;
+      const exact = history.at(-1);
       assert.equal(nearReserve.state,'skipped');
-      assert.equal(nearReserve.error,'Codex 最低剩余额度 40.00000000001%，保留 40.00000000002%，本次已跳过。');
+      assert.equal(nearReserve.error,'Codex 最低剩余额度 40.00000000001%，保留 40.00000000002%，本次已跳过。次窗口剩余 40.00000000001%。');
       assert.equal(nearFull.state,'skipped');
-      assert.equal(nearFull.error,'Codex 最低剩余额度 99.999999999999%，保留 100%，本次已跳过。');
+      assert.equal(nearFull.error,'Codex 最低剩余额度 99.999999999999%，保留 100%，本次已跳过。主窗口剩余 99.999999999999%。');
+      assert.deepEqual(exact.codexQuota.windows,[{kind:'primary',windowDurationMins:300,resetsAt:1900000000,remainingPercentText:'0.2'}]);
+      assert.equal(automations.present(automations.get(ruleId)).history.at(-1).error,exact.error);
+      assert.ok(automations.readOverview({category:'skipped'}).entries.some(entry=>entry.error===exact.error));
     } finally {reopened.close();}
   });
 

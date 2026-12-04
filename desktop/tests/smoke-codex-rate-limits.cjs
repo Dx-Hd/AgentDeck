@@ -63,6 +63,8 @@ providers.createProviders = store => {
   };
 };
 dialog.showOpenDialog = async () => ({canceled:false, filePaths:[next]});
+const summaryFile = path.join(profile, 'quota-summary.md');
+dialog.showSaveDialog = async () => ({canceled:false, filePath:summaryFile});
 app.on('browser-window-created', (_event, window) => {window.show = () => {};});
 require(path.join(bundle, 'desktop/main.cjs'));
 
@@ -193,18 +195,38 @@ async function verify() {
   assert.equal(rule.codexReservePercent, 100);
   assert.equal(requests.length, 6);
   const run = 'automation-run-'+rule.id;
-  await click(run);
-  const ruleRead = await wait('规则读取额度', () => requests[6]);
-  assert.equal(ruleRead.binary, next);
-  ruleRead.response.resolve({rateLimits:{primary:{usedPercent:12},secondary:{usedPercent:22}}});
-  const skipped = await wait('规则实际运行历史', async () => (await snapshot()).automations.rules[0].history.find(entry => entry.state === 'skipped'));
-  assert.equal(skipped.trigger, 'manual');
-  assert.equal(skipped.runId, '');
   const history = 'automation-history-'+rule.id;
-  assert.match(await wait('历史显示额度原因', async () => {
-    const value = await read(history, 'textContent');
-    return value?.includes('保留 100%') && value;
-  }), /已跳过.*最低剩余额度 78%，保留 100%/);
+  const ruleHistory = async id => (await snapshot()).automations.rules.find(item => item.id === id)?.history[0];
+  const firstReset = Math.floor(Date.now()/1000)+3600;
+  const secondReset = firstReset+86400;
+  const formatReset = new Intl.DateTimeFormat('zh-CN', {
+    year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+  });
+  const reset = seconds => `，检查时账户报告重置于 ${formatReset.format(seconds*1000)}（本机时间）`;
+  const reason = (remaining, reserve, details) => `Codex 最低剩余额度 ${remaining}%，保留 ${reserve}%，本次已跳过。${details}。`;
+  const cases = [
+    [{primary:{usedPercent:22,windowDurationMins:300,resetsAt:firstReset}}, reason(78,100,`主窗口（5 小时）剩余 78%${reset(firstReset)}`)],
+    [{secondary:{usedPercent:30,windowDurationMins:10080}}, reason(70,100,'次窗口（7 天）剩余 70%')],
+    [{primary:{usedPercent:40,windowDurationMins:300,resetsAt:firstReset},secondary:{usedPercent:45,windowDurationMins:10080,resetsAt:secondReset}},
+      reason(55,100,`主窗口（5 小时）剩余 60%${reset(firstReset)}。次窗口（7 天）剩余 55%${reset(secondReset)}`)],
+    [{primary:{usedPercent:18,resetsAt:1}}, reason(82,100,'主窗口剩余 82%')],
+  ];
+  const initialSkips = [];
+  for (const [rateLimits, expected] of cases) {
+    await wait('规则可运行', async () => (await read(run, 'disabled')) === false);
+    const index = requests.length;
+    await click(run);
+    const ruleRead = await wait('规则读取额度', () => requests[index]);
+    assert.equal(ruleRead.binary, next);
+    ruleRead.response.resolve({rateLimits});
+    const entry = await wait('规则保存本次跳过原因', async () => {
+      const current = await ruleHistory(rule.id);
+      return current?.state === 'skipped' && current.occurrence !== initialSkips.at(-1)?.occurrence && current;
+    });
+    assert.deepEqual([entry.trigger,entry.runId,entry.error], ['manual','',expected]);
+    await wait('规则历史显示本次说明', async () => (await read(history, 'textContent'))?.includes(expected));
+    initialSkips.push(entry);
+  }
   assert.equal((await snapshot()).threads.length, 0);
 
   win.showInactive();
@@ -223,10 +245,10 @@ async function verify() {
     await wait('规则详情已就绪', () => read('automation-run-'+saved.id, 'tagName'));
     return saved;
   };
-  const ruleHistory = async id => (await snapshot()).automations.rules.find(item => item.id === id)?.history[0];
+  const blockerIndex = requests.length;
   const blocker = await saveRule('占用项目槽位', '保持第一个规则的职位运行。');
   await click('automation-run-'+blocker.id);
-  const blockerRead = await wait('第一条规则预约额度', () => requests[7]);
+  const blockerRead = await wait('第一条规则预约额度', () => requests[blockerIndex]);
   assert.equal(blockerRead.binary, next);
   blockerRead.response.resolve({rateLimits:{primary:{usedPercent:20}}});
   await wait('第一条规则已派职位', () => modelCalls.length === 1);
@@ -234,20 +256,21 @@ async function verify() {
   const originalPrompt = '保留此规则的原任务输入。';
   const waiting = await saveRule('排队额度复查', originalPrompt);
   await click('automation-run-'+waiting.id);
-  const queuedRead = await wait('第二条规则预约额度', () => requests[8]);
+  const queuedRead = await wait('第二条规则预约额度', () => requests[blockerIndex+1]);
   assert.equal(queuedRead.binary, next);
-  queuedRead.response.resolve({rateLimits:{primary:{usedPercent:20}}});
+  queuedRead.response.resolve({rateLimits:{secondary:{usedPercent:20,windowDurationMins:10080,resetsAt:firstReset}}});
   const queued = await wait('第二条规则已有等待中的对话', async () => {
     const entry = await ruleHistory(waiting.id);
     return entry?.state === 'queued' && entry;
   });
-  assert.equal(requests.length, 9);
+  assert.equal(requests.length, blockerIndex+2);
   assert.equal(modelCalls.length, 1);
   releaseModel.resolve();
-  const recheck = await wait('项目槽位释放后重新读取额度', () => requests[9]);
+  const recheck = await wait('项目槽位释放后重新读取额度', () => requests[blockerIndex+2]);
   assert.equal(recheck.binary, next);
-  recheck.response.resolve({rateLimits:{primary:{usedPercent:5}, secondary:{usedPercent:40}}});
-  const queuedReason = 'Codex 最低剩余额度 60%，保留 60%，本次已跳过。';
+  recheck.response.resolve({rateLimits:{primary:{usedPercent:5,windowDurationMins:300},
+    secondary:{usedPercent:40,windowDurationMins:10080,resetsAt:secondReset}}});
+  const queuedReason = reason(60,60,`次窗口（7 天）剩余 60%${reset(secondReset)}`);
   const waitingHistory = 'automation-history-'+waiting.id;
   assert.match(await wait('规则历史显示排队后的跳过原因', async () => {
     const value = await read(waitingHistory, 'textContent');
@@ -258,6 +281,29 @@ async function verify() {
     ['skipped', queuedReason, queued.threadId, queued.runId]);
   assert.equal((await ruleHistory(blocker.id)).state, 'completed');
   assert.equal(modelCalls.length, 1);
+
+  await click('automation-overview-tab');
+  await wait('运行总览筛选器', () => read('automation-overview-project', 'tagName'));
+  await input('automation-overview-range', 'day');
+  await wait('可筛选本次运行的项目', () => dom(project => Array.from(document.querySelector('[data-testid="automation-overview-project"]').options)
+    .some(option => option.value === project), project));
+  await input('automation-overview-project', project);
+  await click('automation-overview-skipped');
+  const skips = [...initialSkips, afterQueue];
+  const overviewId = entry => entry.runId || `${rule.id}/${entry.occurrence}`;
+  const readOverviewReason = entry => dom(id => Array.from(document.querySelectorAll('.overview-list > li'))
+    .find(row => row.dataset.testid === id)?.querySelector('.overview-error')?.textContent, 'automation-entry-'+overviewId(entry));
+  for (const entry of skips) {
+    assert.equal(await wait('筛选后回看本次记录', () => readOverviewReason(entry)), entry.error);
+  }
+  await click('automation-overview-save-summary');
+  await wait('运行摘要保存成功', async () => (await read('automation-overview-summary-status','textContent')) === '运行摘要已保存。');
+  const summary = fs.readFileSync(summaryFile,'utf8').replace(/\\([^\r\n])/g,'$1');
+  for (const entry of skips) assert.ok(summary.includes(entry.error), entry.error);
+  await click('automation-entry-rule-'+overviewId(afterQueue));
+  await wait('总览返回规则重新显示原说明', async () => (await read(waitingHistory,'textContent'))?.includes(queuedReason));
+  assert.deepEqual([requests.length, modelCalls.length, (await snapshot()).threads.length], [blockerIndex+3,1,2]);
+
   await click('automation-open-'+queued.runId);
   const queuedRun = 'run-'+queued.runId;
   assert.match(await wait('原任务对话显示同一原因', async () => {
@@ -279,9 +325,9 @@ async function verify() {
 
   await wait('规则可再次运行', async () => (await read(run, 'disabled')) === false);
   await click(run);
-  const closingRule = await wait('再次读取额度', () => requests[10]);
+  const closingRule = await wait('再次读取额度', () => requests[blockerIndex+3]);
   await open();
-  const closing = await start(11);
+  const closing = await start(blockerIndex+4);
   win.close();
   assert.equal(win.isDestroyed(), false);
   assert.equal(closing.signal.aborted, true);
@@ -301,18 +347,23 @@ async function verify() {
       const saved = JSON.parse(db.prepare('SELECT body FROM settings WHERE key=?').get('automations.v1').body).find(item => item.id === rule.id);
       if (saved.pending) return false;
       assert.equal(saved.enabled, true);
-      assert.equal(saved.history.length, 2);
+      assert.equal(saved.history.length, initialSkips.length+1);
       assert.equal(saved.history[0].state, 'skipped');
       assert.match(saved.history[0].error, /读取已取消.*可重试/);
-      assert.equal(saved.history[1].occurrence, skipped.occurrence);
+      assert.deepEqual(saved.history.slice(1).map(entry => [entry.occurrence,entry.error]),
+        initialSkips.slice().reverse().map(entry => [entry.occurrence,entry.error]));
+      assert.deepEqual(saved.history.at(-1).codexQuota.windows,
+        [{kind:'primary',windowDurationMins:300,resetsAt:firstReset,remainingPercentText:'78'}]);
       assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 2);
       const archived = JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(queued.threadId).body).runs[0];
       assert.equal(archived.error, queuedReason);
+      assert.deepEqual(archived.codexQuota.windows,
+        [{kind:'secondary',windowDurationMins:10080,resetsAt:secondReset,remainingPercentText:'60'}]);
       return true;
     });
   } finally {db.close();}
   console.log('PASS Codex quota card: idle with the default project, manual and duplicate clicks, loading, window labels and reset, login error and retry, stale navigation and CLI responses, window close.');
-  console.log('PASS 自动化额度保留：预约发现到线时创建零任务；同项目排队后复查到 60% 时仅启动第一条，历史和原对话保留跳过原因，编辑器保留原输入；退出取消未完成的预约读取。');
+  console.log('PASS 自动化额度保留：预约跳过覆盖有效重置时间、缺失时间、两个触线窗口和已到期时间；同项目排队后按复查结果跳过；历史、总览筛选、导出和原对话保留本次说明；退出取消未完成的预约读取。');
 }
 
 verify().then(() => app.exit(0), error => {console.error(error.stack || error); app.exit(1);});

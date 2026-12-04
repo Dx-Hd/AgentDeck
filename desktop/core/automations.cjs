@@ -6,7 +6,7 @@ const {directory} = require('./workspace.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus} = require('./automation-recovery.cjs');
-const {codexQuotaSkipReason}=require('./codex-provider.cjs');
+const {checkCodexQuota}=require('./codex-provider.cjs');
 
 const setting = 'automations.v1';
 const minute = 60000;
@@ -267,18 +267,18 @@ class Automations {
     }
     return null;
   }
-  recordResult(id,occurrence,ids,error,state=ids?'queued':'failed') {
+  recordResult(id,occurrence,ids,result,state=ids?'queued':'failed') {
     const rule=this.get(id);
     if (rule.pending?.occurrence!==occurrence) return;
     const history=rule.history.map(entry=>entry.occurrence!==occurrence?entry:{...entry,state,
-      threadId:ids?.threadId || '',runId:ids?.runId || '',error:ids?'':message(error)});
+      threadId:ids?.threadId || '',runId:ids?.runId || '',error:'',...result});
     this.put({...rule,pending:null,history});
   }
   async quotaSkip(id,reserve) {
     const controller=new AbortController();
     this.quotaReads.set(id,controller);
     try {
-      return await codexQuotaSkipReason(this.readCodexQuota,controller.signal,reserve);
+      return await checkCodexQuota(this.readCodexQuota,controller.signal,reserve);
     } finally {
       this.quotaReads.delete(id);
     }
@@ -311,12 +311,15 @@ class Automations {
           if (reserve!=null) {
             ids=this.findReceipt(id,pending.occurrence);
             if (!ids) {
-              const quotaReason=this.dispatchBlock(id,pending.trigger) || await this.quotaSkip(id,reserve);
+              const blocked=this.dispatchBlock(id,pending.trigger);
+              const quota=blocked?null:await this.quotaSkip(id,reserve);
               ids=this.findReceipt(id,pending.occurrence);
-              const skip=quotaReason || this.dispatchBlock(id,pending.trigger);
-              if (!ids && skip) {
-                this.recordResult(id,pending.occurrence,null,skip,'skipped');
-                return null;
+              if (!ids) {
+                const skip=quota || {error:blocked || this.dispatchBlock(id,pending.trigger)};
+                if (skip.error) {
+                  this.recordResult(id,pending.occurrence,null,skip,'skipped');
+                  return null;
+                }
               }
             }
           }
@@ -324,7 +327,7 @@ class Automations {
           if (typeof ids?.threadId!=='string' || !ids.threadId || typeof ids?.runId!=='string' || !ids.runId) throw new Error('调度器没有返回任务记录。');
         } catch (error) {
           ids=this.findReceipt(id,pending.occurrence);
-          if (!ids) { this.recordResult(id,pending.occurrence,null,error); throw error; }
+          if (!ids) { this.recordResult(id,pending.occurrence,null,{error:message(error)}); throw error; }
         }
       }
       this.recordResult(id,pending.occurrence,ids);

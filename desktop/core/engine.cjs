@@ -27,7 +27,7 @@ const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-suppl
 const {settleRequiredTest,reviewContinuationError,resumedReviewVerification,automaticReviewStep,skipReviewOnClose}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
-const {codexQuotaSkipReason}=require('./codex-provider.cjs');
+const {checkCodexQuota}=require('./codex-provider.cjs');
 
 const live = state => state === 'running' || state === 'queued';
 const now = () => Date.now();
@@ -1056,11 +1056,11 @@ class Engine {
     const savedReviewReceipt=run.verifications?.find(record=>record?.savedReviewProof?.claimedAt &&
       run.steps.some(step=>step.state==='queued' && step.reviewVerificationId===record.id));
     if(run.awaitingQuotaRecheck) {
-      const reason=await codexQuotaSkipReason(this.readAutomationQuota,signal,run.source.codexReservePercent);
+      const quota=await checkCodexQuota(this.readAutomationQuota,signal,run.source.codexReservePercent);
       const cancelled=signal.aborted || this.closing;
-      if(cancelled || reason) {
+      if(cancelled || quota) {
         run.state=cancelled?'cancelled':'skipped';
-        run.error=cancelled?'已停止派活。':reason;
+        Object.assign(run,cancelled?{error:'已停止派活。'}:quota);
         for(const step of run.steps) if(live(step.state)) step.state=run.state;
         run.finishedAt=now();this.save(thread);
         return;

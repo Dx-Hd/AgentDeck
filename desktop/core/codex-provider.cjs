@@ -50,7 +50,7 @@ function compareReserve(usedPercent, reservePercent) {
   const places = Math.max(0, used.places, reserve.places);
   const scale = number => number.digits * 10n ** BigInt(places - number.places);
   const remaining = 100n * 10n ** BigInt(places) - scale(used);
-  return {aboveReserve: remaining > scale(reserve), minimumRemainingPercentText: decimalText(remaining, places)};
+  return {aboveReserve: remaining > scale(reserve), remainingPercentText: decimalText(remaining, places)};
 }
 
 function codexRateLimitsResult(result, reservePercent) {
@@ -58,6 +58,7 @@ function codexRateLimitsResult(result, reservePercent) {
   const snapshot = codex ?? result?.rateLimits;
   if (!snapshot || (snapshot.limitId != null && snapshot.limitId !== 'codex')) return null;
   const windows = [];
+  const triggeredWindows = [];
   let highestUsedPercent = 0;
   for (const kind of ['primary', 'secondary']) {
     const window = snapshot[kind];
@@ -66,13 +67,20 @@ function codexRateLimitsResult(result, reservePercent) {
     if (!Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100 ||
         (windowDurationMins != null && (!Number.isSafeInteger(windowDurationMins) || windowDurationMins <= 0)) ||
         (resetsAt != null && (!Number.isSafeInteger(resetsAt) || resetsAt < 0 || resetsAt > 8_640_000_000_000))) return null;
-    windows.push({kind, remainingPercent: 100 - usedPercent,
+    const details = {kind,
       ...(windowDurationMins != null ? {windowDurationMins} : {}),
-      ...(resetsAt != null ? {resetsAt} : {})});
+      ...(resetsAt != null ? {resetsAt} : {})};
+    windows.push({...details, remainingPercent: 100 - usedPercent});
+    if (reservePercent !== undefined) {
+      const {aboveReserve, remainingPercentText} = compareReserve(usedPercent, reservePercent);
+      if (!aboveReserve) triggeredWindows.push({...details, remainingPercentText});
+    }
     highestUsedPercent = Math.max(highestUsedPercent, usedPercent);
   }
   if (windows.length === 0) return null;
-  return {status: 'ready', windows, ...(reservePercent !== undefined ? compareReserve(highestUsedPercent, reservePercent) : {})};
+  if (reservePercent === undefined) return {status: 'ready', windows};
+  const {aboveReserve, remainingPercentText} = compareReserve(highestUsedPercent, reservePercent);
+  return {status: 'ready', windows, aboveReserve, minimumRemainingPercentText: remainingPercentText, triggeredWindows};
 }
 
 async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
@@ -99,7 +107,25 @@ async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
   }
 }
 
-async function codexQuotaSkipReason(read, signal, reserve) {
+const resetFormat = new Intl.DateTimeFormat('zh-CN', {
+  year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+});
+
+function describeQuotaWindow({kind, windowDurationMins, remainingPercentText, resetsAt}, checkedAt) {
+  const window = kind === 'primary' ? '主窗口' : '次窗口';
+  const minutes = windowDurationMins;
+  let duration = '';
+  if (minutes) {
+    if (minutes % 1440 === 0) duration = `${minutes / 1440} 天`;
+    else if (minutes % 60 === 0) duration = `${minutes / 60} 小时`;
+    else duration = `${minutes} 分钟`;
+  }
+  const resetTime = resetsAt * 1000;
+  const reset = resetTime > checkedAt ? `，检查时账户报告重置于 ${resetFormat.format(resetTime)}（本机时间）` : '';
+  return `${window}${duration ? `（${duration}）` : ''}剩余 ${remainingPercentText}%${reset}`;
+}
+
+async function checkCodexQuota(read, signal, reserve) {
   const reserveText=`${reserve}%`;
   try {
     const result=await read?.(signal,reserve);
@@ -107,17 +133,22 @@ async function codexQuotaSkipReason(read, signal, reserve) {
     if (!signal.aborted && result?.status==='ready' && typeof result.aboveReserve==='boolean' &&
         Array.isArray(windows) && windows.length &&
         windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
-      if (result.aboveReserve) return '';
+      if (result.aboveReserve) return null;
       const remaining=result.minimumRemainingPercentText;
       if (typeof remaining==='string' && remaining) {
-        return `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
+        const error = `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
+        if (!result.triggeredWindows?.length) return {error};
+        const checkedAt = Date.now();
+        const codexQuota = {checkedAt, reservePercent:reserve, windows:result.triggeredWindows};
+        const details = codexQuota.windows.map(window => describeQuotaWindow(window, checkedAt));
+        return {error:`${error}${details.join('。')}。`, codexQuota};
       }
     }
   } catch {
     // A failed quota read never authorizes delivery.
   }
-  if (signal.aborted) return `Codex 额度读取已取消（保留 ${reserveText}），可重试。`;
-  return `无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`;
+  if (signal.aborted) return {error:`Codex 额度读取已取消（保留 ${reserveText}），可重试。`};
+  return {error:`无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`};
 }
 
 function sessionOptions(role, project) {
@@ -472,4 +503,4 @@ async function compactCodex(options) {
   });
 }
 
-module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits, codexQuotaSkipReason };
+module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits, checkCodexQuota };
