@@ -62,6 +62,34 @@ function ReviewSessionRecovery({record,state,error,testId}) {
   </div>;
 }
 
+function SummarySessionRecovery({record,state,error,testId}) {
+  if(!record || typeof record!=='object' || Array.isArray(record)) return null;
+  const outcomes={
+    running:'正在尝试重开汇总会话',
+    completed:'已通过新会话完成汇总',
+    failed:'汇总会话自动恢复未完成',
+    cancelled:'已停止汇总会话自动恢复',
+    interrupted:'汇总会话自动恢复已中断',
+  };
+  const activeHost=state==='running' || state==='queued';
+  const resolvedState=record.state==='running'
+    ?(activeHost?'running':['failed','cancelled','interrupted'].includes(state)?state:'unknown')
+    :Object.hasOwn(outcomes,record.state)?record.state:'unknown';
+  const statusText=outcomes[resolvedState] || '汇总会话恢复状态待确认';
+  const norm=value=>typeof value==='string'?value.trim():'';
+  const hostError=norm(error);
+  const originalError=norm(record.error);
+  const recoveryError=norm(record.recoveryError);
+  const showOriginal=originalError && originalError!==hostError;
+  const showRecoveryError=resolvedState!=='completed' && recoveryError && recoveryError!==hostError && recoveryError!==originalError;
+  return <div className="detail-section" data-testid={testId}>
+    <label>汇总会话恢复</label>
+    <p>{statusText}</p>
+    {showOriginal && <p>触发原因：{originalError}</p>}
+    {showRecoveryError && <p>恢复错误：{recoveryError}</p>}
+  </div>;
+}
+
 function OriginalReviewContinuation({step,run,onInspect,onVerification,details=false,reveal=false}) {
   const record=step.originalReviewContinuation;
   const section=useRef(null);
@@ -102,6 +130,7 @@ function AttemptHistory({step,scope='',runId='',reveal=false}) {
       <span>{stateName(item.state)}{item.finishedAt?' · '+timeText(item.finishedAt):''}</span>
       {error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:error}</p>}
       <ReviewSessionRecovery record={item.reviewSessionRecovery} state={item.state} error={error}/>
+      <SummarySessionRecovery record={item.summarySessionRecovery} state={item.state} error={error} testId={scope+'attempt-summary-session-recovery-'+step.id+'-'+number}/>
       {item.files?.length>0 && <p>当时已记录的文件：{key==='files'?<Origin hit={target} record={item} anchor="attempt"/>:item.files.join('、')}</p>}
       {item.output && <details open={key==='output'?true:undefined}><summary>当时的回复节选</summary><pre>{key==='output'?<Origin hit={target} record={item} anchor="attempt"/>:item.output}</pre></details>}
       {item.diff && <details open={key==='diff'?true:undefined}><summary>当时的改动节选</summary><pre>{key==='diff'?<Origin hit={target} record={item} anchor="attempt"/>:item.diff}</pre></details>}
@@ -351,6 +380,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {step.error && <div className="inline-error">{step.error}</div>}
             {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
             <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'review-session-recovery-'+step.id}/>
+            <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'summary-session-recovery-'+step.id}/>
             <AttemptHistory step={step}/>
             {canTransfer && step.state==='running' && <button type="button" className="link-btn" data-testid={'transfer-'+step.id} disabled={pending} onClick={()=>onRetry(run,step,undefined,{transfer:true})}>换工具接力<Icon name="chevron" size={12}/></button>}
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
@@ -460,6 +490,7 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
     {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
     <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
+    <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'detail-summary-session-recovery-'+step.id}/>
     <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details reveal={revealOriginalReview}/>
     {hit && !['output','goal','detail','rawOutput','files','diff','error'].includes(key) && origin}
     <AttemptHistory step={step} scope="detail-" runId={run.id} reveal={revealOriginalReview}/>

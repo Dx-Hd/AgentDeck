@@ -47,7 +47,33 @@ function historyFixture() {
     run('legacy-review',[],legacy),run('stale-review',[],{...exact,patchKey:'0'.repeat(64)}),
     run('absent-review',[],{...exact,runId:'absent',stepId:absent.id})];
   return {project,roles:[role],tools:[],automations:{rules:[]},threads:[
-    {id:'history',project,title:'返工历史',createdAt:1800000000000,updatedAt:1800000000000,runs}
+    {id:'history',project,title:'返工历史',createdAt:1800000000000,updatedAt:1800000000000,runs},
+    {id:'summary-recovery',project,title:'汇总恢复展示',createdAt:1799999999000,updatedAt:1799999999000,runs:[
+      {id:'sr-completed',prompt:'已完成汇总恢复',state:'completed',createdAt:1800000001000,steps:[
+        {id:'sr-plain',roleId:'developer',roleName:'开发',provider:'codex',access:'write',kind:'work',state:'completed',output:'无恢复记录步骤'},
+        {id:'sr-ok',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'completed',output:'汇总已完成',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'completed',startedAt:1800000001010,finishedAt:1800000001020}},
+      ]},
+      {id:'sr-failed',prompt:'失败与历史恢复',state:'failed',createdAt:1800000002000,steps:[
+        {id:'sr-fail-dedup',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'failed',error:'新会话网络断开',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'failed',recoveryError:'新会话网络断开'}},
+        {id:'sr-fail-extra',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'failed',error:'步骤未完成',
+          attempt:2,
+          attemptHistory:[{attempt:1,state:'failed',provider:'antigravity',model:'m1',error:'首次新会话失败',
+            summarySessionRecovery:{error:'session/load 等待 CLI 响应超时。',state:'failed',recoveryError:'首次新会话失败'}}],
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'failed',recoveryError:'连接已关闭'}},
+      ]},
+      {id:'sr-states',prompt:'其他恢复状态',state:'failed',createdAt:1800000003000,steps:[
+        {id:'sr-running',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'running',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'running'}},
+        {id:'sr-cancelled',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'cancelled',error:'已停止。',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'cancelled'}},
+        {id:'sr-interrupted',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'interrupted',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'interrupted'}},
+        {id:'sr-unknown',roleId:'manager',roleName:'项目经理',provider:'antigravity',access:'read',kind:'summary',state:'completed',output:'无恢复完成回执',
+          summarySessionRecovery:{error:'session/resume 等待 CLI 响应超时。',state:'running'}},
+      ]},
+    ]},
   ]};
 }
 
@@ -166,6 +192,8 @@ async function exercise() {
       side:gutter.dataset.side,line:Number(gutter.dataset.line),text:gutter.parentElement.querySelector('.diff-review-line-text').textContent.trim(),
       block:Array.from(document.querySelectorAll('.project-patch')).indexOf(gutter.closest('.project-patch')),
     })),marked);
+    await wait('返工历史线程入口',()=>read(testId('thread-history')));
+    await click(testId('thread-history'));
     await openHistory('exact-review','original','original-writer');
     await wait('展开 240 行后的选区并滚动到可见区域',()=>dom(selector=>{
       const gutter=document.querySelector(selector),pane=document.querySelector('.project-diff-content');
@@ -202,6 +230,54 @@ async function exercise() {
     assert.equal(await read(testId('diff-step'),'value'),'other-writer');
     assert.deepEqual(await highlighted(),[]);
     assert.equal(await dom(()=>window.reviewCalls),0);
+
+    await click('[data-testid="thread-summary-recovery"]');
+    await wait('汇总恢复线程载入',()=>read(testId('summary-session-recovery-sr-ok')));
+    assert.equal(await dom(id=>document.querySelectorAll(id).length,testId('summary-session-recovery-sr-plain')),0);
+
+    const okText=await read(testId('summary-session-recovery-sr-ok'));
+    assert.match(okText,/汇总会话恢复/);
+    assert.match(okText,/已通过新会话完成汇总/);
+    assert.match(okText,/触发原因：session\/resume 等待 CLI 响应超时。/);
+    assert.doesNotMatch(okText,/恢复错误：/);
+
+    const failDedupText=await read(testId('summary-session-recovery-sr-fail-dedup'));
+    assert.match(failDedupText,/汇总会话自动恢复未完成/);
+    assert.match(failDedupText,/触发原因：session\/resume 等待 CLI 响应超时。/);
+    assert.doesNotMatch(failDedupText,/新会话网络断开/);
+
+    const failExtraText=await read(testId('summary-session-recovery-sr-fail-extra'));
+    assert.match(failExtraText,/汇总会话自动恢复未完成/);
+    assert.match(failExtraText,/触发原因：session\/resume 等待 CLI 响应超时。/);
+    assert.match(failExtraText,/恢复错误：连接已关闭/);
+
+    await dom(id=>{document.querySelector(id).open=true;},testId('attempt-history-sr-fail-extra'));
+    const attemptText=await read(testId('attempt-summary-session-recovery-sr-fail-extra-1'));
+    assert.match(attemptText,/汇总会话自动恢复未完成/);
+    assert.match(attemptText,/触发原因：session\/load 等待 CLI 响应超时。/);
+    assert.doesNotMatch(attemptText,/首次新会话失败/);
+
+    assert.match(await read(testId('summary-session-recovery-sr-running')),/正在尝试重开汇总会话/);
+    assert.match(await read(testId('summary-session-recovery-sr-cancelled')),/已停止汇总会话自动恢复/);
+    assert.match(await read(testId('summary-session-recovery-sr-interrupted')),/汇总会话自动恢复已中断/);
+    const unknownText=await read(testId('summary-session-recovery-sr-unknown'));
+    assert.match(unknownText,/汇总会话恢复状态待确认/);
+    assert.doesNotMatch(unknownText,/已通过新会话完成汇总/);
+
+    await click('[data-testid="reply-sr-plain"] .inspect-link');
+    await wait('无恢复记录步骤详情载入',()=>dom(()=>document.querySelector('.inspector')?.textContent?.includes('无恢复记录步骤')));
+    assert.equal(await dom(id=>document.querySelectorAll(id).length,testId('detail-summary-session-recovery-sr-plain')),0);
+
+    await click('[data-testid="reply-sr-ok"] .inspect-link');
+    await wait('详情面板显示汇总恢复',()=>read(testId('detail-summary-session-recovery-sr-ok')));
+    assert.match(await read(testId('detail-summary-session-recovery-sr-ok')),/已通过新会话完成汇总/);
+
+    await click('[data-testid="reply-sr-fail-extra"] .inspect-link');
+    await wait('详情面板显示失败与历史恢复',()=>read(testId('detail-summary-session-recovery-sr-fail-extra')));
+    assert.match(await read(testId('detail-summary-session-recovery-sr-fail-extra')),/恢复错误：连接已关闭/);
+    await dom(id=>{document.querySelector(id).open=true;},testId('detail-attempt-history-sr-fail-extra'));
+    assert.match(await read(testId('detail-attempt-summary-session-recovery-sr-fail-extra-1')),/触发原因：session\/load 等待 CLI 响应超时。/);
+
     console.log('差异返工提交、历史定位与待办看板 Windows 窗口验证通过');
   } finally {win.destroy();}
 }
