@@ -3385,3 +3385,180 @@ test('isolated UI copy edits allow exact workbench test clauses alongside single
   assert.equal(JSON.stringify(store.roles),beforeRoles);
 });
 
+test('continuation edit requests keep developer write access and workbench pre-review handoff while keeping restrictions and non-edit continuations conservative',async t=>{
+  // 1. 保留 2.5.84 原有非续做实施路径 + 独立续做实际实施请求搭配工作台测试与单审查员受限：应识别为明确实施（reviewOnly=false，restrictedRoleIds=['reviewer']）
+  for(const allowed of [
+    '@开发工程师 @审查员 请修改方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请更新项目方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请修改设计方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请修改页面标题并提供方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请修复当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改当前项目的搜索逻辑。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续实现当前项目的搜索功能。项目测试由工作台执行；审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请接着修复当前项目的搜索问题。项目测试由工作台执行；审查员根据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请接着修改当前项目的搜索逻辑，审查员保持只读。',
+    '@开发工程师 @审查员 请接续修复当前项目的搜索问题，审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请继续在当前项目修复搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请在当前项目继续修复搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 继续修复当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请先继续修复当前项目的搜索问题，完成后由审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请直接继续实施当前项目的搜索修复，审查员保持只读。',
+    '@开发工程师\n@审查员\n请继续修复当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const policy=runPermissionPolicy(allowed);
+    assert.equal(policy.reviewOnly,false,allowed);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],allowed);
+  }
+
+  // 2. 保守反例：全局/开发限制、共同受限、继续分析/讨论/查看/审查/检查、仅讨论修复方案/先出方案、含义不清、条件/疑问、引号内实施词、主体不明或审查附带写入
+  for(const conservative of [
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，本轮只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，全体职位只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，本轮不要修改任何文件。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，开发工程师只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，开发工程师不得修改文件。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，开发工程师禁止写文件，审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，审查员依据工作台测试回执只读核对，开发工程师也一样。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，审查员依据工作台测试回执只读核对；开发工程师只跑测试。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，审查员和开发工程师都保持只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，@审查员 与 @开发工程师 依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，开发工程师依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续分析当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续讨论当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续查看当前项目的搜索实现。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续审查当前项目的搜索改动。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请接着检查当前项目的搜索问题。审查员保持只读。',
+    '@开发工程师 @审查员 请继续讨论修复当前项目搜索问题的方案。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复的方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复问题的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复这个问题的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复流程的研究。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复策略的说明。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续实现方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请接着修复方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请接着修复的方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目搜索问题的方案讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请仅讨论修复方案，审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续先出修复方案，审查员保持只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，先出方案给我看看。',
+    '@开发工程师 @审查员 请继续处理当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续跟进当前项目的搜索问题。审查员保持只读。',
+    '@开发工程师 @审查员 请继续推进当前任务。审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续，审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 是否继续修复当前项目的搜索问题？审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题吗？审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 继续修复当前项目的搜索问题？审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 如果需要继续修复当前项目的搜索问题，审查员保持只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，如果审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请核对日志中的“请继续修复当前项目的搜索问题”，审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，审查员依据工作台测试回执只读核对并修改文件。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+
+  // 3. 真实 Engine 与工作台审查前测试交接验证：开发实际 write、工作台自动测试并把真实回执交给 read 审查员；反例保持全员 read 且不触发测试；原消息与全局角色不变
+  const dispatched=[];
+  let editCounter=0;
+  const {dir,store,engine}=await fixture(t,async({role,prompt,project,schema})=>{
+    dispatched.push({roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'继续修复搜索问题',after:[]},
+        {key:'rev',role:'reviewer',goal:'依据工作台测试回执只读核对',after:['dev']},
+      ]})};
+    }
+    if(role.id==='developer' && role.access==='write') {
+      editCounter++;
+      await fs.writeFile(path.join(project,'search.txt'),`fix-${editCounter}\n`);
+      return {text:'已更新 search.txt'};
+    }
+    if(schema?.properties.verdict) {
+      return {text:JSON.stringify({verdict:'pass',summary:'结合测试回执核对通过',checks:['测试回执通过']})};
+    }
+    return {text:'已完成'};
+  });
+
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'check.cjs'),'process.exitCode=0;\n');
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+
+  store.updateRole({id:'reviewer',access:'write'});
+  const beforeRoles=JSON.stringify(store.roles);
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(r=>r.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+
+  for(const text of [
+    '@开发工程师 @审查员 请修改方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请更新项目方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请修改设计方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请修改页面标题并提供方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改方案的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改当前项目的搜索逻辑。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续实现当前项目的搜索功能。项目测试由工作台执行；审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请接着修复当前项目的搜索问题。项目测试由工作台执行；审查员根据工作台测试回执只读核对。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,text);
+    assert.equal(run.reviewOnly,false,text);
+    const devStep=run.steps.find(step=>step.roleId==='developer');
+    const revStep=run.steps.find(step=>step.roleId==='reviewer');
+    assert.equal(devStep.access,'write',text);
+    assert.equal(revStep.kind,'review',text);
+    assert.equal(revStep.access,'read',text);
+    assert.equal(revStep.verdict,'pass',text);
+    assert.equal(run.verifications.length,1,text);
+    assert.equal(run.verifications[0].state,'passed',text);
+    assert.equal(run.verifications[0].exitCode,0,text);
+    assert.equal(revStep.preReviewVerificationId,run.verifications[0].id,text);
+    const runDispatches=dispatched.slice(start);
+    assert.equal(runDispatches.find(item=>item.roleId==='developer').access,'write',text);
+    const revDispatch=runDispatches.find(item=>item.roleId==='reviewer');
+    assert.equal(revDispatch.access,'read',text);
+    assert.match(revDispatch.prompt,/工作台审查前测试 · npm:test · 通过 · 退出码 0/,text);
+  }
+
+  for(const conservative of [
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，本轮只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，开发工程师只读。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题，审查员和开发工程师都保持只读。',
+    '@开发工程师 @审查员 请继续分析当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续讨论修复当前项目搜索问题的方案。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复的方案分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复问题的分析。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复这个问题的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复流程的研究。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复策略的说明。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修改方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请接着修复方案的讨论。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续处理当前项目的搜索问题。项目测试由工作台执行；审查员依据工作台测试回执只读核对。',
+    '@开发工程师 @审查员 请继续修复当前项目的搜索问题吗？审查员依据工作台测试回执只读核对。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text:conservative});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,conservative);
+    assert.equal(run.reviewOnly,true,conservative);
+    assert.equal(run.verifications,undefined,conservative);
+    assert.ok(run.steps.every(step=>step.access==='read'),conservative);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),conservative);
+  }
+
+  assert.equal(JSON.stringify(store.roles),beforeRoles);
+});
+
