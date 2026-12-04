@@ -437,6 +437,48 @@ async function verify() {
   assert.equal(await text(),'@验收员 @开发后审查','点名不可用审查职位按 Enter 不应改选内置审查或插入文本');
   console.log('PASS 无内置多自定义审查职位歧义与已点名不可用审查职位均安全禁用提示，不擅自改选其他审查员。');
 
+  // 4. 目标文案中的 @开发后审查 与 @审查员 不参与草稿上下文、模型选择与实际派活，且文案外点名仍正常参与
+  reviewConnected=true;
+  await dom(()=>window.agentDeck.refreshTools());
+  await dom(role=>window.agentDeck.saveRole({...role,name:'自定义审查'}),customReviewer);
+  await dom(role=>window.agentDeck.saveRole({...role,name:'审查员'}),builtInRev);
+  await saveTeam({
+    roleIds:['manager','developer','reviewer'],
+    profiles:{
+      developer:team.profiles.developer,
+      reviewer:{provider:'codex',model:'project-developer'},
+    },
+  });
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+
+  const literalUnknown='@开发工程师 请将界面提示文案改为“@开发后审查”。';
+  await draft(literalUnknown);
+  assert.match(await read('composer-model','textContent'),/开发工程师.*project-developer/);
+  const runLiteralUnknown=await sendAndWait('目标文案含 @开发后审查 派活完成');
+  assert.equal(runLiteralUnknown.state,'completed',runLiteralUnknown.error);
+  assert.equal(runLiteralUnknown.prompt,literalUnknown);
+  assert.deepEqual(runLiteralUnknown.mentions,['developer']);
+  assert.deepEqual(runLiteralUnknown.steps.map(step=>step.roleId),['developer']);
+
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  const literalSameName='@开发工程师 请将界面提示文案改为“@审查员”。';
+  await draft(literalSameName);
+  assert.match(await read('composer-model','textContent'),/开发工程师.*project-developer/);
+  const runLiteralSame=await sendAndWait('目标文案含 @审查员 派活完成');
+  assert.equal(runLiteralSame.state,'completed',runLiteralSame.error);
+  assert.equal(runLiteralSame.prompt,literalSameName);
+  assert.deepEqual(runLiteralSame.mentions,['developer']);
+  assert.deepEqual(runLiteralSame.steps.map(step=>step.roleId),['developer']);
+
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft(literalSameName+'\n@开发后审查');
+  await waitCombo();
+  assert.match(await read(combo,'textContent'),/开发工程师 → 审查员/,'目标文案中的同名 @审查员 不应被视为已点名');
+  console.log('PASS 目标文案中的 @ 标记在窗口草稿上下文、模型选择、快捷项与实际派活中均不误识别。');
+
   app.quit();
 }
 

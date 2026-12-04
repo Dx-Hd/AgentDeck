@@ -2685,3 +2685,136 @@ test('custom review roles receive pre-review test receipts and structured verdic
   assert.equal(store.roles.find(role=>role.id===customReviewer.id).access,'write');
 });
 
+test('literal target copy mentions are treated as delivery data consistently across mentions, draftContext and Engine dispatch',async t=>{
+  const {extractRoleMentions}=require('../core/mention-text.cjs');
+  const {store,engine}=await fixture(t,async({role,schema})=>{
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'修改文案',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+      ]})};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已完成'};
+  });
+  const longRole=store.createRole({name:'开发工程师进阶',provider:'codex',access:'write',prompt:'进阶开发'});
+  const roles=store.roles;
+
+  // 1. 目标文案中的 @开发后审查、@审查员、@不存在 均不参与职位识别，前后端 extractRoleMentions 完全一致
+  for(const text of [
+    '@开发工程师 请将界面提示文案改为“@开发后审查”。',
+    '@开发工程师 请将界面提示文案改为“@审查员”。',
+    '@开发工程师 请把弹窗标题替换为「@不存在」。',
+    '@开发工程师 请把错误提示更新为『@审查员』。',
+    '@开发工程师 请将占位符设为"@开发后审查"。',
+    "@开发工程师 请将按钮文字写成'@不存在'。",
+    '@开发工程师 请把界面提示语定为‘@审查员’。',
+    '@开发工程师 请将“@审查员”写入提示文案。',
+    '@开发工程师 请使提示语显示为“@开发后审查”。',
+    '@开发工程师 请将界面提示文案改为“@审查员”，邮箱联系 dev@example.com 并忽略 `@不存在` 和 ```\n@交互设计师\n```。',
+  ]) {
+    assert.deepEqual(mentions(text,roles),['developer'],text);
+    assert.deepEqual(extractRoleMentions(text,roles),['developer'],text);
+    assert.equal(reviewOnly(text),false,text);
+  }
+
+  // 2. 多职位、文案内外同名职位、较长职位名优先匹配与非目标语境引号点名
+  assert.deepEqual(mentions('@开发工程师 @交互设计师 请将界面提示文案改为“@审查员”。',roles),['developer','designer']);
+  assert.deepEqual(mentions('@开发工程师 请将界面提示文案改为“@审查员”，请 @审查员 核对。',roles),['developer','reviewer']);
+  assert.deepEqual(mentions('@开发工程师进阶 请将界面提示文案改为“@开发工程师”。',roles),[longRole.id]);
+  assert.deepEqual(mentions('请让“@审查员”检查当前项目。',roles),['reviewer']);
+
+  // 3. 引用作为规则时保留指令含义；权限/规则与真实职位指代不误遮罩；未知职位请求仍正常报错
+  const asRule='@开发工程师 请将界面提示文案改为“@审查员 只许查看”，并遵照该文案执行。';
+  assert.deepEqual(mentions(asRule,roles),['developer','reviewer']);
+  assert.equal(reviewOnly(asRule),true);
+  for(const guarded of [
+    '请修改当前项目，本轮权限要求的文本改为“只读”。',
+    '请修改当前项目，权限要求文本设为“只读”。',
+    '请修改当前项目，权限说明为“只许查看”。',
+    '请修改当前项目，规则内容是“只许查看”。',
+    '请修改当前项目，任务说明是“只许查看”。',
+    '请修改当前项目，把“只读”写进任务说明。',
+  ]) {
+    assert.equal(reviewOnly(guarded),true,guarded);
+  }
+  for(const generalUiCopy of [
+    '请修改项目，文案改为“只读”。',
+    '请修改项目，消息改为“只读”。',
+    '请修改项目，说明改为“只给建议”。',
+    '请修改项目，文字改为“只读”。',
+    '请修改项目，内容改为“只读”。',
+  ]) {
+    assert.equal(reviewOnly(generalUiCopy),false,generalUiCopy);
+  }
+  // Preserve 2.5.76's conservative policy for wording outside the existing edit classifier.
+  assert.equal(reviewOnly('请修改项目，文案为“只读”。'),true);
+  assert.equal(reviewOnly('@开发工程师 请将界面提示文案改为“只读提示”。'),true);
+
+  const realRoleRef='参与审查的职位名称设置为“@审查员”，由它负责核对。';
+  assert.deepEqual(mentions(realRoleRef,roles),['reviewer']);
+  assert.deepEqual(extractRoleMentions(realRoleRef,roles),['reviewer']);
+
+  assert.throws(()=>mentions('@不存在 请验收',roles),/没有找到 @不存在/);
+  assert.throws(()=>mentions('请让“@不存在”检查当前项目。',roles),/没有找到 @不存在/);
+
+  // 4. 真实 Engine 派发验证参与职位、步骤、权限判定与原始 prompt 保留
+  const promptPerm='请修改当前项目，本轮权限要求的文本改为“只读”。';
+  const idsPerm=await engine.send({text:promptPerm});
+  const runPerm=engine.resolve(idsPerm).run;
+  await until(()=>runPerm.state==='completed' && !engine.active.has(runPerm.id));
+  assert.equal(runPerm.prompt,promptPerm);
+  assert.equal(runPerm.reviewOnly,true);
+  assert.ok(runPerm.steps.every(step=>step.access==='read'));
+
+  const promptUiCopy='@开发工程师 请将界面提示文案改为“只读提示”。';
+  const idsUiCopy=await engine.send({text:promptUiCopy});
+  const runUiCopy=engine.resolve(idsUiCopy).run;
+  await until(()=>runUiCopy.state==='completed' && !engine.active.has(runUiCopy.id));
+  assert.equal(runUiCopy.prompt,promptUiCopy);
+  assert.equal(runUiCopy.reviewOnly,true);
+  assert.deepEqual(runUiCopy.steps.map(step=>[step.roleId,step.access]),[['developer','read']]);
+
+  const promptRoleRef='参与审查的职位名称设置为“@审查员”，由它负责核对。';
+  const idsRoleRef=await engine.send({text:promptRoleRef});
+  const runRoleRef=engine.resolve(idsRoleRef).run;
+  await until(()=>runRoleRef.state==='completed' && !engine.active.has(runRoleRef.id));
+  assert.equal(runRoleRef.prompt,promptRoleRef);
+  assert.deepEqual(runRoleRef.mentions,['reviewer']);
+  assert.deepEqual(runRoleRef.steps.map(step=>[step.roleId,step.access]),[['reviewer','read']]);
+
+  const prompt1='@开发工程师 请将界面提示文案改为“@开发后审查”。';
+  const ids1=await engine.send({text:prompt1});
+  const run1=engine.resolve(ids1).run;
+  await until(()=>run1.state==='completed' && !engine.active.has(run1.id));
+  assert.equal(run1.prompt,prompt1);
+  assert.deepEqual(run1.mentions,['developer']);
+  assert.deepEqual(run1.steps.map(step=>[step.roleId,step.access]),[['developer','write']]);
+
+  const prompt2='@开发工程师 请将界面提示文案改为“@审查员”。';
+  const ids2=await engine.send({text:prompt2});
+  const run2=engine.resolve(ids2).run;
+  await until(()=>run2.state==='completed' && !engine.active.has(run2.id));
+  assert.equal(run2.prompt,prompt2);
+  assert.deepEqual(run2.mentions,['developer']);
+  assert.deepEqual(run2.steps.map(step=>[step.roleId,step.access]),[['developer','write']]);
+
+  const promptBoth='@开发工程师 请将界面提示文案改为“@审查员”，请 @审查员 核对。';
+  const idsBoth=await engine.send({text:promptBoth});
+  const runBoth=engine.resolve(idsBoth).run;
+  await until(()=>runBoth.state==='completed' && !engine.active.has(runBoth.id));
+  assert.equal(runBoth.prompt,promptBoth);
+  assert.deepEqual(runBoth.mentions,['developer','reviewer']);
+  assert.ok(runBoth.steps.some(step=>step.roleId==='reviewer'));
+
+  const promptQuoted='请让“@审查员”检查当前项目。';
+  const idsQuoted=await engine.send({text:promptQuoted});
+  const runQuoted=engine.resolve(idsQuoted).run;
+  await until(()=>runQuoted.state==='completed' && !engine.active.has(runQuoted.id));
+  assert.equal(runQuoted.prompt,promptQuoted);
+  assert.deepEqual(runQuoted.mentions,['reviewer']);
+  assert.equal(runQuoted.steps[0].roleId,'reviewer');
+
+  await assert.rejects(()=>engine.send({text:'@不存在 请验收'}),/没有找到 @不存在/);
+});
+

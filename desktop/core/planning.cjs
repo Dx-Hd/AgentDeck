@@ -7,19 +7,9 @@ const {promptContext}=require('./visual-edits.cjs');
 const {isProjectTestScriptId}=require('./project-commands.cjs');
 const {excerptTestLog}=require('./project-test-log.cjs');
 const {resumedReviewVerification}=require('./project-verification.cjs');
+const {extractRoleMentions}=require('./mention-text.cjs');
 
-function mentions(text,roles) {
-  const result=[];
-  const visible=text.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
-  const sorted=roles.slice().sort((a,b)=>b.name.length-a.name.length);
-  for(const match of visible.matchAll(/[@＠]([\p{L}\p{N}_-]+)/gu)) {
-    if (match.index>0 && /[A-Za-z0-9_.+%-]/.test(visible[match.index-1])) continue;
-    const role=sorted.find(r=>match[1].startsWith(r.name));
-    if (!role) throw new Error('没有找到 @'+match[1].slice(0,24)+'。请从职位列表中选择。');
-    if (!result.includes(role.id)) result.push(role.id);
-  }
-  return result;
-}
+const mentions=(text,roles)=>extractRoleMentions(text,roles,{strict:true});
 
 function explicitlyRequestsEdit(text) {
   const instruction=text.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"\r\n]*"|\x60[^\x60\r\n]*\x60/gu,' ');
@@ -136,6 +126,8 @@ function scopeReviewerConstraints(text) {
   return {text:next,restrictedRoleIds:[...restricted]};
 }
 
+// Scope literal UI copy targets only for permission evaluation so that
+// role-mention extraction in mention-text.cjs evolves independently.
 function scopeLiteralTargets(text) {
   const target=/((?:文案|标题|副标题|按钮文字|标签|提示语|提示文案|提示文字|提示内容|消息|说明|文字|内容)\s*(?:修改为|更改为|替换为|更新为|设置为|改为|改成|换成|设为|写为|写成)\s*)(「[^」\r\n]*」|『[^』\r\n]*』|“[^”\r\n]*”|"[^"\r\n]*"|\x60[^\x60\r\n]*\x60)/gu;
   return text.replace(target,(match,lead,literal,index,source)=>{

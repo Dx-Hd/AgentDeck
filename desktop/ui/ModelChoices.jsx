@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Icon, providerOptions, useProviderName} from './components.jsx';
 import {effortDefaults as strength} from './model-defaults.mjs';
+import {extractRoleMentions} from '../core/mention-text.cjs';
 
 const idle={status:'idle',models:[],defaultModel:'',defaultEffort:''};
 const effortNames={none:'无',minimal:'极低',low:'低',medium:'中等',high:'高',xhigh:'超高',max:'最高',ultra:'极高'};
@@ -59,14 +60,7 @@ export function useVisibleCatalogs(catalogs,visible) {
 }
 
 export function draftContext(text,roles) {
-  const visible=text.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
-  const byLength=[...roles].sort((a,b)=>b.name.length-a.name.length);
-  const ids=new Set();
-  for(const match of visible.matchAll(/[@＠]([\p{L}\p{N}_-]+)/gu)) {
-    if(match.index>0 && /[A-Za-z0-9_.+%-]/.test(visible[match.index-1])) continue;
-    const role=byLength.find(r=>match[1].startsWith(r.name));
-    if(role) ids.add(role.id);
-  }
+  const ids=new Set(extractRoleMentions(text,roles));
   return {ids,key:Array.from(ids).sort().join('|'),roleId:ids.size===1?[...ids][0]:roles.find(r=>r.id==='manager')?.id || roles[0]?.id};
 }
 
