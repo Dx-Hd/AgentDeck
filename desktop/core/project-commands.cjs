@@ -7,11 +7,11 @@ const {spawn,execFile}=require('node:child_process');
 const {stripVTControlCharacters}=require('node:util');
 const {directory,within}=require('./workspace.cjs');
 const {testName,isProjectTestScriptId}=require('./project-test-script.cjs');
+const {maxLog,collectTestLog}=require('./project-test-log.cjs');
 
 const windows=process.platform==='win32';
 const serverName=/^(?:dev|start|preview|serve)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
 const nodeTest=/\.test\.(?:cjs|mjs|js)$/i;
-const maxLog=64*1024;
 const keyOf=value=>windows?value.toLowerCase():value;
 const view=({id,label,command})=>({id,label,command});
 // Only results returned by the project process can certify a saved test receipt.
@@ -180,6 +180,7 @@ class ProjectCommands {
     if(this.closed) throw new Error('验证服务正在关闭。');
     const {binary,args,env}=runtime(root,entry);
     const child=commandProcess(binary,args,root,env);
+    const testLog=server?null:collectTestLog();
     const state={project:root,scriptId:entry.id,command:entry.command,state:'running',log:'',startedAt:Date.now(),pid:child.pid};
     const job={root,child,state,server,done:false,ending:'',probes:0};
     this.active.add(job);
@@ -188,13 +189,15 @@ class ProjectCommands {
     job.finished=new Promise(resolve=>{ended=resolve;});
     const append=value=>{
       const chunk=stripVTControlCharacters(value).replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+      if(testLog) {
+        testLog.append(chunk);
+        return;
+      }
       const log=state.log+chunk;
       const prefix='… 已截去较早的输出 …\n';
       state.log=log.length>maxLog?prefix+log.slice(-(maxLog-prefix.length)):log;
-      if(server) {
-        if(!job.notification) job.notification=setTimeout(()=>this.publish(job),100);
-        if(!state.url) this.scheduleURL(job);
-      }
+      if(!job.notification) job.notification=setTimeout(()=>this.publish(job),100);
+      if(!state.url) this.scheduleURL(job);
     };
     child.stdout.setEncoding('utf8').on('data',append);
     child.stderr.setEncoding('utf8').on('data',append);
@@ -217,6 +220,7 @@ class ProjectCommands {
       } else state.state=server?'stopped':'passed';
       delete state.pid;
       if(server) {delete state.url;this.publish(job);}
+      else state.log=testLog.read();
       const result={...state};
       if(!server && !spawnError && Number.isInteger(code)) testProcessResults.add(result);
       started();ended(result);

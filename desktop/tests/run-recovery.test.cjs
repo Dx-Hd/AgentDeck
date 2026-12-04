@@ -390,7 +390,12 @@ test('original Antigravity review continues once in the same ACP session using t
         const {appendFileSync,readFileSync}=require('node:fs');
         require('node:test')('actual workbench receipt',()=>{
           appendFileSync('test-count.txt','test\\n');
-          if(${scenario==='backup' || scenario==='failed test'}) {
+          if(${scenario==='backup'}) {
+            console.log('FIRST-TEST-EVIDENCE');
+            for(const block of ['a','b','c','d']) console.log(block.repeat(20000));
+            console.log('LAST-TEST-EVIDENCE');
+          }
+          if(${scenario==='failed test'}) {
             console.log('EARLY-TEST-ENV');
             console.log('a'.repeat(3200)+'OMITTED-TEST-DETAIL'+'b'.repeat(3200));
             console.log('FINAL-TEST-OUTPUT');
@@ -444,13 +449,16 @@ test('original Antigravity review continues once in the same ACP session using t
       assert.equal(receipt.exitCode,scenario==='failed test'?1:0);
       if(scenario==='backup' || scenario==='failed test') {
         assert.equal(receipt.state,scenario==='failed test'?'failed':'passed');
-        assert.ok(receipt.log.includes('OMITTED-TEST-DETAIL'));
+        if(scenario==='backup') {
+          assert.equal(receipt.log.length,65536);
+          assert.match(receipt.log,/FIRST-TEST-EVIDENCE[\s\S]*中间输出已省略[\s\S]*LAST-TEST-EVIDENCE/);
+        } else assert.ok(receipt.log.includes('OMITTED-TEST-DETAIL'));
         const archived=f.store.readArchivedThread(ids.threadId).runs.find(item=>item.id===ids.runId);
         assert.deepEqual(archived.verifications[0],receipt);
         const excerpt=receipt.log.slice(0,3000)+'\n… 中间输出已省略，见验证记录 …\n'+receipt.log.slice(-3000);
         for(const {prompt} of calls) {
           assert.ok(prompt.includes(excerpt));
-          assert.match(prompt,/EARLY-TEST-ENV[\s\S]*FINAL-TEST-OUTPUT/);
+          assert.match(prompt,scenario==='backup'?/FIRST-TEST-EVIDENCE[\s\S]*LAST-TEST-EVIDENCE/:/EARLY-TEST-ENV[\s\S]*FINAL-TEST-OUTPUT/);
           assert.doesNotMatch(prompt,/OMITTED-TEST-DETAIL/);
           if(scenario==='failed test') assert.match(prompt,/失败 · 退出码 1[\s\S]*AssertionError/);
         }
@@ -1110,6 +1118,10 @@ test('review prompts preserve up to 6000 characters of pre-review output and lab
   const log=fullLogs.at(-1).slice(0,3000)+'中'+fullLogs.at(-1).slice(-3000);
   const prompt=workerPrompt(thread,run,step,undefined,[],{...receipt,log});
   assert.ok(prompt.includes(label+log.slice(0,3000)+'\n… 中间输出已省略，见验证记录 …\n'+log.slice(-3000)+'\n\n'));
+  const head='首'.repeat(2999),tail='尾'.repeat(2999);
+  const unicodePrompt=workerPrompt(thread,run,step,undefined,[],{...receipt,log:head+'🧪中🌙'+tail});
+  assert.equal(unicodePrompt.isWellFormed(),true);
+  assert.ok(unicodePrompt.includes(label+head+'\n… 中间输出已省略，见验证记录 …\n'+tail+'\n\n'));
 });
 
 test('project review fallback stays idle for ineligible failures and an automation with its own policy',async t=>{
