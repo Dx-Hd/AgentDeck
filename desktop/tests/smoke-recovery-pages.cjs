@@ -107,16 +107,19 @@ const original=ipcMain.handle.bind(ipcMain);
 const readOverview=Automations.prototype.readOverview;
 let liveStore;
 let liveEngine;
+let liveAutomations;
 const threadIndex=Engine.prototype.threadIndex;
 Engine.prototype.threadIndex=function(...args) {
   liveEngine=this;
   return threadIndex.apply(this,args);
 };
 Automations.prototype.readOverview=function(...args) {
+  liveAutomations=this;
   liveStore=this.store;
   return readOverview.apply(this,args);
 };
 let holdNextDelivered=false,releaseOlderRequest=null;
+let failNextOverview=false,rejectOverview=null;
 const requests=[];
 const summaryRequests=[];
 dialog.showSaveDialog=async(_parent,options)=>{
@@ -133,8 +136,12 @@ ipcMain.handle=(channel,listener)=>{
   });
   if(channel!=='deck:automationOverview') return original(channel,listener);
   original(channel,async(event,query)=>{
-    const result=await listener(event,query);
     requests.push({...query});
+    if(failNextOverview && query.category==='recovered') {
+      failNextOverview=false;
+      await new Promise((_resolve,reject)=>{rejectOverview=()=>reject(new Error('本轮回归模拟读取失败'));});
+    }
+    const result=await listener(event,query);
     if(holdNextDelivered && query.category==='delivered'){
       holdNextDelivered=false;await new Promise(resolve=>{releaseOlderRequest=resolve;});
     }
@@ -166,6 +173,76 @@ async function verify() {
     await click('nav-automations');
     await wait('主导航进入自动化 '+area,async()=>(await read('automation-'+area+'-tab','ariaSelected'))==='true');
   };
+  async function checkAllRecent(paged) {
+    const reset='automation-overview-all-recent',range='automation-overview-range',project='automation-overview-project';
+    const all='automation-overview-all',task='automation-entry-task-recent-0';
+    const area=await remember(),previous=await savedPreferences();
+    const requestStart=requests.length;
+    const checkFirstPage=async()=>{
+      await wait('恢复最近七天第一页',()=>read(task));
+      assert.equal(await read(range,'value'),'week');
+      assert.equal(await read(project,'value'),'');
+      assert.equal(await read(all,'ariaPressed'),'true');
+      assert.equal(await read(reset),undefined);
+      assert.equal(await read('automation-overview-page'),paged?'1–60 / 148':undefined);
+      assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),paged?60:40);
+      assert.deepEqual(JSON.parse(await savedPreferences()),{range:'week',project:'',category:'all',area});
+    };
+    const resetFrom=async name=>{
+      await wait(name,()=>read(reset));
+      assert.equal(await read(reset),'查看最近 7 天的全部运行');
+      const before=requests.length;
+      await click(reset);
+      await checkFirstPage();
+      if(paged) assert.deepEqual(requests.slice(before),[{range:'week',project:'',category:'all',offset:0,limit:60}]);
+    };
+    await click(all);
+    await select(range,'week');
+    await wait('较早项目可选',()=>dom((id,folder)=>Array.from(document.querySelector('[data-testid="'+id+'"]').options)
+      .some(option=>option.value===folder),project,older));
+    await select(project,older);
+    await wait('较早项目在近七天有记录',()=>read('automation-entry-older-delivered'));
+    await select(range,'today');
+    await wait('时间范围缩窄后无匹配',()=>read(reset));
+    await click('nav-chat');
+    await enterAutomations(area);
+    assert.equal(await read(project,'value'),older);
+    await resetFrom('重进总览仍恢复无匹配的筛选');
+
+    await click('automation-overview-skipped');
+    await wait('全部项目有跳过记录',()=>read('automation-entry-older-skipped'));
+    await select(project,first);
+    await resetFrom('项目缩窄后无匹配');
+
+    await click('automation-overview-more');
+    await wait('切换处理状态前已翻页或展开',async()=>paged?(await read('automation-overview-page'))==='61–120 / 148':
+      (await dom(()=>document.querySelectorAll('.overview-list > li').length))===80);
+    failNextOverview=paged;
+    await click('automation-overview-recovered');
+    if(paged) {
+      await wait('读取新筛选时展示加载提示',async()=>rejectOverview && (await dom(()=>document.querySelector('.overview-empty[role=status]')?.textContent))==='正在读取运行记录…');
+      assert.equal(await read(reset),undefined);
+      rejectOverview();
+      await wait('读取失败沿用原提示',()=>dom(()=>document.querySelector('.overview-empty[role=alert]')?.textContent.includes('本轮回归模拟读取失败')));
+      assert.equal(await read(reset),undefined);
+      await dom(()=>document.querySelector('.overview-empty[role=alert] button').click());
+    }
+    await resetFrom('处理状态缩窄后无匹配');
+    await click(task);
+    await wait('打开恢复后列表里的原任务',()=>read('run-recent-0'));
+    await click('return-automation-overview');
+    await checkFirstPage();
+    await wait('返回焦点落在同一条运行',async()=>(await focused())===task);
+    if(!paged) assert.equal(requests.length,requestStart);
+
+    await click('nav-chat');
+    await enterAutomations(area);
+    await checkFirstPage();
+    await click('nav-chat');
+    await dom(value=>localStorage.setItem('agentdeck:automation-overview-filters',value),previous);
+    await enterAutomations(area);
+    console.log(`PASS · ${paged?'148 条分页历史':'本地列表'}的时间、项目、处理状态无匹配均可一键恢复最近 7 天全部运行，打开原任务返回和主导航重进恢复同一筛选，页签偏好保留。`);
+  }
   async function checkSavedFilters() {
     await wait('恢复筛选后的任务',async()=>
       (await read('automation-entry-recent-140')) && !(await read('automation-entry-older-attention')));
@@ -210,6 +287,7 @@ async function verify() {
   await wait('待处理快捷入口',()=>read('automation-attention-shortcut'));
   await click('automation-overview-tab');
   assert.equal(await read('automation-overview-range','value'),'day');
+  await checkAllRecent(true);
   await select('automation-overview-range','today');
   console.log('PASS · 新档案、损坏数据和仅含旧筛选的档案默认进入规则，旧筛选仍可恢复。');
   await wait('第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
@@ -488,11 +566,54 @@ async function verify() {
   assert.equal(await dom(()=>document.querySelector('[data-testid="automation-overview-delivered"]').getAttribute('aria-pressed')),'true');
   await click('automation-overview-attention');
   await checkSavedFilters();
+  await checkAllRecent(false);
+  await checkSavedFilters();
+  const originalClock=liveAutomations.now;
+  try {
+    liveAutomations.now=()=>Date.now()+8*86400000;
+    await dom(()=>window.agentDeck.toggleAutomation({id:'review-rule',enabled:false}));
+    await wait('没有运行历史时保持原空态',async()=>
+      (await dom(()=>document.querySelector('.overview-empty [role=status]')?.textContent))==='当前范围内没有「需要处理」的运行。' &&
+      (await read('automation-entry-recent-140'))===undefined);
+    assert.equal(await read('automation-overview-all-recent'),undefined);
+  } finally {
+    liveAutomations.now=originalClock;
+    await dom(()=>window.agentDeck.toggleAutomation({id:'review-rule',enabled:true}));
+  }
+  await checkSavedFilters();
+  await click('automation-rules-tab');
+  await wait('规则页中的待处理入口',()=>read('automation-attention-shortcut'));
+  await click('automation-attention-shortcut');
+  await wait('快捷入口进入近七天待处理列表',()=>read('automation-entry-older-attention'));
+  await select('automation-overview-project',older);
+  await select('automation-overview-range','today');
+  await wait('快捷入口缩窄后可以恢复',()=>read('automation-overview-all-recent'));
+  await click('automation-overview-all-recent');
+  const resetTask='automation-entry-task-recent-0';
+  await wait('从待处理入口恢复最近七天的全部运行',()=>read(resetTask));
+  const resetWithRules={range:'week',project:'',category:'all',area:'rules'};
+  assert.deepEqual(JSON.parse(await savedPreferences()),resetWithRules);
+  await click(resetTask);
+  await wait('从恢复后的待处理入口打开原任务',()=>read('run-recent-0'));
+  await click(back);
+  await wait('返回刚恢复的第一页',async()=>(await read(resetTask)) && (await focused())===resetTask);
+  assert.equal(await read('automation-overview-range','value'),'week');
+  assert.equal(await read('automation-overview-project','value'),'');
+  assert.equal(await read('automation-overview-all','ariaPressed'),'true');
+  assert.deepEqual(JSON.parse(await savedPreferences()),resetWithRules);
+  await enterAutomations('rules');
+  await click('automation-overview-tab');
+  await select('automation-overview-range','day');
+  await select('automation-overview-project',first);
+  await click('automation-overview-attention');
+  await checkSavedFilters();
   liveStore.save(recentThread);
+  console.log('PASS · 加载中、读取失败和无运行历史均沿用原提示，三个状态下不显示快捷入口。');
+  console.log('PASS · 从待处理入口恢复全部运行、打开原任务并返回，主导航仍恢复用户偏好的规则页签。');
   console.log('PASS · 普通规则可编辑、暂停、启用和打开历史日志，通过主导航返回规则页。非分页总览从规则返回仍显示展开的 80 条，焦点回到原按钮。');
   console.log('PASS · 总览及规则历史打开返工后绑定的审查前日志，返回总览恢复筛选、页码和焦点，旧规则历史保留原呈现。');
   console.log('PASS · 148 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
   console.log('PASS · 单职位任务顶部显示与总览一致的待处理原因，可打开原失败日志，原回复保留在提示下方。');
   console.log('PASS · 第二页保存当前筛选的全部 144 条，第二页预览只写一次，保留第三页交付路径，取消未写入，分页与筛选保持原值。');
 }
-verify().then(()=>app.quit(),error=>{releaseOlderRequest?.();console.error(error);app.exit(1);});
+verify().then(()=>app.quit(),error=>{releaseOlderRequest?.();rejectOverview?.();console.error(error);app.exit(1);});

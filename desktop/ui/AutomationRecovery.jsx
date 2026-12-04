@@ -170,12 +170,14 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
   const now=useOverviewClock(range);
   const key=JSON.stringify(query),revision=report?.revision;
   const entries=report?.entries || noEntries;
-  function filter(field,value) {
-    const next={...query,[field]:value,offset:0};
-    if(query[field]!==value) writeOverviewFilters(next);
+  const allRecent=range==='week' && !project && category==='all';
+  function applyFilters(filters,remember) {
+    const next={...query,...filters,offset:0};
+    if(remember) writeOverviewFilters(next);
     setQuery(next);
     setLimit(40);
   }
+  function filter(field,value) {applyFilters({[field]:value},query[field]!==value);}
   function page(value) {setQuery(old=>({...old,offset:value}));}
   function overviewPosition(index,focusId,taskId) {
     return {query,limit,attentionOnly,localIndex:paged?null:index,focus:{focusId,taskId}};
@@ -254,7 +256,11 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
     </div>
     {result?.error?<div className="overview-empty" role="alert"><p>{result.error}</p><button type="button" className="subtle" onClick={()=>{setReply(null);setRetry(n=>n+1);}}>重新读取</button></div>:
       loading?<p className="overview-empty" role="status">正在读取运行记录…</p>:
-      !visible.length?<p className="overview-empty" role="status">{category!=='all'?'当前范围内没有「'+recoveryCategories[category]+'」的运行。':'当前范围内没有运行记录。'}</p>:
+      !visible.length?<div className="overview-empty">
+        <p role="status">{category!=='all'?'当前范围内没有「'+recoveryCategories[category]+'」的运行。':'当前范围内没有运行记录。'}</p>
+        {entries.length>0 && !allRecent && <button type="button" className="subtle" data-testid="automation-overview-all-recent"
+          onClick={()=>applyFilters({range:'week',project:'',category:'all'},true)}>查看最近 7 天的全部运行</button>}
+      </div>:
       <ul className="overview-list">{(paged?visible:visible.slice(0,limit)).map((item,index)=>{
         const id=item.runId || item.key;
         const active=item.category==='running';
