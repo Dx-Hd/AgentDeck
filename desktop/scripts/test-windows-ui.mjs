@@ -6,6 +6,19 @@ import path from 'node:path';
 
 const desktop = path.resolve(import.meta.dirname, '..');
 const repository = path.dirname(desktop);
+const suites = [
+  ['smoke-delivery-record-ui.cjs', 'agentdeck-delivery-ui-'],
+  ['smoke-automation-delivery-record-ui.cjs', 'agentdeck-automation-delivery-ui-'],
+  ['smoke-tray-overview.cjs', 'ad-tray-'],
+  ['smoke-recovery-pages.cjs', 'agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'],
+  ['smoke-saved-review-ui.cjs', 'agentdeck-saved-review-', '--agentdeck-saved-review-reopened'],
+  ['smoke-dispatch-access-ui.cjs', 'agentdeck-dispatch-access-'],
+  ['smoke-composer-order-ui.cjs', 'agentdeck-composer-order-'],
+  ['smoke-project-team-ui.cjs', 'agentdeck-project-team-'],
+  ['smoke-history-search-ui.cjs', 'agentdeck-search-ui-'],
+  ['smoke-codex-rate-limits.cjs', 'agentdeck-codex-rate-ui-'],
+  ['smoke-diff-review.cjs'],
+].map(([file, prefix, ...reopenSwitches]) => ({ file, prefix, reopenSwitches, state: '未执行' }));
 
 async function stageApp(bundle) {
   const { buildMain } = await import('./build-main.mjs');
@@ -20,15 +33,24 @@ async function stageApp(bundle) {
   await buildUI(path.join(target, 'compiled'));
 }
 
-async function runSmoke(file, execute) {
+async function runSmoke(suite, execute) {
+  const { file } = suite;
   console.log('\n[Windows UI] ' + file);
+  let result;
   try {
-    const result = await execute(path.join(desktop, 'tests', file));
+    result = await execute(path.join(desktop, 'tests', file));
+    if (Number.isInteger(result.status)) suite.exitCode = result.status;
     if (result.error) throw result.error;
     if (result.signal) throw new Error('进程被 ' + result.signal + ' 终止。');
+    suite.state = suite.exitCode === undefined ? '未知' : suite.exitCode === 0 ? '通过' : '失败';
     console.log(`[Windows UI] ${file} 退出码 ${result.status}`);
     if (result.status !== 0) process.exitCode = 1;
   } catch (error) {
+    if (result?.signal || error?.code === 'ETIMEDOUT') {
+      suite.state = '中断';
+    } else {
+      suite.state = result?.pid ? '未知' : '启动错误';
+    }
     console.error(`[Windows UI] ${file} 执行失败`, error);
     process.exitCode = 1;
   }
@@ -70,17 +92,12 @@ async function main() {
       }
       return result;
     };
-    await runSmoke('smoke-delivery-record-ui.cjs', runElectron('agentdeck-delivery-ui-'));
-    await runSmoke('smoke-automation-delivery-record-ui.cjs', runElectron('agentdeck-automation-delivery-ui-'));
-    await runSmoke('smoke-tray-overview.cjs', runElectron('ad-tray-'));
-    await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'));
-    await runSmoke('smoke-saved-review-ui.cjs', runElectron('agentdeck-saved-review-', '--agentdeck-saved-review-reopened'));
-    await runSmoke('smoke-dispatch-access-ui.cjs', runElectron('agentdeck-dispatch-access-'));
-    await runSmoke('smoke-composer-order-ui.cjs', runElectron('agentdeck-composer-order-'));
-    await runSmoke('smoke-project-team-ui.cjs', runElectron('agentdeck-project-team-'));
-    await runSmoke('smoke-history-search-ui.cjs', runElectron('agentdeck-search-ui-'));
-    await runSmoke('smoke-codex-rate-limits.cjs', runElectron('agentdeck-codex-rate-ui-'));
-    await runSmoke('smoke-diff-review.cjs', script => spawnSync(process.execPath, [script], { ...options, env }));
+    for (const suite of suites) {
+      const execute = suite.prefix
+        ? runElectron(suite.prefix, ...suite.reopenSwitches)
+        : script => spawnSync(process.execPath, [script], { ...options, env });
+      await runSmoke(suite, execute);
+    }
   } finally {
     if (path.relative(scratch, await realpath(scratch))) {
       throw new Error('临时目录的位置发生变化：' + scratch);
@@ -94,4 +111,10 @@ try {
 } catch (error) {
   console.error('[Windows UI]', error);
   process.exitCode = 1;
+} finally {
+  console.log([
+    `[Windows UI] 检查汇总（${suites.length} 套）`,
+    ...suites.map(({ file, state, exitCode }) => `${file} · ${state} · 退出码 ${exitCode ?? '未知'}`),
+    `[Windows UI] 总退出码 ${process.exitCode ?? 0}`,
+  ].join('\n'));
 }
