@@ -1,5 +1,10 @@
 # AgentDeck Windows 版本记录
 
+## 2.5.84
+
+- 修复 Antigravity 返回带正文的 `agentdeck.handoff.v1` 完成回执（`action=complete`）时，因顶层 `reply` 字符串内包含反斜杠紧跟反引号（`U+005C` + `U+0060`）的 Markdown 非法 JSON 转义而被误判为「委派回执不完整」导致步骤失败的问题：在 `desktop/core/handoff.cjs` 的 `readReceipt` 中增加极窄容错，仅当原始 `JSON.parse` 失败且仅修复顶层 `reply` 字符串值内的奇数反斜杠+反引号转义后即可得到本步骤匹配的完整完成回执（`protocol === 'agentdeck.handoff.v1'`、`stepId === step.id`、`action === 'complete'`、`targetRoleId === ''`、`goal === ''`、`reply` 非空）时允许交付，并把反斜杠作为普通字符保留在 `reply` 中；引擎在 `step.rawOutput` 继续保留原始 provider 回执供追溯。
+- 严格保持安全边界与既有解析行为：原始合法 JSON、普通自由文本及代码围栏剥离逻辑完全不变；精确区分连续反斜杠奇偶数量、转义引号、合法字面反斜杠及正文内类似字段名文本；不修复 `protocol`、字段名、`stepId`、`action`、`targetRoleId`、`goal` 等控制信息，对重复 `reply` 键、未知额外字段或结构、其他非法转义、截断、错误 `stepId`、非空 `targetRoleId` 或 `goal`、`delegate`/`review` 等所有异常或非直接完成情况保持原有拒绝行为，确保不会触发额外委派或项目文件变更。
+
 ## 2.5.83
 
 - 为普通已完成且全部步骤均明确按只读权限（`access: 'read'`）且仅包含 `completed`/`skipped` 状态（至少包含一个 `completed` 步骤，排除并行、网页试改及工作流任务）的任务新增中性权限事实提示：在对话结果（覆盖单职位与多职位最终交付）及「最近完成」看板行明确提示「本轮职位按只读权限执行。」；合法的纯分析任务同样显示该客观提示。

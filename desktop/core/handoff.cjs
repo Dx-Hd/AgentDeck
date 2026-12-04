@@ -34,12 +34,125 @@ function schemaFor(step, roles) {
   } };
 }
 
+const receiptKeys = new Set(['protocol', 'stepId', 'action', 'targetRoleId', 'goal', 'reply']);
+
+function skipWs(src, index) {
+  while (index < src.length) {
+    const code = src.charCodeAt(index);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index++;
+    else break;
+  }
+  return index;
+}
+
+function scanJsonString(src, start, repairBacktickEscape) {
+  if (src[start] !== '"') return null;
+  let i = start + 1;
+  let segStart = start;
+  let out = '';
+  let repaired = false;
+  while (i < src.length) {
+    const ch = src[i];
+    const code = src.charCodeAt(i);
+    if (code < 0x20) return null;
+    if (ch === '"') {
+      out += src.slice(segStart, i + 1);
+      return { next: i + 1, raw: out, repaired };
+    }
+    if (ch === '\\') {
+      if (i + 1 >= src.length) return null;
+      const esc = src[i + 1];
+      if (esc === '`') {
+        if (!repairBacktickEscape) return null;
+        out += src.slice(segStart, i) + '\\\\`';
+        repaired = true;
+        i += 2;
+        segStart = i;
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(esc)) {
+        i += 2;
+        continue;
+      }
+      if (esc === 'u') {
+        const hex = src.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        i += 6;
+        continue;
+      }
+      return null;
+    }
+    i++;
+  }
+  return null;
+}
+
+function repairCompleteReceipt(trimmed, step) {
+  let i = skipWs(trimmed, 0);
+  if (trimmed[i] !== '{') return null;
+  let out = '{';
+  i = skipWs(trimmed, i + 1);
+  if (trimmed[i] === '}') return null;
+
+  const seen = new Set();
+  let repaired = false;
+
+  while (true) {
+    const keyToken = scanJsonString(trimmed, i, false);
+    if (!keyToken) return null;
+    let key;
+    try { key = JSON.parse(keyToken.raw); } catch { return null; }
+    if (!receiptKeys.has(key) || seen.has(key)) return null;
+    seen.add(key);
+    out += keyToken.raw;
+
+    i = skipWs(trimmed, keyToken.next);
+    if (trimmed[i] !== ':') return null;
+    out += ':';
+    i = skipWs(trimmed, i + 1);
+
+    const allowRepair = key === 'reply' && keyToken.raw === '"reply"';
+    const valToken = scanJsonString(trimmed, i, allowRepair);
+    if (!valToken) return null;
+    if (valToken.repaired) repaired = true;
+    out += valToken.raw;
+
+    i = skipWs(trimmed, valToken.next);
+    if (trimmed[i] === ',') {
+      out += ',';
+      i = skipWs(trimmed, i + 1);
+      continue;
+    }
+    if (trimmed[i] === '}') {
+      out += '}';
+      i = skipWs(trimmed, i + 1);
+      break;
+    }
+    return null;
+  }
+
+  if (i !== trimmed.length || !repaired || seen.size !== receiptKeys.size) return null;
+
+  let value;
+  try { value = JSON.parse(out); } catch { return null; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length !== receiptKeys.size || keys.some(k => !receiptKeys.has(k))) return null;
+  if (value.protocol !== protocol || value.stepId !== step?.id || value.action !== 'complete'
+    || value.targetRoleId !== '' || value.goal !== ''
+    || typeof value.reply !== 'string' || !value.reply.trim()) {
+    return null;
+  }
+  return value;
+}
+
 function readReceipt(text, step) {
   const trimmed = text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '');
   let value;
   try { value = JSON.parse(trimmed); }
   catch {
-    if (trimmed.includes('"protocol"') && trimmed.includes(protocol)) throw new Error('职位的委派回执不完整，请重试该步骤。');
+    value = repairCompleteReceipt(trimmed, step);
+    if (!value && trimmed.includes('"protocol"') && trimmed.includes(protocol)) throw new Error('职位的委派回执不完整，请重试该步骤。');
   }
   // Free-form replies and quoted @mentions are deliveries. Only the envelope
   // expressly bound to this CLI turn can dispatch another role.

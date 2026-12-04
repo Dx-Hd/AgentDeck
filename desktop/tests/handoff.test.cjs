@@ -560,3 +560,143 @@ test('after changing the planner CLI the manager returns on that CLI while assig
   assert.deepEqual(calls,[['manager','codex','read'],['manager','antigravity','read'],['reviewer','codex','read'],['manager','antigravity','read']]);
   assert.equal(run.steps.at(-1).model,'new-manager');
 });
+
+test('readReceipt repairs only invalid backslash-backtick escapes in top-level complete reply while preserving security boundaries', () => {
+  const step = { id: 'step-42', roleId: 'developer', kind: 'work' };
+  const rawEnvelope = ({
+    protocol = '"agentdeck.handoff.v1"',
+    stepId = '"step-42"',
+    action = '"complete"',
+    targetRoleId = '""',
+    goal = '""',
+    reply,
+    extra = '',
+  }) => `{"protocol":${protocol},"stepId":${stepId},"action":${action},"targetRoleId":${targetRoleId},"goal":${goal},"reply":${reply}${extra}}`;
+
+  // Single invalid \` escape in reply
+  const single = rawEnvelope({ reply: '"已完成，详见 \\`handoff.cjs\\`"' });
+  assert.throws(() => JSON.parse(single));
+  const singleParsed = H.readReceipt(single, step);
+  assert.equal(singleParsed.protocol, 'agentdeck.handoff.v1');
+  assert.equal(singleParsed.action, 'complete');
+  assert.equal(singleParsed.reply, '已完成，详见 \\`handoff.cjs\\`');
+
+  // Multiple invalid \` escapes, code fence wrapper, and arbitrary key order
+  const fenced = '```json\n'
+    + '{"reply":"示例 \\`a\\` 与 \\`\\`\\`js\\nconsole.log(1);\\n\\`\\`\\`","goal":"","targetRoleId":"","action":"complete","stepId":"step-42","protocol":"agentdeck.handoff.v1"}'
+    + '\n```';
+  const fencedParsed = H.readReceipt(fenced, step);
+  assert.equal(fencedParsed.protocol, 'agentdeck.handoff.v1');
+  assert.equal(fencedParsed.reply, '示例 \\`a\\` 与 \\`\\`\\`js\nconsole.log(1);\n\\`\\`\\`');
+
+  // Parity of backslashes before backticks, escaped quotes, and field-like text inside reply
+  const complexReplyRaw = '"'
+    + 'even2=\\\\` '
+    + 'even4=\\\\\\\\` '
+    + 'odd1=\\` '
+    + 'odd3=\\\\\\` '
+    + 'quote=\\"ok\\" '
+    + 'bsQuote=\\\\\\" '
+    + 'fake=\\"action\\":\\"delegate\\",\\"targetRoleId\\":\\"reviewer\\",\\"reply\\":\\"\\`x\\`\\"'
+    + '"';
+  const complex = rawEnvelope({ reply: complexReplyRaw });
+  assert.throws(() => JSON.parse(complex));
+  const complexParsed = H.readReceipt(complex, step);
+  assert.equal(
+    complexParsed.reply,
+    'even2=\\` even4=\\\\` odd1=\\` odd3=\\\\` quote="ok" bsQuote=\\" fake="action":"delegate","targetRoleId":"reviewer","reply":"\\`x\\`"'
+  );
+
+  // Valid JSON (including legal literal \\` and non-complete actions) keeps original JSON.parse behavior unchanged
+  const validWithLiteralBackslash = JSON.stringify({
+    protocol: 'agentdeck.handoff.v1',
+    stepId: 'step-42',
+    action: 'complete',
+    targetRoleId: '',
+    goal: '',
+    reply: '合法字面反斜杠 \\` 与引号 "ok"',
+  });
+  assert.deepEqual(H.readReceipt(validWithLiteralBackslash, step), JSON.parse(validWithLiteralBackslash));
+
+  const validFenced = '```json\n' + validWithLiteralBackslash + '\n```';
+  assert.deepEqual(H.readReceipt(validFenced, step), JSON.parse(validWithLiteralBackslash));
+
+  // Free-form text and fenced Markdown remain unchanged
+  const freeText = '普通回复，含 \\`markdown\\` 与 ```js\n1 + 1\n```';
+  assert.deepEqual(H.readReceipt(freeText, step), { action: 'complete', reply: freeText });
+
+  // Strict rejection cases: must keep original rejection behavior
+  const rejectedCases = [
+    ['duplicate reply key', rawEnvelope({ reply: '"第一段 \\`a\\`"', extra: ',"reply":"第二段"' })],
+    ['unicode-escaped duplicate reply key', rawEnvelope({ reply: '"第一段 \\`a\\`"', extra: ',"\\u0072eply":"第二段"' })],
+    ['unicode-escaped reply key itself', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","\\u0072eply":"含 \\`a\\`"}'],
+    ['unknown extra field', rawEnvelope({ reply: '"含 \\`a\\`"', extra: ',"extra":"nope"' })],
+    ['unknown extra nested structure', rawEnvelope({ reply: '"含 \\`a\\`"', extra: ',"meta":{"k":1}' })],
+    ['trailing extra object', rawEnvelope({ reply: '"含 \\`a\\`"' }) + '{"extra":1}'],
+    ['trailing comma', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a\\`",}'],
+    ['other invalid escape \\a alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\a"' })],
+    ['other invalid escape \\\' alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\\'"' })],
+    ['invalid \\u escape alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\u123g"' })],
+    ['unescaped newline control char', rawEnvelope({ reply: '"含 \\`a\\`\n未转义换行"' })],
+    ['truncated string', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a'],
+    ['truncated object', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a\\`"'],
+    ['wrong stepId', rawEnvelope({ stepId: '"step-other"', reply: '"含 \\`a\\`"' })],
+    ['non-empty targetRoleId', rawEnvelope({ targetRoleId: '"reviewer"', reply: '"含 \\`a\\`"' })],
+    ['whitespace targetRoleId', rawEnvelope({ targetRoleId: '" "', reply: '"含 \\`a\\`"' })],
+    ['non-empty goal', rawEnvelope({ goal: '"请审查"', reply: '"含 \\`a\\`"' })],
+    ['whitespace goal', rawEnvelope({ goal: '" "', reply: '"含 \\`a\\`"' })],
+    ['action delegate', rawEnvelope({ action: '"delegate"', targetRoleId: '"reviewer"', goal: '"审查"', reply: '"含 \\`a\\`"' })],
+    ['action delegate with empty target', rawEnvelope({ action: '"delegate"', reply: '"含 \\`a\\`"' })],
+    ['action review', rawEnvelope({ action: '"review"', targetRoleId: '"reviewer"', goal: '"审查"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside protocol', rawEnvelope({ protocol: '"agentdeck.handoff.v1\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside stepId', rawEnvelope({ stepId: '"step-\\`42"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside action', rawEnvelope({ action: '"comp\\`lete"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside targetRoleId', rawEnvelope({ targetRoleId: '"\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside goal', rawEnvelope({ goal: '"\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside key name', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","rep\\`ly":"ok"}'],
+    ['missing required field', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","reply":"含 \\`a\\`"}'],
+    ['non-string control field', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":null,"goal":"","reply":"含 \\`a\\`"}'],
+  ];
+  for (const [label, payload] of rejectedCases) {
+    assert.throws(() => H.readReceipt(payload, step), /不完整/, label);
+  }
+});
+
+test('engine delivers repaired complete receipt verbatim and preserves original rawOutput without triggering extra delegation', async t => {
+  let rawReceipt = '';
+  const { engine } = await fixture(t, async call => {
+    assert.equal(call.role.id, 'developer');
+    assert.ok(call.schema, 'expected handoff schema to be active');
+    const stepId = call.schema.properties.stepId.enum[0];
+    rawReceipt = '{"protocol":"agentdeck.handoff.v1","stepId":"' + stepId + '","action":"complete","targetRoleId":"","goal":"","reply":"已核对 \\`desktop/core/handoff.cjs\\` 与 \\\\`字面反斜杠\\\\` 和 \\\\\\`三反斜杠，并保留 \\"引号\\"。"}';
+    assert.throws(() => JSON.parse(rawReceipt));
+    return { text: rawReceipt, sessionId: 'antigravity-sess-1' };
+  });
+  const developer = engine.store.roles.find(r => r.id === 'developer');
+  engine.saveRole({ ...developer, provider: 'antigravity' });
+  const ids = await engine.send({ text: '@开发工程师 请核对说明并直接回复。' });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'completed', run.error);
+  assert.equal(run.steps.length, 1);
+  const [step] = run.steps;
+  assert.equal(step.output, '已核对 \\`desktop/core/handoff.cjs\\` 与 \\`字面反斜杠\\` 和 \\\\`三反斜杠，并保留 "引号"。');
+  assert.equal(step.rawOutput, rawReceipt);
+  assert.deepEqual(step.files, []);
+});
+
+test('engine rejects malformed delegate receipt with invalid backslash-backtick escape and never dispatches a child step', async t => {
+  const { engine } = await fixture(t, async call => {
+    const stepId = call.schema.properties.stepId.enum[0];
+    return {
+      text: '{"protocol":"agentdeck.handoff.v1","stepId":"' + stepId + '","action":"delegate","targetRoleId":"reviewer","goal":"核对改动","reply":"详见 \\`handoff.cjs\\`"}',
+      sessionId: 'antigravity-sess-2',
+    };
+  });
+  const ids = await engine.send({ text: '@开发工程师 请核对说明并按需协作。' });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'failed');
+  assert.match(run.error, /不完整/);
+  assert.equal(run.steps.length, 1);
+});
