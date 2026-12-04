@@ -183,11 +183,22 @@ function samplePrompt(roles) {
   return '请阅读这个示例项目，说明搜索页面怎样区分空结果和网络错误。';
 }
 
+function OverviewBack({onClick}) {
+  const button=useRef(null);
+  useEffect(()=>{
+    if(document.activeElement===document.body) button.current?.focus({preventScroll:true});
+  },[]);
+  return <button ref={button} type="button" className="subtle overview-back" data-testid="return-automation-overview" onClick={onClick}>
+    <Icon name="back" size={14}/>返回运行总览
+  </button>;
+}
+
 function App() {
   const [history]=useState(()=>new WorkspaceHistory(api,empty));
   const historyView=useSyncExternalStore(history.subscribe,history.read);
   const {workspace:snapshot,loaded}=historyView;
   const [page,setPage]=useState('chat');
+  const [overviewNavigation,setOverviewNavigation]=useState(null);
   const [boardRecent,setBoardRecent]=useState(false);
   const [boardRecentProject,setBoardRecentProject]=useState('');
   const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
@@ -205,7 +216,8 @@ function App() {
   const [visualFocus,setVisualFocus]=useState(null);
   const [retryRequest,setRetryRequest]=useState(null);
   const [sideOpen,setSideOpen]=useState(false);
-  const [railOpen,setRailOpen]=useState(()=>!window.matchMedia('(max-width: 1000px)').matches);
+  const [narrow,setNarrow]=useState(()=>window.matchMedia('(max-width: 1000px)').matches);
+  const [railOpen,setRailOpen]=useState(!narrow);
   const [notice,setNotice]=useState(null);
   const [pending,setPending]=useState(new Set());
   const locks=useRef(new Set());
@@ -228,12 +240,12 @@ function App() {
     else if(selected && historyView.id===selected && historyView.missing && !snapshot.threads.some(t=>t.id===selected)) {
       if(searchFocus?.threadId===selected){putNotice('此搜索结果的对话已移除，请重新搜索。','info');setSearchFocus(null);}
       if(jumpToRun.current?.threadId===selected){putNotice('找不到这轮任务，记录可能已被删除。');jumpToRun.current=null;}
-      if(!locks.current.has('send') && !locks.current.has('visual') && !locks.current.has('parallel')) setSelected('');
+      if(overviewNavigation?.threadId!==selected && !locks.current.has('send') && !locks.current.has('visual') && !locks.current.has('parallel')) setSelected('');
     } else storageWrite('agentdeck:last-thread',selected || '');
-  },[loaded,selected,snapshot.threads,historyView.id,historyView.missing,searchFocus,putNotice]);
+  },[loaded,selected,snapshot.threads,historyView.id,historyView.missing,searchFocus,overviewNavigation,putNotice]);
   useEffect(()=>{
     const query=window.matchMedia('(max-width: 1000px)');
-    const changed=e=>setRailOpen(!e.matches);
+    const changed=e=>{setNarrow(e.matches);setRailOpen(!e.matches);};
     query.addEventListener('change',changed);
     return ()=>query.removeEventListener('change',changed);
   },[]);
@@ -243,6 +255,7 @@ function App() {
     return ()=>clearTimeout(timer);
   },[notice]);
   function navigate(dest) {
+    setOverviewNavigation(null);
     setSearchFocus(null);
     if(dest==='search')setSearchRequest(n=>n+1);
     setSettingsOpen(false);
@@ -403,6 +416,16 @@ function App() {
         if(!window.matchMedia('(max-width: 1000px)').matches) setRailOpen(true);
       }
     }
+  }
+  function openOverviewExecution(threadId,runId,verificationId,view) {
+    if(!threadId || !runId) return;
+    openExecution(threadId,runId,verificationId);
+    setOverviewNavigation({threadId,view});
+  }
+  function returnToOverview() {
+    jumpToRun.current=null;
+    navigate('automations');
+    setOverviewNavigation(overviewNavigation);
   }
   function openSearchHit(hit) {
     if(!hit?.threadId)return;
@@ -671,6 +694,9 @@ function App() {
     page==='board' && boardRecent?'最近完成':nav.find(item=>item[0]===page)?.[2];
   const emptyChat=!thread?.runs?.length;
   const showPanel=onChat && railOpen && !waitingForHistory;
+  const canReturnToOverview=onChat && !settingsOpen && overviewNavigation?.threadId===selected;
+  const overviewBack=canReturnToOverview?<OverviewBack onClick={returnToOverview}/>:null;
+  const overviewBackInPanel=narrow && showPanel;
   const validHit=useMemo(()=>hasHistoryOrigin(searchFocus,thread),[searchFocus,thread]);
   const hit=onChat && !settingsOpen && validHit?searchFocus:null;
   useEffect(()=>{
@@ -684,6 +710,7 @@ function App() {
       <header className="topbar">
         <button type="button" className="icon-btn side-menu" title="打开导航" aria-label="打开导航" onClick={()=>setSideOpen(true)}><Icon name="menu"/></button>
         {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
+        {!overviewBackInPanel && overviewBack}
         <div className="top-title">{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></div>
         {onChat && !settingsOpen && <button type="button" className={'inspector-btn'+(railOpen?' is-on':'')} aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)}><Icon name="sidebar" size={16}/><span>项目面板</span></button>}
         {page==='board' && !boardRecent && !settingsOpen && <button type="button" className="inspector-btn" aria-label="最近完成" data-testid="task-board-completed"
@@ -710,6 +737,7 @@ function App() {
         {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
         visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
+        onOpenOverviewTask={openOverviewExecution} initialOverview={overviewNavigation?.view}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
@@ -732,7 +760,7 @@ function App() {
     </main>
     {showPanel && <><button type="button" className="inspector-shade" aria-label="收起详情面板" onClick={()=>setRailOpen(false)}/>
       <ProjectPanel key={thread?.id || project} project={project} thread={thread} runId={inspected.run} stepId={inspected.step} inspectRequest={inspected} roles={enabledRoles} visualFocus={visualFocus} onVisualSubmit={submitVisual} onVisualAccept={id=>decideVisual('visualAccept',id)} onVisualDiscard={id=>decideVisual('visualDiscard',id)} onRetry={retry} onClose={()=>setRailOpen(false)}
-        onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence}
+        onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence} overviewBack={overviewBackInPanel && overviewBack}
         environment={<EnvironmentPanel project={project} thread={thread} runId={inspected.run} stepId={inspected.step} plannedRole={plannedRole} plannedProfile={plannedProfile}
           tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
         <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>

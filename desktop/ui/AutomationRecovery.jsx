@@ -1,4 +1,4 @@
-import React,{useEffect,useMemo,useState} from 'react';
+import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
 import {filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
@@ -129,14 +129,24 @@ function useOverviewClock(range) {
 const pageSize=60;
 const noEntries=[];
 
-export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOnly=false}) {
-  const [query,setQuery]=useState(()=>({...readOverviewFilters(attentionOnly),offset:0,limit:pageSize}));
-  const [limit,setLimit]=useState(40);
+export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOnly=false,restore}) {
+  const paged=Boolean(report?.truncated);
+  const [query,setQuery]=useState(()=>{
+    if(!restore) return {...readOverviewFilters(attentionOnly),offset:0,limit:pageSize};
+    const offset=paged && restore.localIndex!==null?Math.floor(restore.localIndex/pageSize)*pageSize:restore.query.offset;
+    return {...restore.query,offset};
+  });
+  const [limit,setLimit]=useState(()=>{
+    if(!restore) return 40;
+    return !paged && restore.localIndex===null?restore.query.offset+pageSize:restore.limit;
+  });
   const [reply,setReply]=useState(null),[retry,setRetry]=useState(0);
   const [savingSummary,setSavingSummary]=useState(false),[summaryStatus,setSummaryStatus]=useState(null);
+  const section=useRef(null);
+  const returnFocus=useRef(restore?.focus);
   const {range,project,category,offset}=query;
   const now=useOverviewClock(range);
-  const key=JSON.stringify(query),paged=Boolean(report?.truncated),revision=report?.revision;
+  const key=JSON.stringify(query),revision=report?.revision;
   const entries=report?.entries || noEntries;
   function filter(field,value) {
     const next={...query,[field]:value,offset:0};
@@ -145,6 +155,10 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
     setLimit(40);
   }
   function page(value) {setQuery(old=>({...old,offset:value}));}
+  function openTask(item,index,verificationId,focusId) {
+    const taskId='automation-entry-task-'+item.runId;
+    onOpenTask(item.threadId,item.runId,verificationId,{query,limit,attentionOnly,localIndex:paged?null:index,focus:{focusId,taskId}});
+  }
   async function saveSummary() {
     setSavingSummary(true);
     setSummaryStatus(null);
@@ -180,7 +194,28 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
   const visible=paged?(data?.entries || noEntries):local.visible;
   const pageProjects=reply?.range===range?reply.data.projects:noEntries;
   const projects=useMemo(()=>paged?overviewProjects(pageProjects.map(project=>({project})),project):local.projects,[paged,pageProjects,local,project]);
-  return <section className="automation-overview" aria-label="自动化运行总览" data-testid="automation-overview">
+  useEffect(()=>{
+    if(!returnFocus.current) return;
+    const tab=document.getElementById('automation-overview-tab');
+    const active=document.activeElement;
+    if(active!==document.body && active!==tab) {
+      returnFocus.current=null;
+      return;
+    }
+    if(loading) {
+      tab?.focus({preventScroll:true});
+      return;
+    }
+    const {focusId,taskId}=returnFocus.current;
+    const button=id=>section.current?.querySelector('[data-testid="'+CSS.escape(id)+'"]');
+    const target=button(focusId) || button(taskId);
+    returnFocus.current=null;
+    if(target) {
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:'nearest'});
+    } else tab?.focus({preventScroll:true});
+  },[loading]);
+  return <section ref={section} className="automation-overview" aria-label="自动化运行总览" data-testid="automation-overview">
     <div className="overview-filters">
       <label className="field">时间范围<select value={range} data-testid="automation-overview-range" onChange={e=>filter('range',e.target.value)}><option value="today">今天</option><option value="day">最近 24 小时</option><option value="week">最近 7 天</option></select></label>
       <label className="field">项目<select value={project} data-testid="automation-overview-project" onChange={e=>filter('project',e.target.value)}><option value="">全部项目</option>{projects.map(path=><option key={path} value={path}>{path}</option>)}</select></label>
@@ -199,10 +234,11 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
     {result?.error?<div className="overview-empty" role="alert"><p>{result.error}</p><button type="button" className="subtle" onClick={()=>{setReply(null);setRetry(n=>n+1);}}>重新读取</button></div>:
       loading?<p className="overview-empty" role="status">正在读取运行记录…</p>:
       !visible.length?<p className="overview-empty" role="status">{category!=='all'?'当前范围内没有「'+recoveryCategories[category]+'」的运行。':'当前范围内没有运行记录。'}</p>:
-      <ul className="overview-list">{(paged?visible:visible.slice(0,limit)).map(item=>{
+      <ul className="overview-list">{(paged?visible:visible.slice(0,limit)).map((item,index)=>{
         const id=item.runId || item.key;
         const label=item.category==='skipped'?stateName(item.state):recoveryCategories[item.category] || stateName(item.state);
         const canOpenRule=item.ruleAvailable!==false && Boolean(item.ruleId);
+        const taskId='automation-entry-task-'+id, reviewId='overview-auto-review-'+item.runId;
         return <li key={item.key || id} data-testid={'automation-entry-'+id}>
           <div className="overview-main"><div className="overview-entry-head"><strong>{item.ruleName || '原自动化'}</strong><span className={'overview-state '+item.category}><i className={'overview-dot '+item.category}/>{label}</span></div>
             <div className="overview-meta"><span title={item.project}><Icon name="folder" size={12}/>{item.project?projectName(item.project):'项目未记录'}</span>
@@ -210,14 +246,14 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
               {item.roleName && <span>{item.roleName}</span>}</div>
             {item.canRetryDelivery && <p>任务已完成</p>}
             {item.error && <p className="overview-error">{item.error}</p>}
-            <AutomaticReviewStatus review={item.autoReview} testId={'overview-auto-review-'+item.runId}
-              onOpenLog={recordId=>onOpenTask(item.threadId,item.runId,recordId)}/>
+            <AutomaticReviewStatus review={item.autoReview} testId={reviewId}
+              onOpenLog={recordId=>openTask(item,index,recordId,reviewId+'-log')}/>
             <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} threadId={item.threadId} runId={item.runId}
               api={api} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>
           <div className="overview-links">
-            {item.threadId && item.runId && <button type="button" className="automation-link" data-testid={'automation-entry-task-'+id} onClick={()=>onOpenTask(item.threadId,item.runId)}>打开任务<Icon name="open" size={12}/></button>}
+            {item.threadId && item.runId && <button type="button" className="automation-link" data-testid={taskId} onClick={()=>openTask(item,index,undefined,taskId)}>打开任务<Icon name="open" size={12}/></button>}
             <button type="button" className="automation-link" data-testid={'automation-entry-rule-'+id} disabled={!canOpenRule} onClick={()=>onOpenRule(item.ruleId)}>{canOpenRule?'查看规则':'规则已删除'}</button>
           </div>
         </li>;

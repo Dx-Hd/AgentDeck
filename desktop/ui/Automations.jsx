@@ -164,13 +164,14 @@ function History({rule,onOpenThread,overview,api}) {
   </section>;
 }
 
-export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,api,
+export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,onOpenOverviewTask,initialOverview,api,
   startupPreference,onStartupChange,focusRuleId,workflowTemplates=[],plugins=[],initialWorkflow,onConsumeWorkflow,onOpenWorkflow,onOpenPack,tools=[],checks={},catalogs}) {
   const rules=automations?.rules || [];
   const overview=automations?.overview?.entries || [];
   const attentionCount=automations?.overview?.counts?.attention ?? overview.filter(entry=>entry.category==='attention').length;
-  const [area,setArea]=useState('rules');
-  const [attentionOnly,setAttentionOnly]=useState(false);
+  const [area,setArea]=useState(initialOverview?'overview':'rules');
+  const [attentionOnly,setAttentionOnly]=useState(initialOverview?.attentionOnly ?? false);
+  const [restore,setRestore]=useState(initialOverview);
   const [selected,setSelected]=useState('');
   const [editor,setEditor]=useState(null);
   const [confirm,setConfirm]=useState('');
@@ -194,9 +195,9 @@ export default function Automations({automations,roles=[],project='',initialComm
     setEditor({name,text,roleId,command:{pluginId,commandId,values},schedule:{type:'daily',time:'09:00'}});
     onConsumeCommand?.();
   },[initialCommand,onConsumeCommand]);
-  useEffect(()=>{if(focusRuleId){setSelected(focusRuleId);setConfirm('');setArea('rules');}},[focusRuleId]);
-  function selectArea(name,attention=false) {setAttentionOnly(attention);setArea(name);}
-  function openRule(id) {setSelected(id);setConfirm('');setArea('rules');}
+  useEffect(()=>{if(focusRuleId){setSelected(focusRuleId);setConfirm('');setRestore(null);setArea('rules');}},[focusRuleId]);
+  function selectArea(name,attention=false) {setRestore(null);setAttentionOnly(attention);setArea(name);}
+  function openRule(id) {setSelected(id);setConfirm('');selectArea('rules');}
   function tabKey(event) {
     let next;
     if(event.key==='ArrowLeft' || event.key==='ArrowRight') next=area==='rules'?'overview':'rules';
@@ -227,7 +228,7 @@ export default function Automations({automations,roles=[],project='',initialComm
         <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>}
     </div>
     {notice && <div className="automation-error" role="alert">{notice}<button type="button" className="icon-btn" onClick={()=>setNotice('')} aria-label="关闭提示"><Icon name="close" size={14}/></button></div>}
-    {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview key={attentionOnly?'attention':'overview'} report={automations?.overview} api={api} onOpenTask={onOpenThread} onOpenRule={openRule} attentionOnly={attentionOnly}/></div>:
+    {area==='overview'?<div role="tabpanel" id="automation-overview-panel" aria-labelledby="automation-overview-tab"><AutomationOverview key={attentionOnly?'attention':'overview'} report={automations?.overview} api={api} onOpenTask={onOpenOverviewTask} onOpenRule={openRule} attentionOnly={attentionOnly} restore={restore}/></div>:
       <div role="tabpanel" id="automation-rules-panel" aria-labelledby="automation-rules-tab">
     {!rules.length?<section className="automation-starters" aria-labelledby="automation-starter-title">
       <h3 id="automation-starter-title">从常用任务开始</h3>

@@ -128,6 +128,8 @@
 
 .topbar, .project-panel-bar { min-height: 52px; padding-block: 7px; }
 .topbar { gap: 8px; padding-inline: clamp(14px, 1.8vw, 28px); }
+.overview-back.subtle { flex: none; height: 29px; padding-inline: 8px; gap: 4px; font-size: 12px; }
+.project-overview-back { flex: none; padding: 7px 12px 0; }
 .top-title { display: flex; align-items: center; flex: 1; gap: 8px; overflow: hidden; }
 .top-title h1 { min-width: 0; font-size: 14px; font-weight: 630; letter-spacing: -.13px; }
 .breadcrumb { display: flex; align-items: center; min-width: 0; max-width: 38%; gap: 7px; color: var(--text-muted); font-size: 12px; }

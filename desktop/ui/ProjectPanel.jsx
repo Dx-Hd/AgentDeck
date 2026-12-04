@@ -85,7 +85,7 @@ function VisualChanges({thread,choice,project,onBack,onReview}) {
   </div>;
 }
 
-export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose,environment,children,roles,visualFocus,onVisualSubmit,onVisualAccept,onVisualDiscard,onRetry,onReview,onOpenVerification}) {
+export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose,environment,children,roles,visualFocus,onVisualSubmit,onVisualAccept,onVisualDiscard,onRetry,onReview,onOpenVerification,overviewBack}) {
   const pending=(thread?.visualEdits || []).filter(item=>item.state==='ready').length;
   const deliveryRun=thread?.runs.find(item=>item.id===runId) || thread?.runs.at(-1);
   const initialPreview=Boolean(visualFocus?.id || visualFocus?.open);
@@ -125,6 +125,7 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
     e.currentTarget.parentElement.querySelectorAll('[role=tab]')[next]?.focus();
   }
   return <section className={'project-panel project-'+tab+(expanded?' project-expanded':'')} aria-label="项目面板" data-testid="project-panel">
+    {overviewBack && <div className="project-overview-back">{overviewBack}</div>}
     <div className="project-panel-bar"><div className="project-tabs" role="tablist" aria-label="项目面板">
       {tabs.map(([id,label],i)=><button key={id} type="button" role="tab" id={group+'-'+id} aria-selected={tab===id} aria-controls={group+'-body'} tabIndex={tab===id?0:-1} data-testid={'panel-tab-'+id} onClick={()=>selectTab(id)} onKeyDown={e=>keyDown(e,i)}>{label}{id==='preview' && pending>0 && <small className="visual-pending-count" title={pending+' 处待采纳'} aria-label={pending+' 处待采纳'}>{pending}</small>}</button>)}
     </div><div className="project-panel-actions">

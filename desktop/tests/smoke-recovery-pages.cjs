@@ -16,8 +16,10 @@ const first=path.join(root,'近期项目'),older=path.join(root,'较早项目');
 for(const dir of [first,older,profile]) fs.mkdirSync(dir,{recursive:true});
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
+const {Automations}=require(path.join(bundle,'desktop/core/automations.cjs'));
 const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
+const logId='second-page-test',logText='第二页自动补测回执';
 let deliveryFile,saveChoice;
 function run(id,time,state) {
   const error=state==='failed'?'本轮交付需要处理。':'';
@@ -32,6 +34,9 @@ if(!reopened) {
     store.set('project',first);
     store.set('tools',{codex:path.join(root,'unavailable-codex.exe'),antigravity:path.join(root,'unavailable-agy.exe')});
     const recent=Array.from({length:145},(_,i)=>run('recent-'+i,Math.max(new Date(at).setHours(0,0,0,0),at-i),i===140?'failed':'completed'));
+    recent[65].verifications=[{id:logId,kind:'test',scriptId:'node:test',state:'passed',exitCode:0,log:logText,
+      startedAt:at-100,finishedAt:at-65,automaticReview:true,
+      reviewContinuation:{state:'resumed',stepId:'s-recent-65',expectedAttempt:1}}];
     const archived=recent[143];
     archived.source.name='分页后的归档规则';
     archived.source.deliveryDirectory=fs.realpathSync(first);
@@ -48,6 +53,12 @@ if(!reopened) {
 }
 
 const original=ipcMain.handle.bind(ipcMain);
+const readOverview=Automations.prototype.readOverview;
+let liveStore;
+Automations.prototype.readOverview=function(...args) {
+  liveStore=this.store;
+  return readOverview.apply(this,args);
+};
 let holdNextDelivered=false,releaseOlderRequest=null;
 const requests=[];
 const summaryRequests=[];
@@ -87,6 +98,7 @@ async function verify() {
   const dom=(fn,...args)=>web.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
   const click=id=>dom(id=>document.querySelector('[data-testid="'+id+'"]').click(),id);
   const read=(id,prop='textContent')=>dom((id,prop)=>document.querySelector('[data-testid="'+id+'"]')?.[prop],id,prop);
+  const focused=()=>dom(()=>document.activeElement?.dataset.testid);
   const select=(id,value)=>dom((id,value)=>{
     const field=document.querySelector('[data-testid="'+id+'"]');field.value=value;field.dispatchEvent(new Event('change',{bubbles:true}));
   },id,value);
@@ -174,11 +186,70 @@ async function verify() {
   assert.deepEqual(summaryRequests,Array.from({length:2},()=>({range:'day',project:first,category:'delivered'})));
   assert.equal(await read('automation-overview-page'),'61–120 / 144');
   assert.equal(await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters')),filtersBefore);
+
+  win.showInactive();
+  assert.equal(win.isVisible(),true);
+  const back='return-automation-overview',task='automation-entry-task-recent-64',log='overview-auto-review-recent-65-log';
+  async function checkDeliveredFilters() {
+    assert.equal(await read('automation-overview-range','value'),'day');
+    assert.equal(await read('automation-overview-project','value'),first);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="automation-overview-delivered"]').getAttribute('aria-pressed')),'true');
+    assert.equal(await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters')),filtersBefore);
+  }
+  async function checkSecondPageReturn(launchButton) {
+    await click(back);
+    await wait('直接回到已交付第二页',async()=>(await read('automation-overview-page'))==='61–120 / 144');
+    await wait('焦点回到原操作 '+launchButton,async()=>(await focused())===launchButton);
+    assert.equal(await read('automation-overview-tab','ariaSelected'),'true');
+    assert.equal(await read(back),undefined);
+    await checkDeliveredFilters();
+  }
+  await click(task);
+  await wait('打开第二页任务',()=>read('run-recent-64'));
+  await wait('任务返回入口获得焦点',async()=>(await focused())===back);
+  await checkSecondPageReturn(task);
+
+  await click(log);
+  await wait('打开第二页测试日志',async()=>(await read('verification-log-'+logId))===logText);
+  await wait('窄窗日志面板内可直接点击返回',()=>dom(id=>{
+    const button=document.querySelector('.project-panel [data-testid="'+id+'"]');
+    if(!button) return false;
+    const box=button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+  },back));
+  await checkSecondPageReturn(log);
+
+  await click(log);
+  await wait('再打开第二页测试日志',async()=>(await read('verification-log-'+logId))===logText);
+  await click('panel-close');
+  await wait('关闭日志面板后仍可从任务返回',()=>dom(id=>document.querySelector('.topbar [data-testid="'+id+'"]')?.checkVisibility(),back));
+  await checkSecondPageReturn(log);
+
+  await click(task);
+  await wait('打开待删除记录',()=>read('run-recent-64'));
+  const recentThread=liveStore.threads.get('recent');
+  liveStore.save({...recentThread,runs:recentThread.runs.filter(item=>item.id!=='recent-64').map((item,index)=>
+    index<59 || item.state!=='completed'?item:{...item,state:'cancelled'})});
+  const afterChange=requests.length;
+  await click(back);
+  await wait('原页越界时查询第一页',()=>read('automation-entry-recent-0'));
+  assert.deepEqual(requests.slice(afterChange).map(query=>query.offset),[60,0]);
+  assert.equal(await read('automation-overview-page'),undefined);
+  assert.equal(await read('automation-entry-recent-64'),undefined);
+  assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),59);
+  await wait('已删除记录的焦点落在总览标签',async()=>(await focused())==='automation-overview-tab');
+  await checkDeliveredFilters();
+  console.log('PASS · 第二页分别打开任务和测试日志后返回，保留三个筛选和页码，焦点回到原操作。窄窗可直接返回或先关闭日志。删除原记录并缩短匹配列表后校正到第一页。');
+
   await click('automation-overview-attention');
   await wait('组合筛选的待处理任务',()=>read('automation-entry-recent-140'));
   await click('automation-entry-task-recent-140');
   await wait('跳到对应任务轮次',()=>read('run-recent-140'));
-  await openOverview();
+  await click('thread-recent');
+  assert.equal(await read(back),undefined);
+  await click('nav-automations');
+  await wait('主导航仍先进入规则页',async()=>(await read('automation-rules-tab','ariaSelected'))==='true');
+  await click('automation-overview-tab');
   await checkSavedFilters();
   await click('automation-rules-tab');
   await click('automation-attention-shortcut');
