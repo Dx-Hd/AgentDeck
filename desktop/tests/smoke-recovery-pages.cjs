@@ -6,7 +6,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
-const reopened=app.commandLine.hasSwitch('agentdeck-overview-reopened');
+const rulesReopened=app.commandLine.hasSwitch('agentdeck-rules-reopened');
+const reopened=rulesReopened || app.commandLine.hasSwitch('agentdeck-overview-reopened');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-recovery-pages-[a-f\d]{32}$/.test(path.basename(root)) ||
   path.basename(profile)!=='profile' || fs.existsSync(path.join(profile,'workspace.sqlite'))!==reopened) {
   console.error('隔离测试目录与启动阶段不匹配。');app.exit(1);return;
@@ -158,11 +159,12 @@ async function verify() {
   const select=(id,value)=>dom((id,value)=>{
     const field=document.querySelector('[data-testid="'+id+'"]');field.value=value;field.dispatchEvent(new Event('change',{bubbles:true}));
   },id,value);
-  const openOverview=async()=>{
+  const savedPreferences=()=>dom(()=>localStorage.getItem('agentdeck:automation-overview-filters'));
+  const remember=()=>savedPreferences().then(saved=>JSON.parse(saved)?.area);
+  const enterAutomations=async(area)=>{
     await wait('自动化入口',()=>read('nav-automations'));
     await click('nav-automations');
-    await wait('运行总览入口',()=>read('automation-overview-tab'));
-    await click('automation-overview-tab');
+    await wait('主导航进入自动化 '+area,async()=>(await read('automation-'+area+'-tab','ariaSelected'))==='true');
   };
   async function checkSavedFilters() {
     await wait('恢复筛选后的任务',async()=>
@@ -173,17 +175,43 @@ async function verify() {
     assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),1);
     assert.ok(requests.some(query=>query.range==='day' && query.project===first && query.category==='attention' && query.offset===0));
   }
-  if(reopened) {
-    await openOverview();
+  if(rulesReopened) {
+    await enterAutomations('rules');
+    assert.equal(await remember(),'rules');
+    await click('automation-overview-tab');
     await checkSavedFilters();
-    console.log('PASS · 退出并重开同一档案后恢复时间范围、项目、处理状态和匹配任务。');
+    console.log('PASS · 第二次重开同一档案，主导航直接恢复规则，切回总览仍保留三个筛选。');
+    return;
+  }
+  if(reopened) {
+    await enterAutomations('overview');
+    await checkSavedFilters();
+    await dom(()=>{
+      const tab=document.querySelector('#automation-overview-tab');
+      tab.focus();
+      tab.dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
+    });
+    await wait('键盘切换到规则',async()=>(await read('automation-rules-tab','ariaSelected'))==='true' && (await focused())==='automation-rules-tab');
+    assert.equal(await remember(),'rules');
+    console.log('PASS · 首次重开同一档案，主导航直接恢复运行总览及三个筛选，键盘切换规则保存成功。');
     return;
   }
   const summary=await wait('已截断的快照',()=>dom(async()=>{const snapshot=await window.agentDeck.snapshot();return snapshot.automations?.overview?.truncated?snapshot.automations.overview:false;}));
   assert.equal(summary.entries.length,120);assert.equal(summary.total,148);
-  await click('nav-automations');
+  await enterAutomations('rules');
+  assert.equal(await savedPreferences(),null);
+  await click('nav-chat');
+  await dom(()=>localStorage.setItem('agentdeck:automation-overview-filters','{'));
+  await enterAutomations('rules');
+  assert.equal(await savedPreferences(),'{');
+  await click('nav-chat');
+  await dom(()=>localStorage.setItem('agentdeck:automation-overview-filters',JSON.stringify({range:'day',project:'',category:'all'})));
+  await enterAutomations('rules');
   await wait('待处理快捷入口',()=>read('automation-attention-shortcut'));
   await click('automation-overview-tab');
+  assert.equal(await read('automation-overview-range','value'),'day');
+  await select('automation-overview-range','today');
+  console.log('PASS · 新档案、损坏数据和仅含旧筛选的档案默认进入规则，旧筛选仍可恢复。');
   await wait('第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
   await click('automation-overview-more');
   await wait('第二页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
@@ -342,6 +370,20 @@ async function verify() {
   },back));
   await checkSecondPageReturn(ruleLink);
 
+  await click('automation-entry-task-recent-67');
+  await wait('任务提供指定规则入口',()=>dom(()=>Boolean(document.querySelector('[data-testid="run-recent-67"] [data-testid="source-automation"]'))));
+  await dom(()=>document.querySelector('[data-testid="run-recent-67"] [data-testid="source-automation"]').click());
+  await wait('任务直接打开指定规则',async()=>(await read('automation-rule-removable-rule','ariaCurrent'))==='true');
+  assert.equal(await read('automation-rules-tab','ariaSelected'),'true');
+  assert.equal(await read(back),undefined);
+  assert.equal(await remember(),'overview');
+  await enterAutomations('overview');
+  await wait('主导航重新进入总览第一页',async()=>(await read('automation-overview-page'))==='1–60 / 144');
+  await click('automation-overview-more');
+  await wait('回到总览第二页',()=>read(removableLink));
+  await checkDeliveredFilters();
+  console.log('PASS · 从任务直达指定规则，重新点主导航仍打开记忆中的运行总览。');
+
   await click(removableLink);
   await wait('打开可删除规则',async()=>(await read('automation-rule-removable-rule','ariaCurrent'))==='true');
   await click('automation-remove-removable-rule');
@@ -373,11 +415,11 @@ async function verify() {
   await wait('待处理总览打开原任务并显示相同验证原因',async()=>/项目测试（npm:test）失败/.test(await read('run-attention-recent-140')));
   await click('thread-recent');
   assert.equal(await read(back),undefined);
-  await click('nav-automations');
-  await wait('主导航仍先进入规则页',async()=>(await read('automation-rules-tab','ariaSelected'))==='true');
-  await click('automation-overview-tab');
+  await enterAutomations('overview');
   await checkSavedFilters();
   await click('automation-rules-tab');
+  const savedRules=await savedPreferences();
+  assert.equal(await remember(),'rules');
   await click('automation-attention-shortcut');
   await wait('需要处理快捷入口包含另一项目',()=>read('automation-entry-older-attention'));
   assert.equal(await read('automation-overview-range','value'),'week');
@@ -397,6 +439,8 @@ async function verify() {
   await wait('从单职位任务顶部打开原失败日志',async()=>(await read('verification-log-single-failed-check'))===singleLog);
   await click(back);
   await wait('返回单职位待处理记录',()=>read('automation-entry-older-attention'));
+  assert.equal(await savedPreferences(),savedRules);
+  await enterAutomations('rules');
   await click('automation-overview-tab');
   await checkSavedFilters();
   assert.ok(requests.some(query=>query.offset===120) && requests.some(query=>query.project===older && query.category==='skipped'));

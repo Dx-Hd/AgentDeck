@@ -4,7 +4,7 @@ import {ConditionFields,conditionLines,editConditions,readConditions} from './De
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
 import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
-import {automationStates as states} from './recovery-view.mjs';
+import {automationStates as states,readAutomationArea,writeAutomationArea} from './recovery-view.mjs';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -174,10 +174,13 @@ export default function Automations({automations,roles=[],project='',initialComm
   const rules=automations?.rules || [];
   const overview=automations?.overview?.entries || [];
   const attentionCount=automations?.overview?.counts?.attention ?? overview.filter(entry=>entry.category==='attention').length;
-  const [area,setArea]=useState(initialOverview?'overview':'rules');
+  const [area,setArea]=useState(()=>{
+    if(focusRuleId || initialCommand || initialWorkflow) return 'rules';
+    return initialOverview?'overview':readAutomationArea();
+  });
   const [attentionOnly,setAttentionOnly]=useState(initialOverview?.attentionOnly ?? false);
   const [restore,setRestore]=useState(initialOverview);
-  const [selected,setSelected]=useState('');
+  const [selected,setSelected]=useState(focusRuleId || '');
   const [editor,setEditor]=useState(null);
   const [confirm,setConfirm]=useState('');
   const [notice,setNotice]=useState('');
@@ -200,8 +203,11 @@ export default function Automations({automations,roles=[],project='',initialComm
     setEditor({name,text,roleId,command:{pluginId,commandId,values},schedule:{type:'daily',time:'09:00'}});
     onConsumeCommand?.();
   },[initialCommand,onConsumeCommand]);
-  useEffect(()=>{if(focusRuleId){setSelected(focusRuleId);setConfirm('');setRestore(null);setArea('rules');}},[focusRuleId]);
   function selectArea(name,attention=false) {setRestore(null);setAttentionOnly(attention);setArea(name);}
+  function selectTab(name) {
+    if(name!==area) writeAutomationArea(name);
+    selectArea(name);
+  }
   function openRule(id,view) {
     setSelected(id);
     setConfirm('');
@@ -215,7 +221,7 @@ export default function Automations({automations,roles=[],project='',initialComm
     else if(event.key==='Home') next='rules';
     else if(event.key==='End') next='overview';
     else return;
-    event.preventDefault();selectArea(next);event.currentTarget.querySelector('#automation-'+next+'-tab')?.focus();
+    event.preventDefault();selectTab(next);event.currentTarget.querySelector('#automation-'+next+'-tab')?.focus();
   }
   function open(initial={}) {setNotice('');setConfirm('');setEditor(initial);}
   async function act(key,operation) {
@@ -234,7 +240,7 @@ export default function Automations({automations,roles=[],project='',initialComm
       <button type="button" className="primary" onClick={()=>open()} data-testid="automation-new"><Icon name="plus" size={15}/>新建规则</button></header>
     <div className="automation-view-switch"><div role="tablist" aria-label="自动化视图" onKeyDown={tabKey}>
       {[['rules','规则'],['overview','运行总览']].map(([id,label])=><button type="button" key={id} role="tab" aria-controls={'automation-'+id+'-panel'}
-        aria-selected={area===id} tabIndex={area===id?0:-1} id={'automation-'+id+'-tab'} data-testid={'automation-'+id+'-tab'} onClick={()=>selectArea(id)}>{label}</button>)}</div>
+        aria-selected={area===id} tabIndex={area===id?0:-1} id={'automation-'+id+'-tab'} data-testid={'automation-'+id+'-tab'} onClick={()=>selectTab(id)}>{label}</button>)}</div>
       {area==='rules' && (restore?<OverviewBack reveal onClick={()=>setArea('overview')}/>:attentionCount>0 &&
         <button className="automation-attention-shortcut" type="button" data-testid="automation-attention-shortcut" onClick={()=>selectArea('overview',true)}>
           <i className="overview-dot attention"/>近 7 天有 {attentionCount} 项待处理<Icon name="chevron" size={12}/></button>)}

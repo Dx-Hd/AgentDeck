@@ -190,6 +190,7 @@ function App() {
   const {workspace:snapshot,loaded}=historyView;
   const [page,setPage]=useState('chat');
   const [overviewNavigation,setOverviewNavigation]=useState(null);
+  const [automationVisit,setAutomationVisit]=useState(0);
   const [boardRecent,setBoardRecent]=useState(false);
   const [boardRecentProject,setBoardRecentProject]=useState('');
   const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
@@ -249,6 +250,7 @@ function App() {
     setOverviewNavigation(null);
     setSearchFocus(null);
     if(dest==='search')setSearchRequest(n=>n+1);
+    if(dest==='automations')setAutomationVisit(n=>n+1);
     setSettingsOpen(false);
     setPageTarget('');
     setPackTarget('');
@@ -727,7 +729,7 @@ function App() {
           tools={snapshot.tools} mentionRoles={snapshot.roles} parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
         {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
-        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
+        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
         onOpenOverviewTask={openOverviewExecution} initialOverview={overviewNavigation?.view}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>

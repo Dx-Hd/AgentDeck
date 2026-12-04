@@ -58,8 +58,8 @@ test('rolling 24 hours uses the same cross-midnight bounds for rows, counts and 
   assert.equal(queryOverview({...report,generatedAt:now+1},query).entries.some(item=>item.key==='edge'),false);
 });
 
-test('overview preferences restore the three filters and keep old-profile defaults',async t=>{
-  const {readOverviewFilters,writeOverviewFilters}=await ui;
+test('automation tab and overview filters share preferences without overwriting each other',async t=>{
+  const {readAutomationArea,writeAutomationArea,readOverviewFilters,writeOverviewFilters}=await ui;
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
   const values=new Map();
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
@@ -71,12 +71,26 @@ test('overview preferences restore the three filters and keep old-profile defaul
   });
   const defaults={range:'today',project:'',category:'all'};
   assert.deepEqual(readOverviewFilters(),defaults);
+  assert.equal(readAutomationArea(),'rules');
   const filters={range:'day',project:'D:\\Work',category:'attention'};
   writeOverviewFilters({...filters,offset:120,limit:60});
   assert.deepEqual(readOverviewFilters(),filters);
   assert.deepEqual(JSON.parse(values.values().next().value),filters);
+  assert.equal(readAutomationArea(),'rules');
+  writeAutomationArea('overview');
   assert.deepEqual(readOverviewFilters(true),{range:'week',project:'',category:'attention'});
   assert.deepEqual(readOverviewFilters(),filters);
-  values.set(values.keys().next().value,'{');
-  assert.deepEqual(readOverviewFilters(),defaults);
+  writeOverviewFilters({...filters,range:'week'});
+  assert.equal(readAutomationArea(),'overview');
+  writeAutomationArea('rules');
+  assert.deepEqual(readOverviewFilters(),{...filters,range:'week'});
+  const key=values.keys().next().value;
+  values.set(key,JSON.stringify({...filters,area:['overview']}));
+  assert.equal(readAutomationArea(),'rules');
+  assert.deepEqual(readOverviewFilters(),filters);
+  for(const corrupt of ['{','null','[]']) {
+    values.set(key,corrupt);
+    assert.equal(readAutomationArea(),'rules');
+    assert.deepEqual(readOverviewFilters(),defaults);
+  }
 });

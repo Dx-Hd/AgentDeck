@@ -51,7 +51,7 @@ async function main() {
   try {
     const bundle = path.join(scratch, 'app');
     await stageApp(bundle);
-    const runElectron = (prefix, reopenSwitch) => async script => {
+    const runElectron = (prefix, ...reopenSwitches) => async script => {
       const root = path.join(scratch, prefix + randomUUID().replaceAll('-', ''));
       const profile = path.join(root, 'profile');
       await mkdir(root);
@@ -63,13 +63,16 @@ async function main() {
       };
       delete electronEnv.ELECTRON_RUN_AS_NODE;
       const args = [script, '--user-data-dir=' + profile];
-      const result = spawnSync(electron, args, { ...options, env: electronEnv });
-      if (!reopenSwitch || result.status !== 0) return result;
-      return spawnSync(electron, [...args, reopenSwitch], { ...options, env: electronEnv });
+      let result = spawnSync(electron, args, { ...options, env: electronEnv });
+      for (const reopenSwitch of reopenSwitches) {
+        if (result.status !== 0) break;
+        result = spawnSync(electron, [...args, reopenSwitch], { ...options, env: electronEnv });
+      }
+      return result;
     };
     await runSmoke('smoke-delivery-record-ui.cjs', runElectron('agentdeck-delivery-ui-'));
     await runSmoke('smoke-automation-delivery-record-ui.cjs', runElectron('agentdeck-automation-delivery-ui-'));
-    await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', '--agentdeck-overview-reopened'));
+    await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'));
     await runSmoke('smoke-saved-review-ui.cjs', runElectron('agentdeck-saved-review-', '--agentdeck-saved-review-reopened'));
     await runSmoke('smoke-dispatch-access-ui.cjs', runElectron('agentdeck-dispatch-access-'));
     await runSmoke('smoke-composer-order-ui.cjs', runElectron('agentdeck-composer-order-'));

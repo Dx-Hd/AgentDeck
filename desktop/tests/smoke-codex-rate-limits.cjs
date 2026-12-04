@@ -311,6 +311,8 @@ async function verify() {
     return value?.includes(queuedReason) && value;
   }), /已跳过/);
   await click('nav-automations');
+  await wait('主导航恢复运行总览页签', async () => (await read('automation-overview-tab', 'ariaSelected')) === 'true');
+  await click('automation-rules-tab');
   await wait('返回规则列表', () => read('automation-rule-'+waiting.id, 'tagName'));
   await click('automation-rule-'+waiting.id);
   await click('automation-edit-'+waiting.id);

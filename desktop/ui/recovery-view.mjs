@@ -11,20 +11,35 @@ export const recoveryStatuses={reserved:'等待重试',running:'重试中',compl
 
 const overviewPreferenceKey='agentdeck:automation-overview-filters';
 
+function readOverviewPreferences() {
+  try {
+    const saved=JSON.parse(storageRead(overviewPreferenceKey));
+    if(saved && typeof saved==='object' && !Array.isArray(saved)) return saved;
+  } catch {}
+  return {};
+}
+
+export function readAutomationArea() {
+  return readOverviewPreferences().area==='overview'?'overview':'rules';
+}
+
+export function writeAutomationArea(area) {
+  storageWrite(overviewPreferenceKey,JSON.stringify({...readOverviewPreferences(),area}));
+}
+
 export function readOverviewFilters(attentionOnly=false) {
   if(attentionOnly) return {range:'week',project:'',category:'attention'};
-  let saved;
-  try {saved=JSON.parse(storageRead(overviewPreferenceKey));} catch {}
-  const category=saved?.category;
+  const {range,project,category}=readOverviewPreferences();
   return {
-    range:overviewRanges.includes(saved?.range)?saved.range:'today',
-    project:typeof saved?.project==='string' && saved.project.length<=4096?saved.project:'',
+    range:overviewRanges.includes(range)?range:'today',
+    project:typeof project==='string' && project.length<=4096?project:'',
     category:typeof category==='string' && Object.hasOwn(recoveryCategories,category)?category:'all',
   };
 }
 
 export function writeOverviewFilters({range,project,category}) {
-  storageWrite(overviewPreferenceKey,JSON.stringify({range,project,category}));
+  const {area}=readOverviewPreferences();
+  storageWrite(overviewPreferenceKey,JSON.stringify({range,project,category,area}));
 }
 
 export function filterOverview(entries,{range='today',project='',category='',now=Date.now()}={}) {
