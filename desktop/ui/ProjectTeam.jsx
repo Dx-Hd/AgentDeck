@@ -1,12 +1,13 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import PluginDialog from './PluginDialog.jsx';
 import {Icon,projectName,providerOptions,useProviderName} from './components.jsx';
 import {EffortField,ModelField,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
+import {effortDefaults} from './model-defaults.mjs';
 import './project-team.css';
 
 const readableError=error=>String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
 
-export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,fetchVerification}) {
+export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,onSave,onClose,fetchVerification,fetchTeamDraft}) {
   const providerName=useProviderName();
   const [selected,setSelected]=useState(()=>team?.roleIds || roles.filter(role=>role.enabled!==false).map(role=>role.id));
   const [profiles,setProfiles]=useState(()=>team?.profiles || {});
@@ -15,13 +16,21 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
-  const [busy,setBusy]=useState(false);
+  const [activity,setActivity]=useState('');
+  const [inherited,setInherited]=useState(null);
   const [error,setError]=useState('');
+  const mounted=useRef(false);
+  const busy=Boolean(activity),saving=activity==='save';
   const fallbackTools=catalogs.providers.filter(tool=>tool.available && (!tool.access || tool.access.includes('read')));
   const fallbackProvider=reviewFallback?.provider || '';
   const fallbackTool=fallbackTools.find(tool=>tool.id===fallbackProvider);
   const fallbackCatalog=catalogs.entries[fallbackProvider];
   useVisibleCatalogs(catalogs,[...selected.map(id=>profiles[id]?.provider),fallbackTool?.id].filter(Boolean));
+
+  useEffect(()=>{
+    mounted.current=true;
+    return ()=>{mounted.current=false;};
+  },[]);
 
   useEffect(()=>{
     if(!fetchVerification) return;
@@ -49,9 +58,45 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
       return next;
     });
   }
+  async function inherit(source) {
+    if(busy || !source) return;
+    setActivity('inherit');
+    setError('');
+    try {
+      const draft=await fetchTeamDraft(project,source);
+      if(!mounted.current) return;
+      const profiles=Object.entries(draft.profiles);
+      const choices=[...profiles.map(([,choice])=>choice),draft.reviewFallback].filter(Boolean);
+      const available=new Set(catalogs.providers.filter(tool=>tool.available).map(tool=>tool.id));
+      const providers=[...new Set(choices.filter(choice=>(choice.model || choice.effort) &&
+        available.has(choice.provider)).map(choice=>choice.provider))];
+      const results=await Promise.all(providers.map(async provider=>[provider,await catalogs.load(provider,true)]));
+      if(!mounted.current) return;
+      const entries=new Map(results);
+      const skipped=[...draft.skipped];
+      function usable(choice,label) {
+        const entry=entries.get(choice.provider);
+        let reason='';
+        if(!available.has(choice.provider)) reason='执行工具不可用';
+        else if(!choice.model && !choice.effort) return true;
+        else if(entry?.status!=='ready') reason='无法核对模型目录';
+        else if(choice.model && !entry.models.some(model=>model.id===choice.model)) reason='模型已不在目录中';
+        else if(choice.effort && !effortDefaults(entry,choice.model).efforts.includes(choice.effort)) reason='思考强度已不可用';
+        if(reason) skipped.push(label+'（'+reason+'）');
+        return !reason;
+      }
+      const nextProfiles=profiles.filter(([id,choice])=>usable(choice,'「'+(roles.find(role=>role.id===id)?.name || id)+'」的项目模型'));
+      const fallback=draft.reviewFallback && usable(draft.reviewFallback,'备用审查模型')?draft.reviewFallback:null;
+      setSelected(draft.roleIds);
+      setProfiles(Object.fromEntries(nextProfiles));
+      setReviewFallback(fallback);
+      setInherited({source,skipped});
+    } catch(err) {if(mounted.current) setError(readableError(err));}
+    finally {if(mounted.current) setActivity('');}
+  }
   async function save(reset=false) {
     if(busy) return;
-    setBusy(true);
+    setActivity('save');
     setError('');
     try {
       if(!reset && reviewFallback && reviewFallback!==team?.reviewFallback) {
@@ -67,16 +112,34 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
-    finally {setBusy(false);}
+    finally {setActivity('');}
   }
 
-  return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={busy} onClose={onClose} actions={<>
+  return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={saving} onClose={onClose} actions={<>
     {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback?'恢复项目默认':'沿用全局职位'}</button>}
-    <button className="subtle" type="button" disabled={busy} onClick={onClose}>取消</button>
+    <button className="subtle" type="button" disabled={saving} onClick={onClose} data-testid="project-team-cancel">取消</button>
     <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
     <p className="team-path" title={project}>{project}</p>
-    <div className="team-roles">{roles.map(role=>{
+    {fetchTeamDraft && teamSources.length>0 && <section className="team-source">
+      {teamSources.length===1?<button className="subtle" type="button" disabled={busy} title={teamSources[0]}
+        data-testid="project-team-source" onClick={()=>inherit(teamSources[0])}>从其他项目沿用团队 · {projectName(teamSources[0])}</button>
+        :<label className="field">从其他项目沿用团队
+          <select value="" disabled={busy} data-testid="project-team-source" onChange={event=>inherit(event.target.value)}>
+            <option value="">选择来源项目</option>
+            {teamSources.map(source=><option key={source} value={source}>{source}</option>)}
+          </select>
+        </label>}
+      {activity==='inherit' && <p role="status">正在核对来源团队…</p>}
+      {inherited && <div role="status" data-testid="project-team-source-result">
+        <p>来源项目 · {inherited.source}</p>
+        {inherited.skipped.length>0 && <>
+          <p>已跳过</p>
+          <ul>{inherited.skipped.map(reason=><li key={reason}>{reason}</li>)}</ul>
+        </>}
+      </div>}
+    </section>}
+    <div className="team-roles" inert={busy}>{roles.map(role=>{
       const manager=role.id==='manager', enabled=role.enabled!==false;
       const checked=enabled && (manager || selected.includes(role.id));
       const profile=profiles[role.id];
@@ -101,7 +164,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
         </div>}
       </section>;
     })}</div>
-    <section className="team-test">
+    <section className="team-test" inert={busy}>
       <label className="field">备用审查工具
         <select value={fallbackProvider} disabled={busy} data-testid="project-team-review-fallback-provider" onChange={event=>{
           const provider=event.target.value;
@@ -121,7 +184,7 @@ export default function ProjectTeam({project,roles,team,catalogs,onSave,onClose,
       </div>}
       <p>只读审查始终没有正文，且工具已结束或本机确认等待答复超时时，备用模型在原步骤接手，每轮最多一次。</p>
     </section>
-    {fetchVerification && <section className="team-test">
+    {fetchVerification && <section className="team-test" inert={busy}>
       {[
         {id:'required-test',label:'结项前必跑测试',empty:'按需运行',value:requiredTest,setValue:setRequiredTest},
         {id:'auto-review-test',label:'审查待验证时自动测试',empty:'关闭',value:autoReviewTest,setValue:setAutoReviewTest},

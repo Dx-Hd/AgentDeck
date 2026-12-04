@@ -1,5 +1,9 @@
 .plugin-dialog[data-testid="project-team-editor"] { width: min(660px, calc(100vw - 28px)); }
 .team-path { overflow-wrap: anywhere; color: var(--text-muted); font-size: 12px; }
+.team-source { margin: 0 0 12px; }
+.team-source button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.team-source p, .team-source ul { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.team-source ul { padding-inline-start: 20px; }
 .team-roles { display: grid; gap: 8px; }
 .team-role { border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; }
 .team-role-head { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }

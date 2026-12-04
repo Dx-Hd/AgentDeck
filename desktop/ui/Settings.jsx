@@ -88,7 +88,7 @@ function RoleEditor({editing,roles,pending,onSave,onClose,catalogs}) {
   </dialog>;
 }
 
-export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,onProjectTeam,fetchVerification}) {
+export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,teamSources,fetchTeamDraft,onProjectTeam,fetchVerification}) {
   const providerName=useProviderName();
   const [editing,setEditing]=useState(null);
   const [teamOpen,setTeamOpen]=useState(false);
@@ -115,7 +115,7 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
         <div className="role-card-head"><Avatar role={role}/><h2>{role.name}</h2>{!enabled && <span className="inactive-label">已停用</span>}<button className="icon-btn" type="button" aria-label={'编辑'+role.name} title="编辑职位" disabled={pending} data-testid={'edit-role-'+role.id} onClick={()=>setEditing({mode:'edit',initial:role})}><Icon name="edit" size={16}/></button></div>
         <p>{role.prompt}</p>
         <div className="role-card-foot"><span><Icon name="terminal" size={14}/>{providerName(role.provider)}</span><span>{role.access==='write'?'可修改文件':'只读'}</span></div>
-        <div className="role-model">{role.model?modelName(catalog,role.model):'CLI 默认'+(catalog.defaultModel?' · '+modelName(catalog,''):'')}{role.effort?' · '+effortName(role.effort):''}</div>
+        <div className="role-model">{role.model?modelName(catalog,role.model):'CLI 默认'+(catalog?.defaultModel?' · '+modelName(catalog,''):'')}{role.effort?' · '+effortName(role.effort):''}</div>
         <div className="role-card-actions">
           <button type="button" disabled={pending} aria-label={'复制'+role.name} data-testid={'duplicate-role-'+role.id} onClick={()=>copy(role)}>复制职位</button>
           <button type="button" disabled={pending || manager} title={manager?'该职位负责调度，始终启用':undefined} data-testid={'toggle-role-'+role.id} onClick={()=>toggle(role)}>{manager?'调度入口 · 始终启用':enabled?'停用':'重新启用'}</button>
@@ -124,7 +124,8 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
     })}</div>
     {editing && <RoleEditor editing={editing} roles={roles} onSave={editing.mode==='edit'?onSave:onCreate} onClose={()=>setEditing(null)} pending={pending} catalogs={catalogs}/>}
     {teamOpen && project && <ProjectTeam key={project} project={project} roles={roles} team={team} catalogs={catalogs}
-      onSave={onProjectTeam} fetchVerification={fetchVerification} onClose={()=>setTeamOpen(false)}/>}
+      teamSources={teamSources} fetchTeamDraft={fetchTeamDraft} onSave={onProjectTeam}
+      fetchVerification={fetchVerification} onClose={()=>setTeamOpen(false)}/>}
   </div></div>;
 }
 

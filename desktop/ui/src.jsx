@@ -710,6 +710,8 @@ function App() {
           recent={boardRecent} recentProject={boardRecentProject} onRecentProjectChange={setBoardRecentProject}
           onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
         :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
+          teamSources={Object.keys(snapshot.projectTeams || {}).filter(key=>key!==projectTeamKey(project)).sort()}
+          fetchTeamDraft={api?.projectTeamDraft}
           onProjectTeam={api?.saveProjectTeam? team=>changeRole(()=>api.saveProjectTeam({project,team}),'项目团队已保存'):undefined}
           fetchVerification={api?.projectTeamVerification}
         onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}

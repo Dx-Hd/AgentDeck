@@ -263,6 +263,33 @@ class Store {
       return team?[[key,team]]:[];
     }));
   }
+  projectTeamDraft(project,source) {
+    const key=projectKey(project),records=this.settings.get(projectTeamsKey);
+    // Source IDs are existing Store keys. Looking one up never opens its directory.
+    const saved=key && typeof source==='string' && source!==key && plainRecord(records) &&
+      Object.hasOwn(records,source)?records[source]:null;
+    if (!plainRecord(saved) || !Array.isArray(saved.roleIds)) throw new Error('找不到可沿用的其他项目团队。');
+
+    const members=new Set(['manager',...saved.roleIds]);
+    const roles=this.roles.filter(role=>members.has(role.id) && role.enabled!==false);
+    const roleIds=roles.map(role=>role.id);
+    const names=new Map(this.roles.map(role=>[role.id,role.name]));
+    const skipped=[...members].filter(id=>!roleIds.includes(id))
+      .map(id=>'职位「'+(names.get(id) || id)+'」已停用或不存在');
+    const choices=plainRecord(saved.profiles)?saved.profiles:{};
+    const profiles=[];
+    for(const role of roles) {
+      if(!Object.hasOwn(choices,role.id)) continue;
+      try { profiles.push([role.id,this.checkedTeamProfile(role,choices[role.id])]); }
+      catch { skipped.push('「'+role.name+'」的项目模型设置已失效'); }
+    }
+    let reviewFallback=null;
+    if (saved.reviewFallback!=null) {
+      try { reviewFallback=this.checkedReviewFallback(saved.reviewFallback); }
+      catch { skipped.push('备用审查模型设置已失效'); }
+    }
+    return {roleIds,profiles:Object.fromEntries(profiles),reviewFallback,skipped};
+  }
   projectRoles(project) {
     return projectRolesFor(this.roles,this.projectTeam(project));
   }

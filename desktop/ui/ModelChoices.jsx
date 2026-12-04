@@ -42,6 +42,7 @@ export function useModelCatalogs(api,project,threadId,tools) {
       cache.current.set(key,result);
       redraw(n=>n+1);
     }
+    return result;
   },[api,keys,threadId]);
   const invalidate=useCallback(provider=>{
     for(const [key,entry] of cache.current) if(!provider || entry.provider===provider) cache.current.delete(key);
