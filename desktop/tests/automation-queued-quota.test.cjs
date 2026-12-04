@@ -32,6 +32,7 @@ const {Store}=require('../core/store.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
 const {saveAutomationOverviewSummary}=require('../core/automation-overview-summary.cjs');
+const {WorkspaceFeed}=require('../core/workspace-feed.cjs');
 
 const usage=usedPercent=>({rateLimits:{primary:{usedPercent:5},secondary:{usedPercent}}});
 async function waitFor(read) {
@@ -65,31 +66,37 @@ async function fixture(t) {
 
   function open(file) {
     const store=new Store(file);
+    const updates=[];
     const engine=new Engine(store,{
       findBinary:id=>id==='codex'?binary:null,readCodexRateLimits,
-      async runStep({signal,project:cwd}) {
+      async runStep({signal,project:cwd,prompt}) {
         const number=models.push(cwd);
         if(number===1) {
           await Promise.race([releaseModel.promise,new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))]);
           signal.throwIfAborted();
         }
+        if(prompt.includes('受控职位失败')) throw new Error('受控职位失败');
         await fs.appendFile(path.join(cwd,'writes.txt'),'model\n');
         return {text:'已完成任务'};
       },
+    },(...args)=>{
+      const update=feed.change(...args).globals?.automations;
+      if(update) updates.push(update);
     });
     const verification=new ProjectVerification({engine,commands:new ProjectCommands(),dataDir:root,browser:{close(){}}});
     engine.requiredValidation=(...args)=>verification.runRequired(...args);
     engine.readAutomationQuota=(signal,reserve)=>engine.readAutomationCodexQuota(root,signal,reserve);
     const automations=new Automations({store,readCodexQuota:engine.readAutomationQuota,
       dispatch:job=>{deliveries.push(job);return engine.dispatchAutomation(job);}});
+    const feed=new WorkspaceFeed({engine,globals:()=>({}),automations:()=>automations.snapshot()});
     cleanup.push(async()=>{
       releaseModel.resolve();
       await Promise.all([automations.stop(),engine.stop(),verification.close()]);
       store.close();
     });
-    return {store,engine,automations};
+    return {store,engine,automations,updates};
   }
-  const {store,engine,automations}=open(database);
+  const {store,engine,automations,updates}=open(database);
   store.set('project',project);
   store.saveProjectTeam(project,{roleIds:store.roles.map(role=>role.id),requiredTest:'node:test'});
   const save=(name,options={})=>automations.save({name,project,roleId:'developer',text:'写入本轮交付。',
@@ -101,7 +108,7 @@ async function fixture(t) {
     await waitFor(()=>models.length===1);
     return ids;
   }
-  return {root,project,records,script,store,engine,automations,save,latest,startBlocker,open,reads,models,deliveries,
+  return {root,project,records,script,store,engine,automations,save,latest,startBlocker,open,reads,models,deliveries,updates,
     respond:handler=>{account=handler;},releaseModel:releaseModel.resolve};
 }
 
@@ -115,11 +122,13 @@ test('same-project rules use the original reserve, preserve the skipped receipt,
   const [second,replayed]=await Promise.all([delivery,f.automations.deliver(guarded.id,pending)]);
   assert.deepEqual(replayed,second);
   assert.equal(f.latest(guarded).state,'queued');
+  assert.equal(f.latest(guarded).waitingForProject,true);
   assert.deepEqual(overviewProgress(),new Map([[second.runId,['queued',undefined]],[first.runId,['running','正在开发']]]));
   const thirdRule=await f.save('关闭额度保留',{codexReservePercent:60});
   const disabled=await f.automations.save({...thirdRule,codexReservePercent:null});
   assert.equal(Object.hasOwn(disabled,'codexReservePercent'),false);
   const third=await f.automations.run(thirdRule.id);
+  assert.equal(f.latest(thirdRule).waitingForProject,true);
   const noReserve=await f.save('无保留值');
   const fourth=await f.automations.run(noReserve.id);
   const manual=await f.engine.send({text:'@开发工程师 写入手工任务。'});
@@ -148,6 +157,12 @@ test('same-project rules use the original reserve, preserve the skipped receipt,
   const filters={range:'day',project:f.project,category:'skipped'};
   const overview=f.automations.readOverview(filters).entries.find(entry=>entry.runId===second.runId);
   assert.deepEqual([overview.state,overview.error,overview.threadId],['skipped',reason,second.threadId]);
+  assert.equal(overview.waitingForProject,undefined);
+  assert.equal(f.latest(guarded).waitingForProject,undefined);
+  const thirdUpdates=f.updates.flatMap(({overview})=>overview.entries.filter(entry=>entry.runId===third.runId));
+  assert.ok(thirdUpdates.some(entry=>entry.state==='queued' && entry.waitingForProject));
+  assert.ok(thirdUpdates.some(entry=>entry.state==='running' && !entry.waitingForProject));
+  assert.equal(f.latest(thirdRule).waitingForProject,undefined);
   const summaryFile=path.join(f.root,'summary.md');
   assert.equal(await saveAutomationOverviewSummary(f.store,f.automations,filters,async()=>({canceled:false,filePath:summaryFile})),true);
   const summary=await fs.readFile(summaryFile,'utf8');
@@ -178,6 +193,16 @@ test('the initial check still rejects equality without creating a task or allowi
 test('a scheduled rule in another project still starts directly while the first project is occupied',async t=>{
   const f=await fixture(t);
   const first=await f.startBlocker();
+  const waiting=await f.save('同项目无额度限制');
+  const queued=await f.automations.run(waiting.id);
+  assert.deepEqual([f.latest(waiting).state,f.latest(waiting).waitingForProject],['queued',true]);
+  const failing=await f.save('同项目等待后失败',{text:'受控职位失败'});
+  const failure=await f.automations.run(failing.id);
+  assert.equal(f.latest(failing).waitingForProject,true);
+  const before=f.updates.find(({overview})=>overview.entries.some(entry=>entry.runId===queued.runId && entry.state==='queued' && !entry.waitingForProject));
+  const after=f.updates.find(({overview})=>overview.entries.some(entry=>entry.runId===queued.runId && entry.state==='queued' && entry.waitingForProject));
+  assert.ok(before && after);
+  assert.notEqual(before.overview.revision,after.overview.revision);
   const other=path.join(f.root,'other-project');
   await fs.mkdir(other);
   const rule=await f.save('另一项目的定时规则',{project:other,codexReservePercent:60,schedule:{type:'interval',minutes:1}});
@@ -185,9 +210,20 @@ test('a scheduled rule in another project still starts directly while the first 
   await f.automations.tick();
   await waitFor(()=>f.latest(rule).state==='completed');
   assert.equal(f.engine.resolve(first).run.state,'running');
+  assert.equal(f.latest(waiting).state,'queued');
   assert.deepEqual(f.models,[f.project,other]);
+  const otherUpdates=f.updates.flatMap(({overview})=>overview.entries.filter(entry=>entry.ruleId===rule.id));
+  assert.ok(otherUpdates.some(entry=>entry.state==='running'));
+  assert.ok(otherUpdates.every(entry=>entry.waitingForProject===undefined));
   assert.equal(f.latest(rule).trigger,'schedule');
   assert.equal(f.reads.length,2);
+  f.releaseModel();
+  await waitFor(()=>f.latest(waiting).state==='completed');
+  await waitFor(()=>f.latest(failing).state==='failed');
+  assert.equal(f.latest(failing).waitingForProject,undefined);
+  const failedRow=f.automations.readOverview({category:'attention'}).entries.find(entry=>entry.runId===failure.runId);
+  assert.deepEqual([failedRow.state,failedRow.error,failedRow.waitingForProject],['failed','受控职位失败',undefined]);
+  assert.deepEqual(f.models,[f.project,other,f.project,f.project]);
 });
 
 test('missing readings skip before any work, and a simultaneous account refresh cannot authorize the round',async t=>{
@@ -206,6 +242,7 @@ test('missing readings skip before any work, and a simultaneous account refresh 
   account.resolve(usage(1));
   assert.equal((await reading).status,'ready');
   assert.equal(f.latest(rule).state,'queued');
+  assert.equal(f.latest(rule).waitingForProject,undefined);
   queued.resolve({rateLimits:{}});
   await waitFor(()=>f.engine.resolve(ids).run.finishedAt);
   assert.deepEqual([f.latest(rule).state,f.models.length,f.reads.length],['skipped',1,4]);
@@ -221,6 +258,7 @@ test('cancelling in the queue, cancelling a pending recheck, and exiting cannot 
     const first=await f.startBlocker();
     const rule=await f.save('等待后取消',{codexReservePercent:60});
     const ids=await f.automations.run(rule.id);
+    assert.equal(f.latest(rule).waitingForProject,true);
     const next=await f.automations.run((await f.save('同项目后续规则')).id);
     const response=Promise.withResolvers();
     if(action==='cancel before slot') {
@@ -256,6 +294,7 @@ test('cancelling in the queue, cancelling a pending recheck, and exiting cannot 
     }
     await waitFor(()=>[first,ids,next].every(task=>f.engine.resolve(task).run.finishedAt) && f.engine.busyProjects.size===0);
     assert.equal(f.latest(rule).state,'cancelled');
+    assert.equal(f.latest(rule).waitingForProject,undefined);
     assert.equal(f.engine.resolve(ids).run.verifications,undefined);
     assert.deepEqual(await f.engine.dispatchAutomation(f.deliveries[1]),ids);
     const exiting=action==='exit during recheck';
@@ -271,6 +310,7 @@ test('a reopened waiting occurrence uses the durable original reserve on its fir
   await f.startBlocker();
   const rule=await f.save('重开恢复',{codexReservePercent:60});
   const ids=await f.automations.run(rule.id);
+  assert.equal(f.store.readArchivedThread(ids.threadId).runs[0].waitingForProject,true);
   await f.automations.save({...rule,codexReservePercent:null,text:'规则现有输入'});
   // Reopen a snapshot taken while the second run still waits on the project lock.
   const copy=path.join(f.root,'reopened.sqlite');
@@ -278,6 +318,7 @@ test('a reopened waiting occurrence uses the durable original reserve on its fir
   const reopened=f.open(copy);
   const {run}=reopened.engine.resolve(ids);
   assert.equal(run.state,'interrupted');
+  assert.equal(run.waitingForProject,undefined);
   assert.equal(reopened.automations.get(rule.id).text,'规则现有输入');
   assert.equal(Object.hasOwn(reopened.automations.get(rule.id),'codexReservePercent'),false);
   assert.equal(run.prompt,rule.text);
@@ -286,6 +327,7 @@ test('a reopened waiting occurrence uses the durable original reserve on its fir
   reopened.engine.retry({...ids,stepId:run.steps[0].id});
   await waitFor(()=>run.finishedAt);
   assert.equal(run.state,'skipped');
+  assert.equal(reopened.automations.present(reopened.automations.get(rule.id)).history[0].waitingForProject,undefined);
   assert.match(run.error,/最低剩余额度 60%，保留 60%/);
   assert.deepEqual([f.models.length,f.reads.length],[1,3]);
   assert.deepEqual(await fs.readdir(f.project),[f.script]);

@@ -6,6 +6,11 @@ export const recoveryCategories={
 };
 export const automationStates={dispatching:'正在派活',queued:'等待执行',running:'执行中',completed:'已完成',failed:'失败',cancelled:'已停止',interrupted:'已中断',skipped:'已跳过'};
 
+export function automationStateLabel({state,waitingForProject}) {
+  if(state==='queued' && waitingForProject===true) return '已派出，等待同项目执行结束';
+  return automationStates[state] || state;
+}
+
 export const recoveryReasons={network:'网络连接失败',region:'地区受限',login:'登录失效',verification:'账号要求验证',quota:'额度受限',model:'模型不可用',empty:'工具已结束，未返回最终答复','reply-timeout':'原审查等待答复超时，未收到正文。'};
 export const recoveryStatuses={reserved:'等待重试',running:'重试中',completed:'已完成',failed:'重试失败',cancelled:'已停止',interrupted:'已中断'};
 

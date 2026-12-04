@@ -150,6 +150,7 @@ function overview(store,rules,now) {
       const preReviewTest=preReviewTestStatus(run);
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
+        waitingForProject:run.waitingForProject,
         error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',progress:runningProgress(run,preReviewTest),threadId:thread.id,runId:run.id,recovery:run.recovery,
         ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),preReviewTest,
@@ -166,7 +167,7 @@ function overview(store,rules,now) {
     counts[record.category]++;
     const event=record.recovery.events?.at(-1);
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
-      record.category,record.error,record.runId,record.roleName,record.progress,record.recovery.used,event?.at,event?.status,event?.finishedAt,
+      record.category,record.error,record.runId,record.roleName,record.progress,record.waitingForProject,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
       record.autoReview?.state,record.autoReview?.recordId,record.preReviewTest?.state,record.preReviewTest?.recordId,

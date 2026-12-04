@@ -4,7 +4,7 @@ import {ConditionFields,conditionLines,editConditions,readConditions} from './De
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
 import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
-import {automationStates as states,readAutomationArea,writeAutomationArea} from './recovery-view.mjs';
+import {automationStateLabel,readAutomationArea,writeAutomationArea} from './recovery-view.mjs';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -152,7 +152,7 @@ function History({rule,onOpenThread,overview,api}) {
     {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
       <ol>{rule.history.map(entry=><li key={entry.occurrence}>
         <span className={'automation-history-dot state-'+(entry.deliveryAttention?'failed':entry.state)} aria-hidden="true"/>
-        <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
+        <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':automationStateLabel(entry)}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
           {entry.error && <p>{entry.error}</p>}
           {entry.deliveryAttention && entry.deliveryAttention!==entry.error &&
             !(entry.preReviewTest && entry.preReviewTest.recordId===entry.deliveryAttentionRecordId) && <p>{entry.deliveryAttention}</p>}

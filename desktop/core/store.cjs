@@ -149,6 +149,7 @@ class Store {
       let changed = recoverCompactions(thread);
       for (const run of thread.runs) {
         if (!['running', 'queued'].includes(run.state)) continue;
+        delete run.waitingForProject;
         run.state = 'interrupted';
         run.error = '上次运行中断。可核对已完成的步骤后继续。';
         for (const step of run.steps) {

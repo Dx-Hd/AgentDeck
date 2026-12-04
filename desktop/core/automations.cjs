@@ -150,7 +150,7 @@ class Automations {
     const matched=linked && thread?.project && projectKey(thread.project)===projectKey(rule.project);
     const preReviewTest=linked?preReviewTestStatus(run):undefined;
     return {...entry,state:run.state,error:run.error || stepError || (entry.state===run.state?entry.error:'') || '',finishedAt:run.finishedAt || null,
-      ...delivery,...(matched && automationDeliveryPreview(run,delivery)),autoReview:automaticReviewStatus(run),preReviewTest};
+      waitingForProject:run.waitingForProject,...delivery,...(matched && automationDeliveryPreview(run,delivery)),autoReview:automaticReviewStatus(run),preReviewTest};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {

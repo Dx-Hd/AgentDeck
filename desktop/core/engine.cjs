@@ -543,10 +543,13 @@ class Engine {
     edit.state='discarded';edit.error='';edit.updatedAt=now();this.save(thread);
   }
   markProjectWait(thread,run) {
-    if(run.awaitingQuotaRecheck || run.source?.kind!=='automation' || run.source.codexReservePercent==null ||
-        run.steps.some(step=>step.startedAt || step.state==='completed' || step.attemptHistory?.some(attempt=>attempt.startedAt))) return;
-    // Preserve the wait across interruption, including a manual continuation after reopen.
-    run.awaitingQuotaRecheck=true;
+    if(run.state!=='queued' || run.source?.kind!=='automation' || run.waitingForProject) return;
+    run.waitingForProject=true;
+    // The quota check survives interruption even after the project wait ends.
+    if(run.source.codexReservePercent!=null &&
+        !run.steps.some(step=>step.startedAt || step.state==='completed' || step.attemptHistory?.some(attempt=>attempt.startedAt))) {
+      run.awaitingQuotaRecheck=true;
+    }
     this.save(thread);
   }
   enqueue(thread,run) {
@@ -562,6 +565,7 @@ class Engine {
       if(this.busyProjects.has(key)) {this.markProjectWait(thread,run);i++;continue;}
       this.pending.splice(i,1);
       if(run.state!=='queued') continue;
+      delete run.waitingForProject;
       const control=new AbortController(); this.active.set(run.id,control);this.setProjectBusy(thread,true);
       this.execute(thread,run,control.signal).catch(err=>{
         run.state=control.signal.aborted?'cancelled':'failed'; run.error=errorText(err);
@@ -722,6 +726,7 @@ class Engine {
     const active=this.active.get(run.id);
     if(active) { active.abort(); return; }
     this.pending=this.pending.filter(p=>p.run.id!==run.id);
+    delete run.waitingForProject;
     for(const s of run.steps) if(live(s.state)) {s.state='cancelled';recovery.finishEvent(run,s);}
     run.state='cancelled';run.error='已停止派活。';run.finishedAt=now();
     if(run.parallel) Object.assign(run.parallel,{state:'interrupted',error:run.error});

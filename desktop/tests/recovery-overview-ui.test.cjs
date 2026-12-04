@@ -4,6 +4,14 @@ const assert=require('node:assert/strict');
 const {queryOverview}=require('../core/automation-recovery.cjs');
 const ui=import('../ui/recovery-view.mjs');
 
+test('only a queued run with a project wait reason shows the dispatched waiting label',async()=>{
+  const {automationStateLabel}=await ui;
+  assert.equal(automationStateLabel({state:'queued',waitingForProject:true}),'已派出，等待同项目执行结束');
+  assert.equal(automationStateLabel({state:'queued'}),'等待执行');
+  assert.equal(automationStateLabel({state:'dispatching'}),'正在派活');
+  assert.equal(automationStateLabel({state:'interrupted',waitingForProject:true}),'已中断');
+});
+
 test('overview matches server category counts, skipped and cancelled, project case and local day boundaries',async()=>{
   const {filterOverview}=await ui;
   const local=(day,hour=0)=>new Date(2026,4,day,hour).getTime();

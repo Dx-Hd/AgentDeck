@@ -1,7 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
-import {automationStates,filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
+import {automationStateLabel,filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
 import {preReviewTestLabels} from '../core/verification-results.cjs';
 import './recovery.css';
 
@@ -258,7 +258,7 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
       <ul className="overview-list">{(paged?visible:visible.slice(0,limit)).map((item,index)=>{
         const id=item.runId || item.key;
         const active=item.category==='running';
-        const label=active?item.progress || automationStates[item.state]:
+        const label=active?item.progress || automationStateLabel(item):
           item.category==='skipped'?stateName(item.state):recoveryCategories[item.category] || stateName(item.state);
         const canOpenRule=item.ruleAvailable!==false && Boolean(item.ruleId);
         const taskId='automation-entry-task-'+id, reviewId='overview-auto-review-'+item.runId;

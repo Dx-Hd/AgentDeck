@@ -20,7 +20,7 @@ function automationStatus(thread) {
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
     const test=preReviewTestStatus(run);
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
-      runningProgress(run,test),run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,
+      runningProgress(run,test),run.waitingForProject,run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,
       Boolean(run.deliveryChecks?.some(check=>check.state==='failed')),
       automationDeliveryPreview(run)]);
   }

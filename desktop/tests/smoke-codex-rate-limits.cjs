@@ -265,13 +265,25 @@ async function verify() {
   });
   assert.equal(requests.length, blockerIndex+2);
   assert.equal(modelCalls.length, 1);
+  const waitingLabel = '已派出，等待同项目执行结束';
+  const waitingHistory = 'automation-history-'+waiting.id;
+  await wait('规则历史说明等待原因', async () => (await read(waitingHistory, 'textContent'))?.includes(waitingLabel));
+  await click('automation-overview-tab');
+  const queuedState = 'overview-state-'+queued.runId;
+  await wait('总览说明等待原因', async () => (await read(queuedState, 'textContent')) === waitingLabel);
+  await click('automation-entry-task-'+queued.runId);
+  await wait('等待时可以打开本轮任务', () => read('run-'+queued.runId, 'tagName'));
+  await click('return-automation-overview');
+  await wait('返回本轮总览记录', async () => (await read(queuedState, 'textContent')) === waitingLabel);
   releaseModel.resolve();
   const recheck = await wait('项目槽位释放后重新读取额度', () => requests[blockerIndex+2]);
   assert.equal(recheck.binary, next);
+  await wait('总览推送清除同项目等待说明', async () => (await read(queuedState, 'textContent')) === '等待执行');
   recheck.response.resolve({rateLimits:{primary:{usedPercent:5,windowDurationMins:300},
     secondary:{usedPercent:40,windowDurationMins:10080,resetsAt:secondReset}}});
   const queuedReason = reason(60,60,`次窗口（7 天）剩余 60%${reset(secondReset)}`);
-  const waitingHistory = 'automation-history-'+waiting.id;
+  await wait('总览推送显示已跳过', async () => (await read(queuedState, 'textContent')) === '已跳过');
+  await click('automation-entry-rule-'+queued.runId);
   assert.match(await wait('规则历史显示排队后的跳过原因', async () => {
     const value = await read(waitingHistory, 'textContent');
     return value?.includes(queuedReason) && value;
