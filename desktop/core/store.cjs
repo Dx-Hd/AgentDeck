@@ -153,6 +153,9 @@ class Store {
         run.state = 'interrupted';
         run.error = '上次运行中断。可核对已完成的步骤后继续。';
         for (const step of run.steps) {
+          if (['connecting','running'].includes(step.originalReviewContinuation?.state)) {
+            Object.assign(step.originalReviewContinuation,{state:'interrupted',finishedAt:Date.now()});
+          }
           if (step.state === 'running') {
             step.state = 'interrupted';
             step.error = '应用关闭前该步骤尚未取得完成回执。';
@@ -247,15 +250,19 @@ class Store {
       ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{}),
       ...(isRequiredTestId(saved.autoReviewTest)?{autoReviewTest:saved.autoReviewTest}:{})};
     if(team.autoReviewTest && saved.autoReviewTiming==='before-review') team.autoReviewTiming=saved.autoReviewTiming;
+    if(saved.continueOriginalReview===true) team.continueOriginalReview=true;
     if (saved.reviewFallback) {
       try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
       catch { /* A removed provider or one without read access cannot serve as a fallback. */ }
     }
     return team;
   }
-  projectTeam(project) {
+  projectTeamSnapshot(project) {
     const key=projectKey(project),records=this.settings.get(projectTeamsKey);
-    return key && plainRecord(records) && Object.hasOwn(records,key)?this.readProjectTeam(records[key]):null;
+    return key && plainRecord(records) && Object.hasOwn(records,key)?records[key]:null;
+  }
+  projectTeam(project) {
+    return this.readProjectTeam(this.projectTeamSnapshot(project));
   }
   projectTeams() {
     const records=this.settings.get(projectTeamsKey);
@@ -309,7 +316,7 @@ class Store {
       this.set(projectTeamsKey,records);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -330,6 +337,9 @@ class Store {
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles,
       ...(requiredTest?{requiredTest}:{}),...(autoReviewTest?{autoReviewTest}:{})};
     if(input.autoReviewTiming) team.autoReviewTiming=input.autoReviewTiming;
+    if(input.continueOriginalReview!==undefined && typeof input.continueOriginalReview!=='boolean')
+      throw new Error('请选择是否自动继续原审查。');
+    if(input.continueOriginalReview) team.continueOriginalReview=true;
     if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
     this.set(projectTeamsKey,{...records,[key]:team});
     return structuredClone(team);

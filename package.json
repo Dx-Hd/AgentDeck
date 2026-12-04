@@ -1,7 +1,7 @@
 {
   "name": "agentdeck",
   "productName": "AgentDeck",
-  "version": "2.5.54",
+  "version": "2.5.55",
   "private": true,
   "description": "Windows 多 AI 职位协作工作台",
   "main": "desktop/main.cjs",

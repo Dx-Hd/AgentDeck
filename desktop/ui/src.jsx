@@ -760,7 +760,7 @@ function App() {
         onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence} overviewBack={overviewBackInPanel && overviewBack}
         environment={<EnvironmentPanel project={project} thread={thread} runId={inspected.run} stepId={inspected.step} plannedRole={plannedRole} plannedProfile={plannedProfile}
           tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
-        <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
+        <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} onVerification={showVerification} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
       </ProjectPanel></>}
     {retryRequest && <RetryModelDialog request={retryRequest} tools={snapshot.tools} checks={snapshot.connectionChecks}
       catalogs={catalogs} onSubmit={submitRetryModel} onClose={()=>setRetryRequest(null)}/>}

@@ -132,7 +132,7 @@ async function listModels({ provider, project, overrides = {}, signal }) {
   return (provider === 'codex' ? listCodexModels : listAntigravityModels)({ binary, project: root, signal });
 }
 
-async function runStep({ role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady }) {
+async function runStep({ role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady, beforePrompt }) {
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels, role.provider)) throw new Error('此职位尚未绑定支持的 CLI。');
   if (!['read', 'write'].includes(role.access)) throw new Error('请先设置职位的读写权限。');
@@ -141,7 +141,7 @@ async function runStep({ role, project, prompt, sessionId, signal, overrides = {
   const binary = findBinary(role.provider, overrides[role.provider]);
   if (!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请在设置中安装或选择正确的可执行文件。`);
   const runner = role.provider === 'codex' ? runCodex : runAntigravity;
-  return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady });
+  return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt });
 }
 
 async function sessionOperation({role,project,sessionId,overrides={},signal,onUpdate=()=>{}},codex,antigravity) {

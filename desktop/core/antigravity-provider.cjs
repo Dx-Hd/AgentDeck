@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { openRpc, abortError, deferred, LocalReplyTimeout } = require('./rpc.cjs');
-const { antigravityEmpty, antigravityEmptyAfterDenial } = require('./provider-errors.cjs');
+const { antigravityEmpty, AntigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
 const { version } = require('../../package.json');
@@ -221,7 +221,7 @@ async function listAntigravityModels({ binary, project, signal }) {
   }
 }
 
-async function runAntigravity({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle }) {
+async function runAntigravity({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, beforePrompt }) {
   const writable = role.access === 'write';
   const profile = await installProfile(writable);
   const files = new Set();
@@ -250,7 +250,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       }
       const option = options.find(choice => choice.kind === (permitted ? 'allow_once' : 'reject_once'));
       if (!permitted || !option) {
-        recordDenial(duringPrompt);
+        recordDenial(duringPrompt && streaming);
         onUpdate({ detail: '已按职位权限拒绝 Antigravity 的工具请求。' });
       }
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
@@ -266,7 +266,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
         const start = Math.max(0, (params.line || 1) - 1);
         return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
       } catch (error) {
-        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) recordDenial(duringPrompt);
+        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) recordDenial(streaming);
         throw error;
       }
     }
@@ -365,15 +365,20 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     session = await selectModel(rpc, { ...session, sessionId: activeSession }, role.model, role.effort);
     ({ model, effort } = stateOf(session));
     onUpdate({ sessionId: activeSession, model, effort, detail: 'Antigravity 已连接。', ...context });
+    beforePrompt?.({sessionId:activeSession,model,effort});
+    signal?.throwIfAborted();
     streaming = true;
     const requestText = schema ? `${prompt}\n\n请只返回符合以下 JSON Schema 的 JSON 对象。\n${JSON.stringify(schema)}` : prompt;
     // The ready session is established above. ACP sends no separate prompt
     // acknowledgment, so require a successful local write of this request.
     const result = await rpc.request('session/prompt', { sessionId: activeSession, prompt: [{ type: 'text', text: requestText }] }, 30 * 60_000,
       (message, written) => written && !signal?.aborted && !text.trim()
-        ? new LocalReplyTimeout(message) : undefined);
+        ? new LocalReplyTimeout(message) : undefined, () => { streaming = false; });
     if (result.stopReason !== 'end_turn') throw new Error(`Antigravity 提前结束，结束原因为 ${result.stopReason || '未知'}。`);
-    if (!text.trim()) throw new Error(deniedDuringPrompt ? antigravityEmptyAfterDenial : antigravityEmpty);
+    if (!text.trim()) {
+      if (deniedDuringPrompt) throw new AntigravityEmptyAfterDenial(activeSession,model,effort);
+      throw new Error(antigravityEmpty);
+    }
     const failure=antigravityFailure(text);
     if(failure) throw Object.assign(new Error(failure),{providerOutput:text});
     return { text, sessionId: activeSession, model, effort, files: [...files], ...context };

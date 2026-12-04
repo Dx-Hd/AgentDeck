@@ -1,11 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 const desktop = path.resolve(import.meta.dirname, '..');
 const repository = path.dirname(desktop);
+const stagedEntries = ['core', 'preload.cjs', 'extensions', 'sample', 'cli-examples', 'CLI-ADAPTERS.md', 'scripts/agentdeck.ico'];
+const fingerprintInputs = [
+  'package.json', 'package-lock.json',
+  ...[...stagedEntries, 'CHANGELOG.md', 'main.cts', 'ui', 'scripts', 'tests'].map(entry => 'desktop/' + entry),
+];
 const suites = [
   ['smoke-delivery-record-ui.cjs', 'agentdeck-delivery-ui-'],
   ['smoke-automation-delivery-record-ui.cjs', 'agentdeck-automation-delivery-ui-'],
@@ -20,13 +25,30 @@ const suites = [
   ['smoke-diff-review.cjs'],
 ].map(([file, prefix, ...reopenSwitches]) => ({ file, prefix, reopenSwitches, state: '未执行' }));
 
+async function sourceFiles(relative) {
+  const absolute = path.join(repository, relative);
+  if (!(await stat(absolute)).isDirectory()) return [relative];
+  const entries = await readdir(absolute);
+  return (await Promise.all(entries.map(name => sourceFiles(relative + '/' + name)))).flat();
+}
+
+async function sourceFingerprint() {
+  const files = [...new Set((await Promise.all(fingerprintInputs.map(sourceFiles))).flat())].sort();
+  const fingerprint = createHash('sha256');
+  for (const file of files) {
+    const contentDigest = createHash('sha256').update(await readFile(path.join(repository, file))).digest('hex');
+    fingerprint.update(JSON.stringify([file, contentDigest]) + '\n');
+  }
+  return fingerprint.digest('hex');
+}
+
 async function stageApp(bundle) {
   const { buildMain } = await import('./build-main.mjs');
   const { buildUI } = await import('./build-ui.mjs');
   const target = path.join(bundle, 'desktop');
   await mkdir(target, { recursive: true });
   await cp(path.join(repository, 'package.json'), path.join(bundle, 'package.json'));
-  for (const entry of ['core', 'preload.cjs', 'extensions', 'sample', 'cli-examples', 'CLI-ADAPTERS.md', 'scripts/agentdeck.ico']) {
+  for (const entry of stagedEntries) {
     await cp(path.join(desktop, entry), path.join(target, entry), { recursive: true });
   }
   await buildMain(path.join(target, 'main.cjs'));
@@ -106,15 +128,32 @@ async function main() {
   }
 }
 
-try {
-  await main();
-} catch (error) {
-  console.error('[Windows UI]', error);
-  process.exitCode = 1;
-} finally {
+async function run() {
+  let fingerprint, finalFingerprint;
+  try {
+    fingerprint = await sourceFingerprint();
+    await main();
+  } catch (error) {
+    console.error('[Windows UI]', error);
+    process.exitCode = 1;
+  }
+  if (fingerprint) {
+    try {
+      finalFingerprint = await sourceFingerprint();
+      if (finalFingerprint !== fingerprint) throw new Error('测试源文件在执行期间发生变化，结果无法绑定到同一快照。');
+    } catch (error) {
+      console.error('[Windows UI]', error);
+      process.exitCode = 1;
+    }
+  }
   console.log([
     `[Windows UI] 检查汇总（${suites.length} 套）`,
     ...suites.map(({ file, state, exitCode }) => `${file} · ${state} · 退出码 ${exitCode ?? '未知'}`),
+    `[Windows UI] 测试前源文件 SHA-256 ${fingerprint ?? '未知'}`,
+    `[Windows UI] 测试后源文件 SHA-256 ${finalFingerprint ?? '未知'}`,
     `[Windows UI] 总退出码 ${process.exitCode ?? 0}`,
   ].join('\n'));
 }
+
+if (process.argv[2] === '--fingerprint') console.log(await sourceFingerprint());
+else await run();

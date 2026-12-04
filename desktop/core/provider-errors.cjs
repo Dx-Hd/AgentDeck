@@ -5,6 +5,15 @@ class CodexWorkspaceRoutingError extends Error {}
 const antigravityEmpty = 'Antigravity 已结束，但未返回文本答复。';
 const antigravityEmptyAfterDenial = antigravityEmpty + '本轮观察到权限拒绝，具体操作及其与空正文的关系未确认。可在工作台的「项目验证」中运行项目测试并查看回执。';
 
+class AntigravityEmptyAfterDenial extends Error {
+  constructor(sessionId, model, effort) {
+    super(antigravityEmptyAfterDenial);
+    this.sessionId=sessionId;
+    this.model=model;
+    this.effort=effort;
+  }
+}
+
 function providerFailure(error) {
   const message=String(error?.message || error || '请求未完成').slice(0,3000);
   if(/Antigravity 要求完成账号验证|(?:^|\n)\s*⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?\s*$/iu.test(message)) {
@@ -37,4 +46,4 @@ function providerFailure(error) {
   return {kind:'other',title:'请求未完成',hint:'展开服务返回的信息核对原因，处理后可重新实测或重试当前步骤。'};
 }
 
-module.exports={providerFailure,CodexWorkspaceRoutingError,antigravityEmpty,antigravityEmptyAfterDenial};
+module.exports={providerFailure,CodexWorkspaceRoutingError,antigravityEmpty,antigravityEmptyAfterDenial,AntigravityEmptyAfterDenial};

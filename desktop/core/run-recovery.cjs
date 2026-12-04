@@ -104,6 +104,12 @@ function isProjectReviewStep(step) {
   return step.access==='read' && (step.kind==='review' || step.roleId==='reviewer');
 }
 
+function originalReviewPermitted(engine,thread,run,step,team) {
+  return team?.continueOriginalReview===true && team===engine.store.projectTeamSnapshot(thread.project) &&
+    team.roleIds.includes(step.roleId) && !paused(engine,run) &&
+    rolePermitted(engine,step) && toolPermitted(engine,'antigravity','read');
+}
+
 function projectReviewChoice(engine,thread,step) {
   if(!isProjectReviewStep(step)) return null;
   const team=engine.store.projectTeam(thread.project);
@@ -206,4 +212,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};
+module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,originalReviewPermitted,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};

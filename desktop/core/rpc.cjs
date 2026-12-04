@@ -53,7 +53,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     stopped.reject(error);
   }
 
-  function request(method, params, timeout = 45_000, timeoutError) {
+  function request(method, params, timeout = 45_000, timeoutError, onResponse) {
     const id = ++seq;
     const item = deferred();
     let written = false;
@@ -61,7 +61,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
       const message = `${method} 等待 CLI 响应超时。`;
       item.reject(timeoutError?.(message, written) ?? new Error(message));
     }, timeout);
-    pending.set(id, item);
+    pending.set(id, {...item,onResponse});
     try {
       const promptSubmission = method === 'session/prompt' && onLifecycle;
       send({id,method,params}, timeoutError || promptSubmission ? error => {
@@ -98,6 +98,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     }
     const waiting = hasId && pending.get(message.id);
     if (!waiting) return;
+    waiting.onResponse?.();
     if (message.error) {
       const data = message.error.data;
       const detail = typeof data === 'string' ? data : typeof data?.message === 'string' ? data.message : '';

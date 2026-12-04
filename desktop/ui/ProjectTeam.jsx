@@ -15,6 +15,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
   const [autoReviewTiming,setAutoReviewTiming]=useState(()=>team?.autoReviewTiming || 'after-unverified');
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
+  const [continueOriginalReview,setContinueOriginalReview]=useState(()=>team?.continueOriginalReview===true);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
   const [activity,setActivity]=useState('');
@@ -110,7 +111,8 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
       const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
         ...(autoReviewTest?{autoReviewTest}:{}),
-        ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{})};
+        ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{}),
+        ...(continueOriginalReview?{continueOriginalReview:true}:{})};
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
@@ -118,7 +120,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={saving} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={saving} onClick={onClose} data-testid="project-team-cancel">取消</button>
     <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
@@ -166,6 +168,11 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
         </div>}
       </section>;
     })}</div>
+    <section className="team-test" inert={busy}>
+      <label><input type="checkbox" checked={continueOriginalReview} disabled={busy}
+        data-testid="project-team-continue-original-review" onChange={event=>setContinueOriginalReview(event.target.checked)}/> 自动继续原审查</label>
+      <p>普通项目的 Antigravity 只读审查在收到本轮有效的审查前测试回执后，若工作台观察到权限拒绝且请求正常结束但无正文，可在原会话继续。触发后会增加一次模型调用，每轮最多一次，结果以实际回执为准。</p>
+    </section>
     <section className="team-test" inert={busy}>
       <label className="field">备用审查工具
         <select value={fallbackProvider} disabled={busy} data-testid="project-team-review-fallback-provider" onChange={event=>{

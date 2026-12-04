@@ -206,7 +206,7 @@ function registerHandlers() {
     taskBoard:options=>getTaskBoard(store.threads.values(),options),
     projectTeamVerification:async(project:string)=>verification.info(await directory(project)),
     projectTeamDraft:(project:string,source:string)=>store.projectTeamDraft(project,source),
-    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string}|null})=>{
+    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string;continueOriginalReview?:boolean}|null})=>{
       const project=await directory(ref.project);
       const saved=store.projectTeam(project);
       // An existing selection may outlive its script. Validate newly selected scripts against this project.

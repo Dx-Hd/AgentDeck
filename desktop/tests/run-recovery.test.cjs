@@ -13,7 +13,7 @@ const {Workflows}=require('../core/workflows.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
 const {workerPrompt}=require('../core/planning.cjs');
-const {providerFailure}=require('../core/provider-errors.cjs');
+const {providerFailure,antigravityEmptyAfterDenial}=require('../core/provider-errors.cjs');
 const transport=require('../core/rpc.cjs');
 
 const fallback={provider:'antigravity',model:'backup',effort:'low'};
@@ -70,6 +70,7 @@ const timeoutCli=String.raw`
       if(id==='permission') {
         assert.deepEqual(result,{outcome:{outcome:'selected',optionId:'reject'}});
         if(mode==='permission-body') acpText('核对完成');
+        if(mode==='permission-review') acpText(JSON.stringify({verdict:'pass',summary:'审查已完成',checks:[]}));
         if(mode!=='permission') finishAcp();
       }
       if(id==='stale-permission') {
@@ -98,6 +99,12 @@ const timeoutCli=String.raw`
         assert.match(error.message,mode.startsWith('read-outside')?/文件位于项目目录以外/:/ENOENT/);
         if(mode.endsWith('-end')) return finishAcp();
         send({method:'session/update',params:{sessionId:'fixture-session',update:{sessionUpdate:'usage_update',used:1,size:100}}});
+      }
+      if(id==='review-read') {
+        assert.equal(result.content,'ready');
+        const verdict=mode.slice('review-'.length);
+        acpText(JSON.stringify({verdict,summary:'已核对项目文件与测试资料',checks:['result.txt']}));
+        finishAcp();
       }
       return;
     }
@@ -157,6 +164,12 @@ const timeoutCli=String.raw`
         return;
       }
       promptId=id;
+      if(mode.startsWith('review-')) return send({id:'review-read',method:'fs/read_text_file',
+        params:{sessionId:params.sessionId,path:'result.txt'}});
+      if(mode==='late-permission') return process.stdout.write(
+        JSON.stringify({id,result:{stopReason:'end_turn'}})+'\n'+JSON.stringify({id:'permission',
+          method:'session/request_permission',params:{sessionId:params.sessionId,toolCall:{kind:'edit'},
+            options:[{kind:'reject_once',optionId:'reject'}]}})+'\n');
       if(['plain-empty','before-prompt'].includes(mode)) {acpText(' \n ');return finishAcp();}
       if(mode==='stale') {
         acpText('过期正文', 'previous-session');
@@ -308,6 +321,139 @@ test('Antigravity permission denial with an empty reply takes over once as a rea
   assert.match(original.error,/本轮观察到权限拒绝.*运行项目测试/);
   assert.doesNotMatch(original.error,/private-/);
   assert.deepEqual(run.recovery.events.map(({reason,status})=>[reason,status]),[['empty','completed']]);
+});
+
+test('original Antigravity review continues once in the same ACP session using the current workbench receipt',async t=>{
+  for(const scenario of ['pass','failed test','unverified','fail and repair','backup','disabled','missing receipt',
+      'invalid receipt','stale write','plain empty','normal reply','body after denial','forged denial','foreign session','late denial','early stop',
+      'other provider','settings changed','disabled during handshake','cancel before prompt','restart after submission']) {
+    await t.test(scenario,async t=>{
+      const cli=timedProvider(t),calls=[],submitted=gate();
+      let writes=0,ids;
+      const f=await fixture(t,async call=>{
+        if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+          {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+          {key:'check',role:'reviewer',goal:'核对测试回执',after:['edit']},
+        ]})};
+        if(call.role.id==='developer' && call.role.access==='write') {
+          writes++;
+          await fs.writeFile(path.join(call.project,'result.txt'),'ready');
+        }
+        if(!call.schema?.properties.verdict) return {text:'已完成'};
+        calls.push(call);
+        if(call.role.provider==='codex') {
+          if(scenario==='other provider') throw new Error('Codex 已结束，但未返回最终答复。');
+          return {text:JSON.stringify({verdict:'pass',summary:'备用审查已核对',checks:[]})};
+        }
+        if(calls.length===1) {
+          if(scenario==='forged denial') throw new Error(antigravityEmptyAfterDenial);
+          const modes={'plain empty':'plain-empty','normal reply':'review-pass','body after denial':'permission-review','foreign session':'stale',
+            'late denial':'late-permission','early stop':'permission-stop'};
+          const result=cli.run(call,modes[scenario] || 'permission-end');
+          if(scenario==='settings changed') {
+            f.store.saveProjectTeam(f.first,{...team,continueOriginalReview:false});
+            f.store.saveProjectTeam(f.first,team);
+          }
+          if(scenario==='stale write') {
+            const run=f.store.threads.values().next().value.runs.at(-1);
+            run.steps.find(step=>step.access==='write').finishedAt++;
+          }
+          return result;
+        }
+        if(scenario==='restart after submission') {
+          return cli.run({...call,onLifecycle:event=>{
+            call.onLifecycle?.(event);
+            if(event.type==='submitted') submitted.resolve();
+          }},'permission');
+        }
+        const modes={unverified:'review-unverified','backup':'permission-end',
+          'fail and repair':calls.length===2?'review-fail':'permission-end'};
+        return cli.run({...call,beforePrompt:profile=>{
+          if(scenario==='disabled during handshake') f.store.saveProjectTeam(f.first,{...team,continueOriginalReview:false});
+          if(scenario==='cancel before prompt') f.engine.cancel(ids);
+          call.beforePrompt?.(profile);
+        }},modes[scenario] || 'review-pass');
+      });
+      const commands=new ProjectCommands();
+      const verification=new ProjectVerification({engine:f.engine,commands,browser:{close(){}},dataDir:f.root});
+      t.after(()=>verification.close());
+      f.engine.preReviewValidation=async(...args)=>{
+        const record=await verification.runPreReviewTest(...args);
+        if(scenario==='invalid receipt') delete record.workbenchTest;
+        return record;
+      };
+      const team={roleIds:['developer','reviewer'],continueOriginalReview:scenario!=='disabled',
+        ...(scenario==='missing receipt'?{}:{autoReviewTest:'node:test',autoReviewTiming:'before-review'}),
+        ...(scenario==='backup'?{reviewFallback:{...fallback,provider:'codex'}}:{})};
+      f.store.saveProjectTeam(f.first,team);
+      await fs.writeFile(path.join(f.first,'result.test.cjs'),`
+        const {appendFileSync,readFileSync}=require('node:fs');
+        require('node:test')('actual workbench receipt',()=>{
+          appendFileSync('test-count.txt','test\\n');
+          require('node:assert/strict').equal(readFileSync('result.txt','utf8'),${JSON.stringify(scenario==='failed test'?'unexpected':'ready')});
+        });
+      `);
+      ids=await f.engine.send({text:'请 @开发工程师 实施，再请 @审查员 核对。',
+        modelOverrides:{reviewer:{provider:scenario==='other provider'?'codex':'antigravity'}}});
+      if(scenario==='restart after submission') {
+        await submitted.promise;
+        const snapshot=f.store.readArchivedThread(ids.threadId);
+        const file=path.join(f.next,'restart.sqlite');
+        const seed=new Store(file);
+        seed.save(snapshot);seed.close();
+        const reopened=new Store(file);
+        const engine=new Engine(reopened,{runStep:()=>assert.fail('restart must not dispatch')});
+        try {
+          const {run}=engine.resolve(ids);
+          const record=run.steps.find(step=>step.kind==='review').originalReviewContinuation;
+          assert.equal(run.state,'interrupted');
+          assert.equal(record.state,'interrupted');
+          assert.ok(record.submittedAt);
+          assert.equal(engine.recoverAutomationRuns(),0);
+        } finally {await engine.stop();reopened.close();f.engine.cancel(ids);}
+      }
+      const run=await settle(f.engine,ids),review=run.steps.find(step=>step.kind==='review');
+      const record=review.originalReviewContinuation,receipt=run.verifications?.[0];
+      const excluded=['disabled','missing receipt','invalid receipt','stale write','plain empty','normal reply','body after denial','forged denial',
+        'foreign session','late denial','early stop','other provider','settings changed'].includes(scenario);
+      const count=scenario==='fail and repair'?2:scenario==='missing receipt'?0:1;
+      assert.equal(run.verifications?.length || 0,count);
+      assert.equal(writes,scenario==='fail and repair'?2:1);
+      if(count) assert.equal(await fs.readFile(path.join(f.first,'test-count.txt'),'utf8'),'test\n'.repeat(count));
+      if(excluded) {
+        assert.equal(calls.length,1);
+        assert.equal(record,undefined);
+        assert.equal(run.state,['normal reply','body after denial'].includes(scenario)?'completed':'failed');
+        return;
+      }
+      assert.equal(calls.length,['backup','fail and repair'].includes(scenario)?3:2);
+      assert.deepEqual([calls[1].project,calls[1].role.provider,calls[1].role.model,calls[1].role.effort,calls[1].role.access,calls[1].sessionId],
+        [f.first,'antigravity','backup','low','read','fixture-session']);
+      assert.ok(calls.every(call=>call.prompt.includes(receipt.id) || scenario==='fail and repair'));
+      assert.match(calls[1].prompt,/只使用读取和搜索.*不要运行命令、再次测试或写入文件/);
+      assert.equal(record.verificationId,receipt.id);
+      assert.equal(review.attemptHistory[0].preReviewVerificationId,receipt.id);
+      assert.equal(review.attemptHistory[0].failure.observedPermissionDenial,true);
+      assert.equal(review.attemptHistory[0].sessionId,record.sessionId);
+      assert.equal(receipt.workbenchTest,true);
+      assert.equal(receipt.exitCode,scenario==='failed test'?1:0);
+      const unsent=['disabled during handshake','cancel before prompt'].includes(scenario);
+      assert.equal(Boolean(record.submittedAt),!unsent);
+      const status={unverified:'failed',backup:'failed','disabled during handshake':'failed','cancel before prompt':'cancelled',
+        'restart after submission':'cancelled'};
+      assert.equal(record.state,status[scenario] || 'completed');
+      if(scenario==='fail and repair') {
+        assert.equal(record.verdict,'fail');
+        assert.equal(run.steps.find(step=>step.repairOfStepId===review.id && step.kind==='review').originalReviewContinuation,undefined);
+        assert.equal(run.state,'failed');
+      }
+      if(scenario==='backup') {
+        assert.equal(calls[2].sessionId,undefined);
+        assert.equal(review.attemptHistory[1].preReviewVerificationId,receipt.id);
+        assert.deepEqual([run.state,run.recovery.events[0].status],['completed','completed']);
+      }
+    });
+  }
 });
 
 test('only Codex routing failure without a reply reopens a review bound to a real passed test',async t=>{

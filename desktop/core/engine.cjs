@@ -12,7 +12,7 @@ const H = require('./handoff.cjs');
 const V = require('./visual-edits.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {ConnectionChecks}=require('./connection-checks.cjs');
-const {providerFailure,CodexWorkspaceRoutingError}=require('./provider-errors.cjs');
+const {providerFailure,CodexWorkspaceRoutingError,AntigravityEmptyAfterDenial}=require('./provider-errors.cjs');
 const {LocalReplyTimeout}=require('./rpc.cjs');
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {sessionRecord,contextView,observeContext,measuredUsage}=require('./session-context.cjs');
@@ -24,7 +24,7 @@ const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./wor
 const recovery=require('./run-recovery.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
-const {settleRequiredTest,reviewContinuationError,resumedReviewVerification,automaticReviewStep,skipReviewOnClose}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,resumedReviewVerification,automaticReviewStep,skipReviewOnClose,reviewWriteVersion}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
@@ -1115,7 +1115,13 @@ class Engine {
         if(signal.aborted) break;
         if(this.closing) throw new Error('工作台关闭前未派发审查，审查前测试回执已保存。');
       }
-      await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt,preReviewReceipt)));
+      const originalReviewTeam=preReviewReceipt && !savedReviewReceipt?this.store.projectTeamSnapshot(thread.project):null;
+      const denials=await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt,preReviewReceipt)));
+      if(originalReviewTeam?.continueOriginalReview) {
+        for(const [index,denial] of denials.entries()) if(denial) {
+          await this.continueOriginalReview(thread,run,group[index],signal,project,preReviewReceipt,originalReviewTeam,denial);
+        }
+      }
       if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind)))) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
@@ -1221,7 +1227,40 @@ class Engine {
     }
     throw new Error((review.verdict==='fail'?'验收未通过。':'验收仍待验证。')+review.summary);
   }
-  async runOne(thread,run,step,runSignal,project,allowRepair=true,preReviewReceipt) {
+  async continueOriginalReview(thread,run,step,signal,project,receipt,team,denial) {
+    const receiptIsCurrent=()=>run.verifications?.includes(receipt) &&
+      receipt.preReview.writeVersion===reviewWriteVersion(run) &&
+      run.steps.some(writer=>writer.access==='write' && writer.state==='completed' &&
+        Number.isFinite(writer.finishedAt) && writer.finishedAt<=receipt.preReview.lastWriteAt);
+    if(signal.aborted || this.closing || !P.ordinaryProjectRun(run) || run.reviewOnly || project!==thread.project ||
+        step.state!=='failed' || step.kind!=='review' || step.access!=='read' || step.role.provider!=='antigravity' ||
+        !denial.sessionId || !denial.model || step.sessionId!==denial.sessionId || recovery.eventFor(run,step) ||
+        run.steps.some(item=>item.originalReviewContinuation) ||
+        receipt?.kind!=='test' || !receipt.id || !receipt.preReview || receipt.workbenchTest!==true || receipt.scriptId!==run.autoReviewTest ||
+        !Number.isInteger(receipt.exitCode) || receipt.state!==(receipt.exitCode===0?'passed':'failed') ||
+        !Number.isFinite(receipt.preReview.lastWriteAt) || !Number.isFinite(receipt.startedAt) ||
+        !Number.isFinite(receipt.finishedAt) || receipt.startedAt<receipt.preReview.lastWriteAt ||
+        receipt.finishedAt<receipt.startedAt || receipt.finishedAt>step.startedAt ||
+        step.preReviewVerificationId!==receipt.id || !receiptIsCurrent() ||
+        !recovery.originalReviewPermitted(this,thread,run,step,team)) return;
+    const originalAttempt=step.attempt || 1;
+    requeueStep(step);
+    const record=step.originalReviewContinuation={
+      originalAttempt,attempt:step.attempt,verificationId:receipt.id,sessionId:denial.sessionId,
+      model:denial.model,effort:denial.effort,access:step.access,state:'connecting',
+    };
+    const beforePrompt=({sessionId,model,effort},stepSignal)=>{
+      if(this.closing || stepSignal.aborted || !receiptIsCurrent() ||
+          !recovery.originalReviewPermitted(this,thread,run,step,team) ||
+          sessionId!==record.sessionId || model!==record.model || effort!==record.effort) {
+        throw new Error('原审查的设置、权限、会话、模型或测试回执已变化，未发送继续请求。');
+      }
+      record.state='running';record.dispatchAt=now();
+      this.save(thread);
+    };
+    await this.runOne(thread,run,step,signal,project,true,receipt,{record,beforePrompt});
+  }
+  async runOne(thread,run,step,runSignal,project,allowRepair=true,preReviewReceipt,continuation) {
     const mayHandoff=Boolean(run.handoffVersion && !step.deliveryRemediation && ['work','continue'].includes(step.kind));
     const peers=mayHandoff?H.peers(run,step):undefined;
     const schema=step.kind==='plan'?P.planSchema:step.kind==='review'?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined;
@@ -1239,7 +1278,7 @@ class Engine {
       this.stream(thread,run,step);
     };
     delete run.awaitingQuotaRecheck;
-    step.state='running';step.startedAt=now();step.detail='正在连接工具';step.error='';step.output='';
+    step.state='running';step.startedAt=now();step.detail=continuation?'正在连接原审查会话':'正在连接工具';step.error='';step.output='';
     if(preReviewReceipt && recovery.isProjectReviewStep(step)) step.preReviewVerificationId=preReviewReceipt.id;
     step.failure=undefined;
     step.rawOutput='';
@@ -1251,7 +1290,7 @@ class Engine {
       step.diff='';step.files=[];
     }
     this.save(thread);
-    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery;
+    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery,deniedReview;
     try {
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
@@ -1261,19 +1300,24 @@ class Engine {
       }
       if(signal.aborted) throw new Error('已停止。');
       const context=project===thread.project?thread:{...thread,project};
+      const original=continuation?.record;
       const options={
-        role:{...step.role,access:step.access},project,
+        role:{...step.role,access:step.access,...(original?{model:original.model,effort:original.effort}:{})},project,
         prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements):P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt)+
+          (original?'\n\n这是原审查的唯一一次自动继续。上一请求正常结束且无正文，工作台观察到工具权限拒绝。请结合上面同一份工作台审查前测试回执，只使用读取和搜索完成审查。不要运行命令、再次测试或写入文件。证据不足时报告 unverified。':'')+
           (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):''),
-        sessionId:this.sessionFor(thread,step,run.proposalId),signal,overrides:this.overrides,
+        sessionId:original?.sessionId || this.sessionFor(thread,step,run.proposalId),signal,overrides:this.overrides,
         schema,
+        beforePrompt:continuation?profile=>continuation.beforePrompt(profile,signal):undefined,
         onSteerReady:send=>{
           if(this.stepControls.get(step.id)!==control || control.steer===send || signal.aborted) return;
           control.steer=send;
           this.save(thread);
         },
-        onLifecycle:supplements.length?({type,pid})=>{
-          if(type==='submitted' && Number.isInteger(pid) && pid>0) recordSupplementSubmission();
+        onLifecycle:supplements.length || continuation?({type,pid,method})=>{
+          if(type!=='submitted' || !Number.isInteger(pid) || pid<=0) return;
+          if(original && method==='session/prompt') {original.submittedAt=now();this.save(thread);}
+          recordSupplementSubmission();
         }:undefined,
         onUpdate:patch=>{
           if(signal.aborted || completed || step.state!=='running') return;
@@ -1364,6 +1408,10 @@ class Engine {
       step.state=signal.aborted?'cancelled':'failed';step.error=signal.aborted?'已停止。':errorText(err);
       if(!signal.aborted) {
         step.failure=providerFailure(err);
+        if(inProviderCall && err instanceof AntigravityEmptyAfterDenial && !control.sawReplyText) {
+          deniedReview=err;
+          step.failure.observedPermissionDenial=true;
+        }
         if(step.failure.kind==='empty' && (emptyReceipt || inProviderCall && err.name!=='AbortError' && err.code!=='ABORT_ERR')) {
           if(!sessionRecovery) step.failure.recoverableKind='empty';
           step.rawOutput ||= control.partialText || '';
@@ -1375,6 +1423,9 @@ class Engine {
             step.failure.recoverableKind='reply-timeout';
           }
         }
+        // If the continuation cannot return a provider reply, the original empty
+        // reply still qualifies for the configured fallback.
+        if(continuation && inProviderCall && !control.sawReplyText) step.failure.recoverableKind ||= 'empty';
       }
       step.detail=signal.aborted?'已停止':'步骤未完成';
     } finally {
@@ -1398,6 +1449,10 @@ class Engine {
       if(ordinaryWrite && completed) step.state='completed';
       if(sessionRecovery) sessionRecovery.state=step.state;
       step.finishedAt=now();recovery.finishEvent(run,step);
+      if(continuation) {
+        const record=continuation.record;
+        Object.assign(record,{state:step.state,finishedAt:step.finishedAt,verdict:step.verdict,error:step.error});
+      }
       this.stepControls.delete(step.id);
       if(control.transfer && !runSignal.aborted && !this.closing) {
         const from=requestedProfile(step);
@@ -1408,6 +1463,7 @@ class Engine {
       }
       this.save(thread);
     }
+    return deniedReview;
   }
   async stop() {
     this.closing=true;
@@ -1432,7 +1488,11 @@ class Engine {
       for (const run of thread.runs) {
         if (!this.active.has(run.id) || !live(run.state)) continue;
         run.state='interrupted';run.error='关闭时仍在停止 CLI。继续前请核对已有改动。';
-        for(const s of run.steps) if(s.state==='running') {s.state='interrupted';s.error=run.error;}
+        for(const s of run.steps) if(s.state==='running') {
+          s.state='interrupted';s.error=run.error;
+          if(['connecting','running'].includes(s.originalReviewContinuation?.state))
+            Object.assign(s.originalReviewContinuation,{state:'interrupted',finishedAt:now()});
+        }
         this.save(thread);
       }
     }

@@ -14,6 +14,7 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-project-team-[
 
 const desktop=path.join(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..'),'desktop');
 const {Store}=require(path.join(desktop,'core/store.cjs'));
+const {AntigravityEmptyAfterDenial}=require(path.join(desktop,'core/provider-errors.cjs'));
 const {projectTeamKey}=require(path.join(desktop,'core/project-team.cjs'));
 const base=fs.realpathSync(root);
 const target=path.join(base,'target'),source=path.join(base,'source'),blank=path.join(base,'blank');
@@ -38,14 +39,17 @@ try {
 
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
-let catalogGate;
+const continueReview=Promise.withResolvers();
+const reviewSession='fixture-original-review';
+let catalogGate,reviewCalls=0;
 providers.createProviders=(...args)=>({...createProviders(...args),
+  findBinary:()=>process.execPath,
   async probeTools() {
-    return [{id:'codex',name:'Codex',available:true,path:'fixture-codex',access:['read','write']}];
+    return ['codex','antigravity'].map(id=>({id,name:id,available:true,path:process.execPath,access:['read','write']}));
   },
   async listModels({provider,project}) {
-    assert.equal(provider,'codex');
     assert.ok([target,blank].includes(project),'模型目录应使用当前项目');
+    if(provider==='antigravity') return {defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon'}]};
     if(catalogGate) {
       catalogGate.entered();
       await catalogGate.release;
@@ -53,6 +57,23 @@ providers.createProviders=(...args)=>({...createProviders(...args),
     return {defaultModel:'shared-reviewer',models:[
       {id:'target-reviewer'},{id:'source-developer',efforts:['high']},{id:'shared-reviewer',efforts:['low']},
     ]};
+  },
+  async runStep(call) {
+    if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+      {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+      {key:'check',role:'reviewer',goal:'核对测试回执',after:['edit']},
+    ]})};
+    if(call.role.access==='write') fs.writeFileSync(path.join(call.project,'delivery.txt'),'ready');
+    if(!call.schema?.properties.verdict) return {text:'已完成'};
+    assert.deepEqual([call.role.provider,call.role.access,call.project],['antigravity','read',target]);
+    const profile={sessionId:reviewSession,model:'gemini-4-neon',effort:''};
+    call.onUpdate(profile);
+    if(++reviewCalls===1) throw new AntigravityEmptyAfterDenial(profile.sessionId,profile.model,profile.effort);
+    assert.equal(call.sessionId,reviewSession);
+    call.beforePrompt(profile);
+    call.onLifecycle({type:'submitted',pid:process.pid,method:'session/prompt'});
+    await Promise.race([continueReview.promise,delay(12000,undefined,{ref:false})]);
+    return {...profile,text:JSON.stringify({verdict:'pass',summary:'已核对测试资料',checks:[]})};
   },
 });
 dialog.showOpenDialog=async()=>({canceled:false,filePaths:[blank]});
@@ -81,6 +102,7 @@ async function verify() {
   const close=()=>choose(field('cancel'));
   const value=name=>read(field(name),'value');
   const sourceControl=field('source');
+  const continuationSwitch=field('continue-original-review');
   async function openTeam() {
     await wait('项目团队入口',()=>read('edit-project-team','tagName'));
     await choose('edit-project-team');
@@ -99,6 +121,8 @@ async function verify() {
   await choose('nav-roles');
   await openTeam();
   assert.equal(await read(sourceControl,'tagName'),undefined);
+  assert.equal(await read(continuationSwitch,'checked'),false);
+  assert.match(await dom(selector=>document.querySelector(selector).closest('section').textContent,id(continuationSwitch)),/增加一次模型调用/);
   await checkTests();
   await close();
 
@@ -178,12 +202,63 @@ async function verify() {
   assert.deepEqual(savedTeams()[targetKey],saved);
   await openTeam();
   await checkTests('before-review');
+  await choose(continuationSwitch);
+  await saveTeam();
+  assert.equal(savedTeams()[targetKey].continueOriginalReview,true);
+  await openTeam();
+  assert.equal(await read(continuationSwitch,'checked'),true);
   await close();
   console.log('PASS 旧项目默认待验证时补测，沿用保留当前两项测试和时机，跨项目脚本被拒绝，审查前时机可保存并重开。');
 
-  await dom(()=>window.agentDeck.selectProject());
+  const ref=await dom(()=>window.agentDeck.send({text:'请 @开发工程师 写交付文件，再请 @审查员 核对测试。',
+    modelOverrides:{reviewer:{provider:'antigravity'}}}));
+  const threadButton='thread-'+ref.threadId;
+  await wait('新任务入口',()=>read(threadButton,'tagName'));
+  await choose(threadButton);
+  const current=async()=>(await dom(threadId=>window.agentDeck.threadDetail({threadId}),ref.threadId)).thread.runs.find(run=>run.id===ref.runId);
+  const ongoing=await wait('已发送继续请求',async()=>{
+    const run=await current(),step=run.steps.find(item=>item.originalReviewContinuation?.submittedAt);
+    return step && {run,step};
+  });
+  const statusId='original-review-continuation-'+ongoing.step.id;
+  const receipt=ongoing.run.verifications[0];
+  assert.deepEqual([receipt.scriptId,receipt.workbenchTest,receipt.state,receipt.exitCode],['npm:test:target-review',true,'passed',0]);
+  assert.match(await wait('继续状态可见',()=>read(statusId,'textContent')),/正在继续.*第 1 次观察到权限拒绝.*第 2 次.*已发送/);
+  continueReview.resolve();
+  await wait('继续审查完成',async()=>(await current()).state==='completed');
+  await wait('完成状态可见',async()=>/继续后已完成审查/.test(await read(statusId,'textContent')));
+  await dom(selector=>[...document.querySelectorAll(selector+' button')].find(button=>button.textContent.includes('尝试记录')).click(),id(statusId));
+  await wait('尝试详情可见',()=>read('detail-original-review-continuation-'+ongoing.step.id,'textContent'));
+  await wait('原尝试事实仍可见',async()=>/本轮观察到权限拒绝/.test(await read('detail-attempt-history-'+ongoing.step.id,'textContent')));
+  await dom(selector=>[...document.querySelectorAll(selector+' button')].find(button=>button.textContent.includes('测试回执')).click(),id(statusId));
+  await wait('打开关联测试回执',()=>read('verification-record-'+receipt.id,'textContent'));
+  const settled=await current();
+  assert.equal(reviewCalls,2);
+  assert.equal(settled.verifications.filter(item=>item.preReview).length,1);
+  assert.equal(settled.steps.find(step=>step.id===ongoing.step.id).verdict,'pass');
+  await choose('nav-roles');
   await openTeam();
+  await choose(continuationSwitch);
+  await saveTeam();
+  assert.deepEqual(savedTeams()[targetKey],saved);
+  await openTeam();
+  assert.equal(await read(continuationSwitch,'checked'),false);
+  await close();
+  console.log('PASS 工作台可开关自动继续，实际发送、两次尝试和同一条审查前测试回执可核对。');
+
+  await choose(threadButton);
+  const projectControl='select-project';
+  await wait('旧任务与项目已打开',async()=>await read(projectControl,'title')===target &&
+    await read('run-'+ref.runId,'tagName'));
+  await choose(projectControl);
+  await wait('已切换到新项目并退出旧任务',async()=>await read(projectControl,'title')===blank &&
+    !await read('run-'+ref.runId,'tagName'));
+  await choose('nav-roles');
+  await openTeam();
+  assert.equal(await dom(selector=>document.querySelector(selector).querySelector('.team-path').title,id(field('editor'))),blank);
   await wait('新项目提供两个来源',async()=>await read(sourceControl,'tagName')==='SELECT');
+  assert.deepEqual(await dom(selector=>[...document.querySelector(selector).options]
+    .map(option=>option.value).filter(Boolean).sort(),id(sourceControl)),[sourceKey,targetKey].sort());
   assert.equal(await read(field('role-developer'),'checked'),true);
   assert.equal(await value('model-developer'),undefined);
   assert.equal(await value('review-fallback-provider'),'');
