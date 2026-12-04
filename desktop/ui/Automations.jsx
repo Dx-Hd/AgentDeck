@@ -151,9 +151,11 @@ function History({rule,onOpenThread,overview,api}) {
     <h4>运行记录</h4>
     {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
       <ol>{rule.history.map(entry=><li key={entry.occurrence}>
-        <span className={'automation-history-dot state-'+entry.state} aria-hidden="true"/>
-        <div className="automation-history-main"><div><strong>{states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
+        <span className={'automation-history-dot state-'+(entry.deliveryAttention?'failed':entry.state)} aria-hidden="true"/>
+        <div className="automation-history-main"><div><strong>{entry.deliveryAttention?'需要处理':states[entry.state] || entry.state}</strong><span>{entry.trigger==='schedule'?'定时':'手动'} · <time dateTime={new Date(entry.at).toISOString()}>{timestamp(entry.at)}</time></span></div>
           {entry.error && <p>{entry.error}</p>}
+          {entry.deliveryAttention && entry.deliveryAttention!==entry.error && <p>{entry.deliveryAttention}</p>}
+          {entry.deliveryPreview && <p className="automation-delivery-preview" data-testid={'automation-history-delivery-preview-'+entry.runId}>{entry.deliveryPreview}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
           <DeliveryRecordStatus record={entry.deliveryRecord} canRetry={entry.canRetryDelivery} threadId={entry.threadId} runId={entry.runId}

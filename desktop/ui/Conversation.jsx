@@ -9,7 +9,7 @@ import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
 import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
-import {verificationLabel} from '../core/verification-results.cjs';
+import {completedVerificationFailure,verificationLabel} from '../core/verification-results.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -246,6 +246,8 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       const promptHit=runHit?.valuePath?.at(-1)==='prompt';
       const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
       const {running,result,issues,failedDelivery,attentionChecks}=collaboration || {};
+      const singleAutomationFailure=!run.parallel && !run.proposalId && !collaboration && run.source?.kind==='automation'
+        ?completedVerificationFailure(run):undefined;
       const verificationReview=run===thread.runs.at(-1) && run.state!=='cancelled' &&
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
@@ -323,6 +325,10 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           </details>:prompt}</div>
         </div>
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
+        {singleAutomationFailure && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
+          <h3>需要处理</h3>
+          {failedVerification(singleAutomationFailure)}
+        </div>}
         {!collaboration && <div className="responses">{replies.map(reply)}</div>}
         {result && <div className="run-priority" data-run-priority="" data-final-delivery="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
@@ -352,7 +358,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {!gitInHeading && gitEntry}
-          {verification && !verificationReview && !attentionChecks && !finalChecks.length &&
+          {verification && verification!==singleAutomationFailure && !verificationReview && !attentionChecks && !finalChecks.length &&
             verificationLink(verification,verification.id?undefined:archiveId(verification),verification.preReview?'审查前测试':verification.automaticReview?'自动补测':'项目验证')}
           {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>

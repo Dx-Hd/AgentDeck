@@ -3,8 +3,10 @@
 const {modelSettings} = require('./store.cjs');
 const {createHash} = require('node:crypto');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
+const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
 const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
+const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 
 function normalizeRecoveryPolicy(input, hasProvider) {
   if (input == null) return null;
@@ -81,7 +83,8 @@ function overview(store,rules,now) {
     for (const run of thread.runs) {
       const src=run.source;
       if(src?.kind!=='automation' || !src.occurrence) continue;
-      const key=src.id+'/'+src.occurrence, saved=entries.get(key);
+      const key=src.id+'/'+src.occurrence, candidate=entries.get(key);
+      const saved=projectKey(candidate?.project)===projectKey(thread.project)?candidate:undefined;
       const scheduled=src.occurrence.startsWith('schedule:');
       const scheduledFor=scheduled?Number(src.occurrence.slice(9)):NaN;
       const at=saved?.at ?? src.at ?? (Number.isFinite(scheduledFor)?scheduledFor:run.createdAt);
@@ -89,11 +92,12 @@ function overview(store,rules,now) {
       const rule=byId.get(src.id),step=run.steps?.find(s=>s.error) || run.steps?.at(-1);
       const stepError=run.state==='failed'?step?.error:
         ['skipped','cancelled','interrupted'].includes(run.state)?run.steps?.find(s=>s.state===run.state && s.error)?.error:'';
+      const delivery=automationDeliveryStatus(thread,run);
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
         roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
-        ...automationDeliveryStatus(thread,run),autoReview:automaticReviewStatus(run),
+        ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
   }
@@ -103,14 +107,14 @@ function overview(store,rules,now) {
     record.recovery=record.recovery || {used:0,events:[]};
     const automatic=!record.recovery.manualContinuationAt && !record.manuallyVerified &&
       record.recovery.events?.some(event=>event.status==='completed');
-    record.category=record.canRetryDelivery?'attention':category(record.state,automatic);
+    record.category=record.deliveryAttention || record.canRetryDelivery?'attention':category(record.state,automatic);
     counts[record.category]++;
     const event=record.recovery.events?.at(-1);
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
       record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
-      record.autoReview?.state,record.autoReview?.recordId].join('\0')+'\n');
+      record.autoReview?.state,record.autoReview?.recordId,record.deliveryAttention,record.deliveryPreview].join('\0')+'\n');
   }
   return {since,generatedAt:now,revision:digest.digest('hex'),counts,entries:[...entries.values()].sort((a,b)=>b.at-a.at || a.key.localeCompare(b.key))};
 }
@@ -120,7 +124,6 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
       (filter!=='all' && !Object.hasOwn(report.counts,filter)) || !Number.isSafeInteger(offset) || offset<0 ||
       !Number.isInteger(limit) || limit<1 || limit>120) throw new Error('总览筛选条件或页码无效。');
   const {since,through}=overviewTimeBounds(range,report.generatedAt,report.since);
-  const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
   const selected=projectKey(project);
   const projects=new Map(), counts={delivered:0,recovered:0,attention:0,running:0,skipped:0};
   const entries=[];
@@ -138,4 +141,4 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus};
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,projectKey};

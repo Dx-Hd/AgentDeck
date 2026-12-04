@@ -20,6 +20,8 @@ const {Automations}=require(path.join(bundle,'desktop/core/automations.cjs'));
 const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
 const logId='second-page-test',logText='第二页自动补测回执';
+const preview='本轮已完成第二页交付。',replyTail='完整原回复中保留的第二段。',foreignPreview='其他项目最终回复。';
+const singleFailure='项目测试（npm:test）失败',singleReply='单职位原交付正文。',singleLog='单职位项目测试的失败日志';
 let deliveryFile,saveChoice;
 function run(id,time,state) {
   const error=state==='failed'?'本轮交付需要处理。':'';
@@ -33,7 +35,15 @@ if(!reopened) {
   try {
     store.set('project',first);
     store.set('tools',{codex:path.join(root,'unavailable-codex.exe'),antigravity:path.join(root,'unavailable-agy.exe')});
-    const recent=Array.from({length:145},(_,i)=>run('recent-'+i,Math.max(new Date(at).setHours(0,0,0,0),at-i),i===140?'failed':'completed'));
+    const recent=Array.from({length:145},(_,i)=>run('recent-'+i,Math.max(new Date(at).setHours(0,0,0,0),at-i),'completed'));
+    recent[63].steps[0].output='';
+    Object.assign(recent[64].steps[0],{verdict:'pass',output:preview+'\n\n'+replyTail});
+    recent[140].steps.push({id:'prior-delivery',kind:'summary',roleId:'manager',roleName:'项目经理',
+      state:'completed',output:'此前交付需要重新验证。'});
+    recent[140].verifications=[
+      {id:'failed-check',kind:'test',scriptId:'npm:test',state:'failed',finishedAt:at-150},
+      {id:'other-check',kind:'test',scriptId:'node:test',state:'passed',finishedAt:at-140},
+    ];
     recent[65].verifications=[{id:logId,kind:'test',scriptId:'node:test',state:'passed',exitCode:0,log:logText,
       startedAt:at-100,finishedAt:at-65,automaticReview:true,
       reviewContinuation:{state:'resumed',stepId:'s-recent-65',expectedAttempt:1}}];
@@ -45,7 +55,15 @@ if(!reopened) {
     archived.deliveryRecord={state:'saved',filename:delivery.filename};
     deliveryFile=path.join(delivery.directory,delivery.filename);
     fs.writeFileSync(deliveryFile,'交付全文只在原文件中。','utf8');
-    const previous=[run('older-skipped',+yesterday,'cancelled'),run('older-attention',+yesterday-1,'failed')];
+    const foreign=run('older-delivered',+yesterday-2,'completed');
+    Object.assign(foreign.steps[0],{verdict:'pass',output:foreignPreview});
+    const single=run('older-attention',+yesterday-1,'completed');
+    Object.assign(single.steps[0],{verdict:'pass',output:singleReply});
+    single.verifications=[
+      {id:'single-failed-check',kind:'test',scriptId:'npm:test',state:'failed',exitCode:1,log:singleLog},
+      {id:'single-other-check',kind:'test',scriptId:'node:test',state:'passed',exitCode:0},
+    ];
+    const previous=[run('older-skipped',+yesterday,'cancelled'),single,foreign];
     for(const [id,project,runs,updatedAt] of [['recent',first,recent,at],['older',older,previous,+yesterday],['landing',first,[],at+1000]]) {
       store.save({id,project,runs,title:id,createdAt:updatedAt,updatedAt});
     }
@@ -124,7 +142,7 @@ async function verify() {
     return;
   }
   const summary=await wait('已截断的快照',()=>dom(async()=>{const snapshot=await window.agentDeck.snapshot();return snapshot.automations?.overview?.truncated?snapshot.automations.overview:false;}));
-  assert.equal(summary.entries.length,120);assert.equal(summary.total,147);
+  assert.equal(summary.entries.length,120);assert.equal(summary.total,148);
   await click('nav-automations');
   await wait('待处理快捷入口',()=>read('automation-attention-shortcut'));
   await click('automation-overview-tab');
@@ -140,6 +158,7 @@ async function verify() {
   await wait('近七日的全部项目',()=>dom(path=>Array.from(document.querySelector('[data-testid="automation-overview-project"]').options).some(opt=>opt.value===path),older));
   await select('automation-overview-project',older);
   await wait('前 120 条外的旧项目',()=>read('automation-entry-older-attention'));
+  assert.equal(await read('overview-delivery-preview-older-delivered'),foreignPreview);
   await click('automation-overview-skipped');
   await wait('已停止归类为跳过',()=>read('automation-entry-older-skipped'));
   assert.equal(await read('automation-entry-older-attention'),undefined);
@@ -152,6 +171,8 @@ async function verify() {
   await wait('新查询先返回',()=>read('automation-entry-recent-140'));
   releaseOlderRequest();await delay(130);
   assert.ok(await read('automation-entry-recent-140'));
+  assert.match(await read('automation-entry-recent-140'),/需要处理[\s\S]*项目测试（npm:test）失败/);
+  assert.equal(await read('overview-delivery-preview-recent-140'),undefined);
   assert.equal(await read('automation-entry-recent-1'),undefined);
   assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),1);
   win.setContentSize(790,570);
@@ -167,6 +188,9 @@ async function verify() {
   await click('automation-overview-more');
   await wait('已交付第二页',async()=>(await read('automation-overview-page'))==='61–120 / 144');
   assert.equal(await read('automation-entry-recent-143'),undefined);
+  assert.equal(await read('overview-delivery-preview-recent-64'),preview+'…');
+  assert.equal(await read('overview-delivery-preview-recent-63'),undefined);
+  assert.equal(await read('overview-delivery-preview-older-delivered'),undefined);
   const filtersBefore=await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters'));
   saveChoice={canceled:true,filePath:cancelledFile};
   await click('automation-overview-save-summary');
@@ -182,7 +206,8 @@ async function verify() {
   assert.ok(body.includes('## 分页后的归档规则'));
   assert.ok(body.includes('` '+path.basename(deliveryFile)+' `'));
   assert.ok(body.includes('` '+deliveryFile+' `'));
-  assert.doesNotMatch(body,/较早项目|本轮交付需要处理|交付全文只在原文件中|核对完成。/);
+  assert.equal(body.split(preview).length-1,1);
+  assert.doesNotMatch(body,/较早项目|其他项目最终回复|此前交付需要重新验证|完整原回复中保留|交付全文只在原文件中/);
   assert.deepEqual(summaryRequests,Array.from({length:2},()=>({range:'day',project:first,category:'delivered'})));
   assert.equal(await read('automation-overview-page'),'61–120 / 144');
   assert.equal(await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters')),filtersBefore);
@@ -205,7 +230,7 @@ async function verify() {
     await checkDeliveredFilters();
   }
   await click(task);
-  await wait('打开第二页任务',()=>read('run-recent-64'));
+  await wait('窄窗打开第二页任务并保留完整原文',async()=>String(await read('run-recent-64')).includes(replyTail));
   await wait('任务返回入口获得焦点',async()=>(await focused())===back);
   await checkSecondPageReturn(task);
 
@@ -229,7 +254,7 @@ async function verify() {
   await wait('打开待删除记录',()=>read('run-recent-64'));
   const recentThread=liveStore.threads.get('recent');
   liveStore.save({...recentThread,runs:recentThread.runs.filter(item=>item.id!=='recent-64').map((item,index)=>
-    index<59 || item.state!=='completed'?item:{...item,state:'cancelled'})});
+    index<59 || item.id==='recent-140' || item.state!=='completed'?item:{...item,state:'cancelled'})});
   const afterChange=requests.length;
   await click(back);
   await wait('原页越界时查询第一页',()=>read('automation-entry-recent-0'));
@@ -244,7 +269,7 @@ async function verify() {
   await click('automation-overview-attention');
   await wait('组合筛选的待处理任务',()=>read('automation-entry-recent-140'));
   await click('automation-entry-task-recent-140');
-  await wait('跳到对应任务轮次',()=>read('run-recent-140'));
+  await wait('待处理总览打开原任务并显示相同验证原因',async()=>/项目测试（npm:test）失败/.test(await read('run-attention-recent-140')));
   await click('thread-recent');
   assert.equal(await read(back),undefined);
   await click('nav-automations');
@@ -256,10 +281,26 @@ async function verify() {
   await wait('需要处理快捷入口包含另一项目',()=>read('automation-entry-older-attention'));
   assert.equal(await read('automation-overview-range','value'),'week');
   assert.equal(await read('automation-overview-project','value'),'');
+  assert.ok((await read('automation-entry-older-attention')).includes(singleFailure));
+  assert.equal(await read('overview-delivery-preview-older-attention'),undefined);
+  await click('automation-entry-task-older-attention');
+  const singleTop='run-attention-older-attention',singleCheck='open-verification-older-attention-single-failed-check';
+  await wait('单职位原任务顶部显示同一待处理原因',async()=>(await read(singleTop))==='需要处理'+singleFailure);
+  assert.ok(await dom((id,reply)=>{
+    const top=document.querySelector('[data-testid="'+id+'"]');
+    const original=document.querySelector('[data-testid="reply-s-older-attention"]');
+    return top?.querySelector('h3')?.textContent==='需要处理' &&
+      original?.textContent.includes(reply) && Boolean(top.compareDocumentPosition(original)&Node.DOCUMENT_POSITION_FOLLOWING);
+  },singleTop,singleReply));
+  await click(singleCheck);
+  await wait('从单职位任务顶部打开原失败日志',async()=>(await read('verification-log-single-failed-check'))===singleLog);
+  await click(back);
+  await wait('返回单职位待处理记录',()=>read('automation-entry-older-attention'));
   await click('automation-overview-tab');
   await checkSavedFilters();
   assert.ok(requests.some(query=>query.offset===120) && requests.some(query=>query.project===older && query.category==='skipped'));
-  console.log('PASS · 147 条历史、120 条快照、逐页 60 条、跨项目筛选、已跳过和已删规则、乱序 IPC、窄窗、切换范围回到第一页、打开任务后返回及从快捷入口直接点运行总览均恢复手选筛选。');
-  console.log('PASS · 第二页保存当前三项筛选的全部 144 条，按 UTF-8 解码中文，保留第三页交付路径，取消未写入，分页与筛选保持原值。');
+  console.log('PASS · 148 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
+  console.log('PASS · 单职位任务顶部显示与总览一致的待处理原因，可打开原失败日志，原回复保留在提示下方。');
+  console.log('PASS · 第二页保存当前筛选的全部 144 条，第二页预览只写一次，保留第三页交付路径，取消未写入，分页与筛选保持原值。');
 }
 verify().then(()=>app.quit(),error=>{releaseOlderRequest?.();console.error(error);app.exit(1);});

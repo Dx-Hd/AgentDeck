@@ -74,6 +74,9 @@
 .automation-history-main strong { font-size: 13px; font-weight: 550; }
 .automation-history-main span, .automation-history-main p { color: var(--text-muted); }
 .automation-history-main p { margin-top: 2px; overflow-wrap: anywhere; }
+.automation-delivery-preview, .automation-history-main .automation-delivery-preview {
+  margin-top: 4px; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere;
+}
 .automation-history li > button { flex: none; padding-top: 1px; }
 .automation-background { margin-top: 26px; max-width: 650px; }
 .automation-background > div { gap: 7px; color: var(--text-secondary); font-size: 13px; }

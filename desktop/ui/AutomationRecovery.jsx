@@ -246,6 +246,8 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
               {item.roleName && <span>{item.roleName}</span>}</div>
             {item.canRetryDelivery && <p>任务已完成</p>}
             {item.error && <p className="overview-error">{item.error}</p>}
+            {item.deliveryAttention && item.deliveryAttention!==item.error && <p className="overview-error">{item.deliveryAttention}</p>}
+            {item.deliveryPreview && <p className="automation-delivery-preview" data-testid={'overview-delivery-preview-'+id}>{item.deliveryPreview}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={reviewId}
               onOpenLog={recordId=>openTask(item,index,recordId,reviewId+'-log')}/>
             <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} threadId={item.threadId} runId={item.runId}

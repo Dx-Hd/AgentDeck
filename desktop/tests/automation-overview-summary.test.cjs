@@ -17,7 +17,7 @@ const project='D:\\项目\\甲';
 function run(id,at,state='completed') {
   return {id,state,createdAt:at,finishedAt:at,prompt:'模型原始对话',
     source:{kind:'automation',id:'deleted-rule',name:'晨间归档 '+id,occurrence:'manual:'+id},
-    steps:[{id:'result',kind:'summary',state,output:'交付正文不应导出'}]};
+    steps:[{id:'result',kind:'summary',state,output:''}]};
 }
 
 test('save uses the same fixed-time filters as the pages and exports the full snapshot with receipt locations',async t=>{
@@ -25,8 +25,10 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const recent=Array.from({length:132},(_,index)=>run('记录'+index,now-index*1000));
   recent[131].createdAt=cutoff;
+  recent[61].steps[0].output='第二页交付预览 <tag>\n\n交付正文不应导出';
   for(const entry of [recent[0],recent[130],recent[131]]) {
     entry.source.deliveryDirectory=root;
+    entry.steps[0].output='已完成'+entry.id;
   }
   const thread={id:'archived',project,updatedAt:now,runs:recent};
   const saved=automationDeliveryPlan(thread,recent[131]);
@@ -37,10 +39,12 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   recent[130].deliveryRecord={state:'saved',filename:missing.filename};
   recent[0].deliveryRecord={state:'saved',filename:'..\\不可定位.md'};
   const outside=run('范围外',cutoff-1),future=run('未来',now+1),foreign=run('另一项目',now);
+  foreign.steps[0].output='跨项目正文';
   const failed=run('失败',now,'failed');
   failed.steps[0].error='执行失败\n请重试';
   const retry=run('交付保存失败',now-1);
   retry.source.deliveryDirectory=root;
+  retry.steps[0].output='此前交付需要重试归档';
   retry.deliveryRecord={state:'failed',filename:automationDeliveryPlan(thread,retry).filename,error:'目录不可用',retryError:'权限错误'};
   thread.runs.push(outside,future,failed,retry);
   const localSettings=new Map();
@@ -75,7 +79,11 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   assert.ok(body.includes('` '+archive+' `'));
   assert.ok(body.includes('` '+missing.filename+' `'));
   assert.equal((body.match(/本机路径/g) || []).length,1);
-  assert.doesNotMatch(body,/范围外|未来|另一项目|执行失败|目录不可用|改名|模型原始对话|交付正文不应导出|不可定位/);
+  assert.deepEqual(body.split('\n').filter(line=>line.startsWith('- 交付预览')),[
+    '- 交付预览 · 已完成记录0','- 交付预览 · 第二页交付预览 \\<tag\\>…',
+    '- 交付预览 · 已完成记录130','- 交付预览 · 已完成记录131',
+  ]);
+  assert.doesNotMatch(body,/范围外|未来|另一项目|跨项目正文|执行失败|目录不可用|改名|模型原始对话|交付正文不应导出|不可定位/);
 
   clock=now;
   for(const [category,expected] of [['skipped',/匹配记录 · 2 条[\s\S]*旧手动规则[\s\S]*已有任务在运行[\s\S]*已移除的旧定时规则[\s\S]*项目槽位繁忙/],
@@ -90,4 +98,45 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
 
   failed.error='超限'.repeat(200_000);
   await assert.rejects(saveAutomationOverviewSummary(store,automations,{...query,category:'attention'},()=>assert.fail('超限不应打开保存对话框')),/超过 1 MiB/);
+});
+
+test('the overview and rule history follow the final reply and outstanding verification without exposing another project',()=>{
+  const delivery=run('current',now);
+  const final='已整理本轮交付。'+ '👩🏽‍💻'.repeat(40);
+  delivery.steps=[
+    {id:'writer',roleId:'developer',state:'completed',output:'中间结果'},
+    {id:'review',roleId:'reviewer',kind:'review',state:'completed',verdict:'pass',output:'备用审查通过'},
+    {id:'final',roleId:'manager',kind:'summary',state:'completed',output:final},
+  ];
+  const foreign=run('foreign',now);
+  foreign.steps[0].output='其他项目的交付';
+  const rule={id:'deleted-rule',project,history:[
+    {occurrence:delivery.source.occurrence,at:now,threadId:'own',runId:delivery.id},
+    {occurrence:foreign.source.occurrence,at:now,threadId:'other',runId:foreign.id},
+  ]};
+  const store={settings:new Map([['automations.v1',[rule]]]),threads:new Map([
+    ['own',{id:'own',project,runs:[delivery]}],
+    ['other',{id:'other',project:'D:\\项目\\乙',runs:[foreign]}],
+  ])};
+  const automations=new Automations({store,now:()=>now});
+  const read=()=>automations.snapshot();
+  let snapshot=read();
+  const initialRevision=snapshot.overview.revision;
+  const preview=snapshot.rules[0].history[0].deliveryPreview;
+  assert.equal(preview,snapshot.overview.entries.find(entry=>entry.runId===delivery.id).deliveryPreview);
+  assert.match(preview,/^已整理本轮交付。(?:👩🏽‍💻)+…$/u);
+  assert.ok(preview.length<=160);
+  assert.equal(snapshot.rules[0].history[1].deliveryPreview,undefined);
+  assert.deepEqual(automations.readOverview({project}).entries.map(entry=>entry.runId),[delivery.id]);
+  const verification={kind:'test',scriptId:'npm:test',state:'failed'};
+  delivery.verifications=[verification,{kind:'test',scriptId:'node:test',state:'passed'}];
+  snapshot=read();
+  assert.notEqual(snapshot.overview.revision,initialRevision);
+  const attention=snapshot.overview.entries.find(entry=>entry.runId===delivery.id);
+  assert.deepEqual([attention.category,attention.deliveryAttention,attention.deliveryPreview],
+    ['attention','项目测试（npm:test）失败',undefined]);
+  assert.equal(snapshot.rules[0].history[0].deliveryPreview,undefined);
+  delivery.verifications.push({...verification,state:'passed'});
+  assert.equal(read().rules[0].history[0].deliveryPreview,preview);
+  assert.equal(delivery.steps[2].output,final);
 });

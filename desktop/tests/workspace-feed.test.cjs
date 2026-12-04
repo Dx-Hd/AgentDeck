@@ -47,4 +47,11 @@ test('automation status and recovery events refresh the overview without rebuild
   run.state='completed';assert.equal(feed.change('current').refreshProject,'D:/示例');
   assert.equal(feed.change('current','D:/显式项目').refreshProject,'D:/显式项目');
   assert.deepEqual(calls,{detail:[],index:0,globals:0,automation:4});
+  Object.assign(run.steps[0],{id:'reply',state:'completed'});
+  assert.ok(feed.change('current').globals);
+  const verification={kind:'test',scriptId:'node:test',state:'failed'};
+  run.verifications=[verification];
+  assert.ok(feed.change('current').globals);
+  run.verifications.push({...verification,state:'passed'});
+  assert.ok(feed.change('current').globals);
 });

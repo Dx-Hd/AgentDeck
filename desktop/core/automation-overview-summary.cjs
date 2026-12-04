@@ -29,8 +29,9 @@ function summaryRow(entry,store) {
     '- 项目 · '+(entry.project?code(entry.project):'项目未记录'),
     '- 结果 · '+result,'- 时间 · '+time(entry.at)];
   const stopReason=entry.category==='attention' || entry.category==='skipped'?entry.recovery?.lastStop?.detail:'';
-  const reasons=new Set([entry.error,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
+  const reasons=new Set([entry.error,entry.deliveryAttention,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
   if(reasons.size) lines.push('- 原因 · '+[...reasons].map(markdownText).join(' · '));
+  if(entry.deliveryPreview) lines.push('- 交付预览 · '+markdownText(entry.deliveryPreview));
 
   const filename=receipt?.filename;
   const hasFilename=typeof filename==='string' && filename!=='.' && filename!=='..' && filename.length>0 &&

@@ -39,6 +39,10 @@ function unresolvedVerifications(history=[]) {
   return failures;
 }
 
+function completedVerificationFailure(run) {
+  return run.state==='completed'?unresolvedVerifications(run.verifications)[0]:undefined;
+}
+
 function verificationLabel(record) {
   const kind=verificationKind(record);
   if(record.kind!=='browser') {
@@ -53,4 +57,4 @@ function verificationLabel(record) {
   return detail?kind+'（'+detail+'）':kind;
 }
 
-module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications};
+module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure};

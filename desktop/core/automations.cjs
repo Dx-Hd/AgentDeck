@@ -5,7 +5,8 @@ const path = require('node:path');
 const {directory} = require('./workspace.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
-const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus} = require('./automation-recovery.cjs');
+const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
+const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,projectKey} = require('./automation-recovery.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
 
 const setting = 'automations.v1';
@@ -137,18 +138,23 @@ class Automations {
     const rules=this.rules;
     this.write(rules.some(rule=>rule.id===next.id)?rules.map(rule=>rule.id===next.id?next:rule):[next,...rules]);
   }
-  actual(entry) {
+  actual(entry,rule) {
     if (!entry.runId) return entry;
     const run=this.getRun(entry.threadId,entry.runId);
     if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。'};
     const stepError=['failed','interrupted','cancelled'].includes(run.state)?run.steps?.find(step=>step.error)?.error:'';
+    const delivery=automationDeliveryStatus({id:entry.threadId},run);
+    const thread=this.store.threads?.get(entry.threadId);
+    const source=run.source;
+    const matched=rule && thread?.project && projectKey(thread.project)===projectKey(rule.project) &&
+      source?.kind==='automation' && source.id===rule.id && source.occurrence===entry.occurrence;
     return {...entry,state:run.state,error:run.error || stepError || (entry.state===run.state?entry.error:'') || '',finishedAt:run.finishedAt || null,
-      ...automationDeliveryStatus({id:entry.threadId},run),autoReview:automaticReviewStatus(run)};
+      ...delivery,...(matched && automationDeliveryPreview(run,delivery)),autoReview:automaticReviewStatus(run)};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {
     const {pending,zone,...data}=rule;
-    const history=rule.history.map(entry=>this.actual(entry));
+    const history=rule.history.map(entry=>this.actual(entry,rule));
     return {...data,history,busy:Boolean(pending || history.some(entry=>live(entry.state)))};
   }
   snapshot({overviewLimit=120}={}) {
