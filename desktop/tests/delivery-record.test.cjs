@@ -170,3 +170,121 @@ test('优先使用归档的净改动并忽略当前提交之外的 PR',async t=>
   assert.ok(content.includes('当前.ts'));
   assert.doesNotMatch(content,/越界|冲突.txt|复原.txt|结果.md|草稿 PR/);
 });
+
+test('职位执行信息区分请求值与工具回报，不把初始请求值冒充已确认，并保留缺开始时间的失败记录',async t=>{
+  const {root,archive,thread}=await fixture(t);
+  const run={
+    id:'exec-info',
+    prompt:'私密提示词原文',
+    state:'completed',
+    finishedAt:completedAt+200,
+    steps:[
+      {
+        id:'dev',
+        roleId:'developer',
+        roleName:'开发*_[工程师]#`~<1>&',
+        kind:'work',
+        state:'completed',
+        startedAt:completedAt+120,
+        finishedAt:completedAt+150,
+        provider:'codex',
+        model:'gpt-5',
+        effort:'medium',
+        sessionId:'secret-session-id-1',
+        goal:'私密步骤目标',
+        role:{id:'developer',name:'开发工程师',provider:'codex',model:'gpt-5',effort:'medium'},
+        attempt:3,
+        attemptHistory:[
+          {
+            attempt:1,
+            state:'failed',
+            provider:'antigravity',
+            model:'claude-sonnet',
+            effort:'high',
+            requested:{provider:'antigravity',model:'claude-sonnet',effort:'high'},
+            error:'私密错误详情',
+            sessionId:'secret-session-id-0',
+          },
+          {
+            attempt:2,
+            state:'failed',
+            startedAt:completedAt+105,
+            finishedAt:completedAt+110,
+            provider:'antigravity',
+            model:'claude-sonnet',
+            effort:'high',
+            requested:{provider:'antigravity',model:'claude-sonnet',effort:'high'},
+          },
+        ],
+      },
+      {
+        id:'rev',
+        roleId:'reviewer',
+        roleName:'审查员',
+        kind:'review',
+        state:'completed',
+        startedAt:completedAt+160,
+        finishedAt:completedAt+180,
+        provider:'antigravity',
+        model:'gemini-pro-actual',
+        effort:'high',
+        role:{id:'reviewer',name:'审查员',provider:'antigravity',model:'gemini-pro',effort:'low'},
+        attempt:1,
+      },
+      {
+        id:'unstarted',
+        roleId:'designer',
+        roleName:'交互设计师',
+        kind:'work',
+        state:'skipped',
+        provider:'codex',
+        model:'gpt-5-mini',
+        effort:'low',
+        role:{id:'designer',name:'交互设计师',provider:'codex',model:'gpt-5-mini',effort:'low'},
+        attempt:1,
+      },
+      {
+        id:'legacy',
+        roleId:'planner',
+        roleName:'规划师',
+        kind:'plan',
+        state:'completed',
+        provider:'codex',
+        model:'legacy-model',
+        attempt:2,
+        attemptHistory:[
+          {attempt:1,state:'failed',provider:'codex',model:'legacy-model'},
+        ],
+      },
+      {
+        id:'final',
+        roleId:'manager',
+        kind:'summary',
+        state:'completed',
+        output:oldReply,
+      },
+    ],
+  };
+  archive.save({...thread,runs:[run]});
+  const output=path.join(root,'职位执行信息.md');
+  assert.equal(await saveDeliveryRecord(archive,{threadId:ref.threadId,runId:run.id,stepId:'final',attempt:1},
+    async()=>({filePath:output})),true);
+  const content=await fs.readFile(output,'utf8');
+  const [meta,reply]=content.split('## 最终回复原文\n\n');
+  assert.ok(meta.startsWith('# 私密提示词原文\n\n'));
+  assert.equal(reply,oldReply);
+  const section=meta.split('## 职位执行信息\n\n')[1];
+  assert.ok(section);
+  const lines=section.trim().split('\n');
+  assert.deepEqual(lines,[
+    '- 开发\\*\\_\\[工程师\\]\\#\\`\\~&lt;1&gt;&amp; · 第 1 次（首次） · 工具 antigravity · 请求模型 claude-sonnet · 请求思考程度 high · 实际模型 未确认 · 实际思考程度 未确认 · 失败',
+    '- 开发\\*\\_\\[工程师\\]\\#\\`\\~&lt;1&gt;&amp; · 第 2 次（重试） · 工具 antigravity · 请求模型 claude-sonnet · 请求思考程度 high · 实际模型 未确认 · 实际思考程度 未确认 · 失败',
+    '- 开发\\*\\_\\[工程师\\]\\#\\`\\~&lt;1&gt;&amp; · 第 3 次（切换模型） · 工具 codex · 请求模型 gpt-5 · 请求思考程度 medium · 实际模型 未确认 · 实际思考程度 未确认 · 已完成',
+    '- 审查员 · 第 1 次（首次） · 工具 antigravity · 请求模型 gemini-pro · 请求思考程度 low · 实际模型 gemini-pro-actual（工具回报） · 实际思考程度 high（工具回报） · 已完成',
+    '- 交互设计师 · 第 1 次（首次） · 工具 codex · 请求模型 gpt-5-mini · 请求思考程度 low · 实际模型 未确认 · 实际思考程度 未确认 · 已跳过（未启动）',
+    '- 规划师 · 第 1 次（首次） · 工具 codex · 请求模型 未提供 · 请求思考程度 未提供 · 实际模型 未确认 · 实际思考程度 未确认 · 失败',
+    '- 规划师 · 第 2 次（后续尝试） · 工具 codex · 请求模型 未提供 · 请求思考程度 未提供 · 实际模型 未确认 · 实际思考程度 未确认 · 已完成',
+  ]);
+  assert.doesNotMatch(section,/secret-session-id|私密提示词原文|私密步骤目标|私密错误详情/);
+  assert.doesNotMatch(content,/secret-session-id|私密步骤目标|私密错误详情/);
+});

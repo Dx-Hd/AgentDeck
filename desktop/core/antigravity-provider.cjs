@@ -13,10 +13,16 @@ const { version } = require('../../package.json');
 // Some ACP end_turn replies contain only the CLI's service warning, with no model output.
 function antigravityFailure(text) {
   if(typeof text!=='string') return '';
-  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(text.trim())) {
+  const trimmed=text.trim();
+  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(trimmed)) {
     return 'Antigravity 要求完成账号验证（Verification Required）。';
   }
-  const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(text.trim());
+  const quotaMatch=/^⚠[\uFE0E\uFE0F]?\s*Third-party quota reached\.\s*Please switch to Gemini models or upgrade your subscription to increase your limits\.\s*Resets in\s+(\d+[wdhms](?:\s*\d+[wdhms]){0,4})\.?$/iu.exec(trimmed);
+  if(quotaMatch) {
+    const reset=quotaMatch[1].replace(/\s+/g,'');
+    return `Antigravity 第三方模型额度已达上限（Third-party quota reached）。请切换至 Gemini 模型或升级订阅以提高额度，预计 ${reset} 后恢复。`;
+  }
+  const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(trimmed);
   if(!match) return '';
   const message=/user location is not supported/i.test(match[3])?'服务端拒绝了本次请求的地区资格。':match[3];
   return 'Antigravity 服务返回 '+match[2]+'（'+match[1]+'）。'+message;

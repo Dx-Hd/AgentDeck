@@ -66,6 +66,60 @@ function verificationLines(run) {
   return rows;
 }
 
+const plain=(value,fallback)=>{
+  const text=typeof value==='string'?value.replace(/\s+/g,' ').trim():'';
+  return text?markdownText(Array.from(text).slice(0,80).join('')):fallback;
+};
+
+// Only values recorded on the step or its attempt history are used; current role or project settings never fill gaps.
+function actualField(ran,value,requested) {
+  if(!ran || typeof requested!=='string' || typeof value!=='string') return '未确认';
+  const text=plain(value,'');
+  if(!text || value===requested) return '未确认';
+  return text+'（工具回报）';
+}
+
+function attemptLine(role,number,kind,item,request) {
+  const ran=Number.isFinite(item.startedAt) || item.state==='completed';
+  const state={completed:'已完成',failed:'失败',interrupted:'已中断',cancelled:ran?'已取消':'未启动',
+    queued:'未启动',skipped:'已跳过（未启动）',running:'执行中，未见结束回执'}[item.state] || '未确认';
+  const requested=request && typeof request==='object'?request:{};
+  const provider=plain(item.provider || requested.provider,'未提供');
+  const requestedModel=plain(requested.model,'未提供');
+  const requestedEffort=plain(requested.effort,'未提供');
+  const actualModel=actualField(ran,item.model,requested.model);
+  const actualEffort=actualField(ran,item.effort,requested.effort);
+  return '- '+role+' · 第 '+number+' 次（'+kind+'） · 工具 '+provider+
+    ' · 请求模型 '+requestedModel+' · 请求思考程度 '+requestedEffort+
+    ' · 实际模型 '+actualModel+' · 实际思考程度 '+actualEffort+' · '+state;
+}
+
+const sameRequest=(a,b)=>['provider','model','effort'].every(key=>(a[key] ?? '')===(b[key] ?? ''));
+
+function executionLines(run) {
+  const rows=[];
+  for(const step of Array.isArray(run.steps)?run.steps:[]) {
+    if(!step || typeof step!=='object') continue;
+    const history=(Array.isArray(step.attemptHistory)?step.attemptHistory:[]).filter(entry=>entry && typeof entry==='object');
+    const current=step.role && typeof step.role==='object'
+      ?{provider:step.role.provider,model:step.role.model,effort:step.role.effort}:undefined;
+    if(!step.provider && !step.model && !step.effort && !Number.isFinite(step.startedAt) && !history.length && !current) continue;
+    const role=plain(step.roleName || step.role?.name || step.roleId,'未提供职位');
+    const attempts=[...history.map((entry,index)=>({number:entry.attempt || index+1,item:entry,
+      request:entry.requested && typeof entry.requested==='object'?entry.requested:undefined})),
+      {number:step.attempt || history.length+1,item:step,request:current}];
+    attempts.forEach(({number,item,request},index)=>{
+      let kind='首次';
+      if(index>0) {
+        const previous=attempts[index-1].request;
+        kind=!previous || !request?'后续尝试':sameRequest(previous,request)?'重试':'切换模型';
+      }
+      rows.push(attemptLine(role,Number.isSafeInteger(number) && number>0?number:index+1,kind,item,request));
+    });
+  }
+  return rows;
+}
+
 function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
   const run=thread?.runs.find(item=>item.id===runId);
   const result=run && finalDeliveryView(run).saveableReply;
@@ -92,6 +146,8 @@ function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
   if(files.length) sections.push('## 改动文件\n\n'+files.map(file=>'- '+codeSpan(file)).join('\n'));
   if(verified.length) sections.push('## 验证结果\n\n'+verified.join('\n'));
   if(git.length) sections.push('## Git 交付\n\n'+git.join('\n'));
+  const execution=executionLines(run);
+  if(execution.length) sections.push('## 职位执行信息\n\n'+execution.join('\n'));
   sections.push('## 最终回复原文');
   return {defaultPath:suggestedFilename(title),body:sections.join('\n\n')+'\n\n'+result.output};
 }

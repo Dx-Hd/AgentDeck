@@ -9,6 +9,7 @@ const {Engine}=require('../core/engine.cjs');
 const {Store}=require('../core/store.cjs');
 const {ProposalWorkspaces}=require('../core/proposal-workspace.cjs');
 const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+const {providerFailure}=require('../core/provider-errors.cjs');
 
 test('retrying a visual review refreshes rendered evidence and carries user observations without rerunning the writer',async t=>{
   const base=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-visual-review-'));
@@ -95,6 +96,41 @@ test('an ACP warning received as an end_turn is a provider error, including when
   const engine=new Engine(store,{});await engine.recoverVisual();
   assert.equal(run.state,'failed');assert.equal(run.steps[0].rawOutput,warning);
   assert.equal(edit.state,'failed');assert.equal(run.needsVisualRevision,true);
+  await assert.rejects(engine.visualAccept({threadId:thread.id,proposalId:edit.id}),/有改动/);
+});
+
+test('a standalone ACP third-party quota warning is classified as quota without misclassifying quoted text, and blocks draft recovery',async t=>{
+  const quotaWarning='⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 63h25m8s.';
+  const quotaFailure=antigravityFailure(`\n${quotaWarning}\n`);
+  assert.match(quotaFailure,/第三方模型额度已达上限/);
+  assert.match(quotaFailure,/Gemini/);
+  assert.match(quotaFailure,/63h25m8s/);
+  assert.equal(providerFailure(quotaFailure).kind,'quota');
+
+  const shortWarning='⚠\uFE0F Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 12m30s.';
+  const shortFailure=antigravityFailure(shortWarning);
+  assert.match(shortFailure,/12m30s/);
+  assert.equal(providerFailure(shortFailure).kind,'quota');
+
+  const textSelectorWarning='⚠\uFE0E Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 45s';
+  assert.match(antigravityFailure(textSelectorWarning),/45s/);
+
+  assert.equal(antigravityFailure(`请在界面显示这段文案：\n${quotaWarning}`),'');
+  assert.equal(antigravityFailure(`已处理。下面是页面要显示的错误示例：\n${quotaWarning}`),'');
+  assert.equal(antigravityFailure(`${quotaWarning}\n以上是服务端返回的提示示例。`),'');
+
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-acp-quota-'));
+  const store=new Store(path.join(base,'workspace.sqlite'));
+  t.after(async()=>{store.close();await fs.rm(base,{recursive:true,force:true});});
+  const edit={id:'draft',runId:'run',state:'ready'};
+  const run={id:'run',state:'completed',steps:[{provider:'antigravity',state:'completed',output:quotaWarning}]};
+  const thread={id:'example',project:base,runs:[run],visualEdits:[edit]};store.save(thread);
+  const engine=new Engine(store,{});await engine.recoverVisual();
+  assert.equal(run.state,'failed');
+  assert.equal(run.steps[0].state,'failed');
+  assert.equal(run.steps[0].rawOutput,quotaWarning);
+  assert.equal(edit.state,'failed');
+  assert.equal(run.needsVisualRevision,true);
   await assert.rejects(engine.visualAccept({threadId:thread.id,proposalId:edit.id}),/有改动/);
 });
 
