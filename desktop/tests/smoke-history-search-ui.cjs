@@ -186,10 +186,37 @@ try {
       member('diff-close-late','项目经理','第二轮交付',{kind:'summary',access:'read'}),
     ]},
   ]});
+  store.save({id:'summary-recovery-search',title:'汇总恢复搜索定位',project,createdAt:now-20,updatedAt:now-1,runs:[
+    {id:'summary-recovery-run',prompt:'汇总本轮进度',state:'failed',createdAt:now-20,finishedAt:now-1,steps:[
+      {
+        ...member('recovery-step','项目经理','',{kind:'summary',access:'read',state:'failed',attempt:2,error:'当前步骤宿主失败'}),
+        summarySessionRecovery:{
+          state:'failed',
+          error:'当前汇总触发超时原因-UI',
+          recoveryError:'当前汇总新会话失败原因-UI',
+        },
+        attemptHistory:[
+          {
+            attempt:1,
+            provider:'antigravity',
+            model:'gemini-2.5-pro',
+            state:'failed',
+            finishedAt:now-10,
+            error:'历史尝试宿主失败',
+            summarySessionRecovery:{
+              state:'failed',
+              error:'历史尝试汇总触发原因-UI',
+              recoveryError:'历史尝试汇总恢复失败原因-UI',
+            },
+          },
+        ],
+      },
+    ]},
+  ]});
   for(let i=0;i<37;i++)store.save({id:'item-'+i,title:'分页资料 '+String(i).padStart(2,'0'),project,createdAt:now-i-5,updatedAt:now-i-5,runs:[]});
   store.set('project',project);store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
 } finally {store.close();}
-let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,returnedKey='',retriedReview,staleBoard;
+let hold='',releaseSearch,failNext=false,changeAttempt=false,replacePath=false,summaryMutation='',summaryMutationApplied=0,returnedKey='',retriedReview,staleBoard;
 const reviewDispatches=new Map(),writerDispatches=new Map();
 const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
 const createProviders=providers.createProviders;
@@ -248,6 +275,14 @@ ipcMain.handle=(channel,original)=>{
       if(replacePath)current.files=['docs/source-replacement.md'];
       target.steps.unshift({...current,id:'inserted-step',output:'另一位职位的正文',files:[],attemptHistory:[]});
       data.thread.runs.unshift({...target,id:'inserted-run',parallel:null,prompt:'另一轮',steps:[]});
+    }
+    if(data.thread?.id==='summary-recovery-search' && summaryMutation) {
+      const current=data.thread.runs[0].steps[0],old=current.attemptHistory[0];
+      if(summaryMutation==='step-duplicate') current.error=current.summarySessionRecovery.error;
+      if(summaryMutation==='step-completed') current.summarySessionRecovery.state='completed';
+      if(summaryMutation==='attempt-duplicate') old.error=old.summarySessionRecovery.error;
+      if(summaryMutation==='attempt-completed') old.summarySessionRecovery.state='completed';
+      summaryMutationApplied++;
     }
     return data;
   });
@@ -1047,6 +1082,34 @@ async function verify() {
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
+
+  await shortcut();await present(input);await query('当前汇总新会话失败原因-UI','error');await click(result);await present(match);
+  assert.equal(await read(match),'当前汇总新会话失败原因-UI');
+  assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.detail-section')?.dataset.testid),'detail-summary-session-recovery-recovery-step');
+  assert.equal(await dom(()=>document.querySelectorAll('[data-testid="history-search-match"]').length),1);
+
+  await shortcut();await present(input);await query('历史尝试汇总恢复失败原因-UI','error');await click(result);await present(match);
+  assert.equal(await read(match),'历史尝试汇总恢复失败原因-UI');
+  assert.equal(await read('detail-attempt-history-recovery-step','open'),true);
+  assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.detail-section')?.dataset.testid),'detail-attempt-summary-session-recovery-recovery-step-1');
+  assert.equal(await dom(()=>document.querySelectorAll('[data-testid="history-search-match"]').length),1);
+
+  for(const [term,mutation] of [
+    ['当前汇总触发超时原因-UI','step-duplicate'],
+    ['当前汇总新会话失败原因-UI','step-completed'],
+    ['历史尝试汇总触发原因-UI','attempt-duplicate'],
+    ['历史尝试汇总恢复失败原因-UI','attempt-completed'],
+  ]) {
+    await shortcut();await present(input);await query(term,'error');
+    await dom(()=>document.querySelector('.notice button[title="关闭提示"]')?.click());
+    await wait('旧提示已关闭',()=>dom(()=>!document.querySelector('.notice')));
+    const before=summaryMutationApplied;summaryMutation=mutation;await click(result);
+    await wait('已读取变化后的恢复记录',()=>summaryMutationApplied>before);
+    await wait('恢复记录已隐藏，搜索结果提示过期',()=>dom(()=>document.querySelector('.notice')?.textContent.includes('请重新搜索')));
+    assert.equal(await read(match,'tagName'),undefined);
+    summaryMutation='';
+  }
+  console.log('PASS 汇总恢复错误在当前步骤和历史尝试中隐藏后，旧结果分别提示重新搜索。');
 
   await switchTo(scriptsRun);
   if(!await read('panel-tab-verification','tagName')) await click('toggle-inspector');

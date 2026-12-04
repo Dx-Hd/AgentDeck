@@ -3,7 +3,7 @@ import {Avatar, EmptyNote, Icon, Mark, RichText, StateLabel, canRetry, isActive,
 import {effortName} from './ModelChoices.jsx';
 import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
 import {RecoveryLog} from './AutomationRecovery.jsx';
-import {recoveryReasons} from './recovery-view.mjs';
+import {attemptDisplayError,summaryRecoveryState,summaryRecoveryVisibleErrors} from '../core/summary-recovery-view.cjs';
 import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
@@ -62,7 +62,7 @@ function ReviewSessionRecovery({record,state,error,testId}) {
   </div>;
 }
 
-function SummarySessionRecovery({record,state,error,testId}) {
+function SummarySessionRecovery({record,state,error,testId,hit=null,hostRecord=null,anchor='step'}) {
   if(!record || typeof record!=='object' || Array.isArray(record)) return null;
   const outcomes={
     running:'正在尝试重开汇总会话',
@@ -71,22 +71,16 @@ function SummarySessionRecovery({record,state,error,testId}) {
     cancelled:'已停止汇总会话自动恢复',
     interrupted:'汇总会话自动恢复已中断',
   };
-  const activeHost=state==='running' || state==='queued';
-  const resolvedState=record.state==='running'
-    ?(activeHost?'running':['failed','cancelled','interrupted'].includes(state)?state:'unknown')
-    :Object.hasOwn(outcomes,record.state)?record.state:'unknown';
+  const resolvedState=summaryRecoveryState(record,state);
   const statusText=outcomes[resolvedState] || '汇总会话恢复状态待确认';
-  const norm=value=>typeof value==='string'?value.trim():'';
-  const hostError=norm(error);
-  const originalError=norm(record.error);
-  const recoveryError=norm(record.recoveryError);
-  const showOriginal=originalError && originalError!==hostError;
-  const showRecoveryError=resolvedState!=='completed' && recoveryError && recoveryError!==hostError && recoveryError!==originalError;
+  const visible=summaryRecoveryVisibleErrors(record,state,error);
+  const originalError=visible.error?.trim(),recoveryError=visible.recoveryError?.trim();
+  const hitField=hit && hostRecord?sourcePath(hit,anchor)?.[1]:null;
   return <div className="detail-section" data-testid={testId}>
     <label>汇总会话恢复</label>
     <p>{statusText}</p>
-    {showOriginal && <p>触发原因：{originalError}</p>}
-    {showRecoveryError && <p>恢复错误：{recoveryError}</p>}
+    {originalError && <p>触发原因：{hitField==='error'?<Origin hit={hit} record={hostRecord} anchor={anchor}/>:originalError}</p>}
+    {recoveryError && <p>恢复错误：{hitField==='recoveryError'?<Origin hit={hit} record={hostRecord} anchor={anchor}/>:recoveryError}</p>}
   </div>;
 }
 
@@ -124,17 +118,17 @@ function AttemptHistory({step,scope='',runId='',reveal=false}) {
   return <details className="text-fold attempt-history" data-testid={scope+'attempt-history-'+step.id} open={hit || reveal?true:undefined}>
     <summary>尝试记录 · 第 {step.attempt} 次{step.state==='completed'?'已完成':''}</summary>
     <ol>{step.attemptHistory.map((item,index)=>{const number=item.attempt || index+1,target=hit?.attempt===number?hit:null,key=sourcePath(target,'attempt')?.[0];
-    const error=item.failure?.recoverableKind==='reply-timeout'?recoveryReasons['reply-timeout']:item.error;
+    const error=attemptDisplayError(item);
     return <li key={number} data-attempt={number}>
       <strong>第 {number} 次 · {providerName(item.provider)} · {item.model || 'CLI 默认'}</strong>
       <span>{stateName(item.state)}{item.finishedAt?' · '+timeText(item.finishedAt):''}</span>
       {error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:error}</p>}
       <ReviewSessionRecovery record={item.reviewSessionRecovery} state={item.state} error={error}/>
-      <SummarySessionRecovery record={item.summarySessionRecovery} state={item.state} error={error} testId={scope+'attempt-summary-session-recovery-'+step.id+'-'+number}/>
+      <SummarySessionRecovery record={item.summarySessionRecovery} state={item.state} error={error} testId={scope+'attempt-summary-session-recovery-'+step.id+'-'+number} hit={key==='summarySessionRecovery'?target:null} hostRecord={item} anchor="attempt"/>
       {item.files?.length>0 && <p>当时已记录的文件：{key==='files'?<Origin hit={target} record={item} anchor="attempt"/>:item.files.join('、')}</p>}
       {item.output && <details open={key==='output'?true:undefined}><summary>当时的回复节选</summary><pre>{key==='output'?<Origin hit={target} record={item} anchor="attempt"/>:item.output}</pre></details>}
       {item.diff && <details open={key==='diff'?true:undefined}><summary>当时的改动节选</summary><pre>{key==='diff'?<Origin hit={target} record={item} anchor="attempt"/>:item.diff}</pre></details>}
-      {target && !['error','files','output','diff'].includes(key) && <Origin hit={target} record={item} anchor="attempt" as="pre"/>}
+      {target && !['error','files','output','diff','summarySessionRecovery'].includes(key) && <Origin hit={target} record={item} anchor="attempt" as="pre"/>}
     </li>;})}<li className="current-attempt"><strong>第 {step.attempt} 次 · {providerName(step.provider)} · {step.model || 'CLI 默认'}</strong><span>{stateName(step.state)}</span></li></ol>
   </details>;
 }
@@ -490,9 +484,9 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
     {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
     <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
-    <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'detail-summary-session-recovery-'+step.id}/>
+    <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'detail-summary-session-recovery-'+step.id} hit={key==='summarySessionRecovery'?hit:null} hostRecord={step} anchor="step"/>
     <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details reveal={revealOriginalReview}/>
-    {hit && !['output','goal','detail','rawOutput','files','diff','error'].includes(key) && origin}
+    {hit && !['output','goal','detail','rawOutput','files','diff','error','summarySessionRecovery'].includes(key) && origin}
     <AttemptHistory step={step} scope="detail-" runId={run.id} reveal={revealOriginalReview}/>
     {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending} details/>}
   </div>;

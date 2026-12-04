@@ -1,5 +1,6 @@
 import React,{createContext,useContext,useLayoutEffect,useRef} from 'react';
 import {receiptId} from '../core/history-search-content.cjs';
+import {attemptDisplayError,summaryRecoveryVisibleErrors} from '../core/summary-recovery-view.cjs';
 
 export const HistoryHitContext=createContext(null);
 export {receiptId};
@@ -21,7 +22,15 @@ function matchInSource(hit,value) {
 }
 export function hasHistoryOrigin(hit,thread) {
   if(!hit || thread?.id!==hit.threadId)return false;
-  const matches=(record,anchor)=>Boolean(record && matchInSource(hit,sourceValue(hit,record,anchor))>=0);
+  const matches=(record,anchor)=>{
+    if(!record) return false;
+    const path=sourcePath(hit,anchor);
+    if((anchor==='step' || anchor==='attempt') && path?.length===2 && path[0]==='summarySessionRecovery') {
+      const visible=summaryRecoveryVisibleErrors(record.summarySessionRecovery,record.state,anchor==='attempt'?attemptDisplayError(record):record.error);
+      if(!Object.hasOwn(visible,path[1])) return false;
+    }
+    return matchInSource(hit,sourceValue(hit,record,anchor))>=0;
+  };
   if(hit.scope==='thread')return matches(thread);
   const run=thread.runs?.find(item=>item.id===hit.runId);
   if(!run)return false;

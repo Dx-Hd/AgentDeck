@@ -7,6 +7,7 @@ const {searchContent}=require('./history-search-content.cjs');
 
 const kinds=new Set(['all','title','prompt','reply','file','diff','verification','error']);
 const applicationId=0x41444853;
+const contentVersion='v2:';
 const shortContext=56;
 
 function folded(value) {
@@ -112,7 +113,7 @@ function diskCache(filename) {
 class HistorySearchIndex {
   constructor({database}) {
     if(typeof database!=='string' || !path.isAbsolute(database)) throw new Error('找不到历史数据库。');
-    const sourceFile=fs.realpathSync(database),cacheFile=sourceFile+'.history-search-v1.sqlite';
+    const sourceFile=fs.realpathSync(database),cacheFile=sourceFile+'.history-search-v2.sqlite';
     this.source=new DatabaseSync(sourceFile,{readOnly:true});
     try {
       this.source.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON');
@@ -177,12 +178,13 @@ class HistorySearchIndex {
       try {
         const known=new Map(this.indexedRevisions.all().map(r=>[r.id,r.revision]));
         for(const {id,revision} of this.readRevisions.iterate()) {
+          const expected=contentVersion+revision;
           const old=known.get(id);
           known.delete(id);
-          if(old===revision) continue;
+          if(old===expected) continue;
           if(old!==undefined) this.dropThread(id);
           const item=this.readThread.get(id);
-          if(item) this.indexThread(id,revision,JSON.parse(item.body));
+          if(item) this.indexThread(id,expected,JSON.parse(item.body));
         }
         for(const id of known.keys()) this.dropThread(id);
         this.source.exec('COMMIT');

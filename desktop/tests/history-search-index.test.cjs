@@ -9,13 +9,14 @@ const {createHash}=require('node:crypto');
 const {DatabaseSync}=require('node:sqlite');
 const {Store}=require('../core/store.cjs');
 const {HistorySearchIndex}=require('../core/history-search-index.cjs');
+const {replyTimeoutReason}=require('../core/summary-recovery-view.cjs');
 
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const thread=(id,body={})=>({id,title:'历史 '+id,project:'D:\\项目\\甲',updatedAt:42,runs:[],...body});
 function fixture(t) {
   const temp=fs.realpathSync(os.tmpdir()),dir=fs.mkdtempSync(path.join(temp,'ad-index-'));
   const database=path.join(dir,'history.sqlite');
-  const context={database,cacheFile:database+'.history-search-v1.sqlite',store:new Store(database),
+  const context={database,cacheFile:database+'.history-search-v2.sqlite',store:new Store(database),
     open(){this.index?.close();return this.index=new HistorySearchIndex({database});}};
   t.after(()=>{
     context.index?.close();context.store.close();
@@ -170,4 +171,211 @@ for(const type of ['sqlite','plain','empty']) test('occupied cache filename rema
     assert.equal(read.prepare('SELECT value FROM unrelated').get().value,'important');
     read.close();
   }
+});
+
+test('indexes visible summarySessionRecovery errors on step and attemptHistory with dedup and privacy',t=>{
+  const f=fixture(t);
+  f.store.save(thread('recovery-errors',{
+    title:'汇总恢复会话搜索',
+    runs:[{
+      id:'r1',
+      prompt:'汇总进度',
+      state:'failed',
+      steps:[
+        {
+          id:'s1',
+          kind:'summary',
+          role:'项目经理',
+          access:'read',
+          state:'failed',
+          error:'主步骤宿主错误',
+          summarySessionRecovery:{
+            state:'failed',
+            sessionId:'secret-session-id-step',
+            prompt:'secret prompt text',
+            params:{token:'secret-param'},
+            error:'触发恢复的唯一原因-STEP',
+            recoveryError:'新会话恢复失败原因-STEP',
+          },
+          attemptHistory:[
+            {
+              attempt:1,
+              state:'failed',
+              error:'历史宿主错误重复项',
+              summarySessionRecovery:{
+                state:'failed',
+                sessionId:'secret-session-id-attempt-1',
+                error:'历史宿主错误重复项',
+                recoveryError:'历史尝试恢复失败原因-A1',
+              },
+            },
+            {
+              attempt:2,
+              state:'completed',
+              error:'历史尝试错误',
+              summarySessionRecovery:{
+                state:'completed',
+                sessionId:'secret-session-id-attempt-2',
+                error:'历史尝试触发原因-A2',
+                recoveryError:'已完成状态不应索引此恢复错误-A2',
+              },
+            },
+            {
+              attempt:3,
+              state:'failed',
+              error:'历史宿主错误-A3',
+              summarySessionRecovery:{
+                state:'failed',
+                error:'历史重复原因-A3',
+                recoveryError:'历史重复原因-A3',
+              },
+            },
+          ],
+        },
+        {
+          id:'s2',
+          kind:'summary',
+          role:'项目经理',
+          access:'read',
+          state:'completed',
+          output:'无恢复记录步骤',
+        },
+      ],
+    }],
+  }));
+
+  const index=f.open();
+
+  const stepTrigger=index.query({query:'触发恢复的唯一原因-STEP'});
+  assert.equal(stepTrigger.total,1);
+  assert.deepEqual(
+    {
+      scope:stepTrigger.results[0].scope,
+      field:stepTrigger.results[0].field,
+      attempt:stepTrigger.results[0].attempt,
+      valuePath:stepTrigger.results[0].valuePath,
+      matchOffset:stepTrigger.results[0].matchOffset,
+    },
+    {
+      scope:'step',
+      field:'error',
+      attempt:1,
+      valuePath:['runs',0,'steps',0,'summarySessionRecovery','error'],
+      matchOffset:0,
+    },
+  );
+  assert.match(stepTrigger.results[0].snippet,/触发恢复的唯一原因-STEP/);
+
+  const stepRecovery=index.query({query:'新会话恢复失败原因-STEP'});
+  assert.equal(stepRecovery.total,1);
+  assert.equal(stepRecovery.results[0].scope,'step');
+  assert.equal(stepRecovery.results[0].field,'error');
+  assert.equal(stepRecovery.results[0].attempt,1);
+  assert.deepEqual(stepRecovery.results[0].valuePath,['runs',0,'steps',0,'summarySessionRecovery','recoveryError']);
+
+  const attempt1Recovery=index.query({query:'历史尝试恢复失败原因-A1'});
+  assert.equal(attempt1Recovery.total,1);
+  assert.equal(attempt1Recovery.results[0].scope,'attempt');
+  assert.equal(attempt1Recovery.results[0].field,'error');
+  assert.equal(attempt1Recovery.results[0].attempt,1);
+  assert.deepEqual(attempt1Recovery.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'summarySessionRecovery','recoveryError']);
+
+  // attempt 1 的 summarySessionRecovery.error 与宿主 error 完全一致时去重，仅保留宿主 error 一条命中
+  const dedupedHostError=index.query({query:'历史宿主错误重复项'});
+  assert.equal(dedupedHostError.total,1);
+  assert.deepEqual(dedupedHostError.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'error']);
+
+  // state === 'completed' 时 summarySessionRecovery.error 可见，但 recoveryError 不可见，不索引
+  assert.equal(index.query({query:'历史尝试触发原因-A2'}).total,1);
+  assert.equal(index.query({query:'已完成状态不应索引此恢复错误-A2'}).total,0);
+
+  // attempt 3 中 recoveryError 与 record.error 相同，去重后仅索引 summarySessionRecovery.error 一条
+  const dedupedSame=index.query({query:'历史重复原因-A3'});
+  assert.equal(dedupedSame.total,1);
+  assert.deepEqual(dedupedSame.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',2,'summarySessionRecovery','error']);
+
+  // 隐私字段（sessionId、prompt、params）不进入索引
+  assert.equal(index.query({query:'secret-session-id-step'}).total,0);
+  assert.equal(index.query({query:'secret-session-id-attempt-1'}).total,0);
+  assert.equal(index.query({query:'secret prompt text'}).total,0);
+  assert.equal(index.query({query:'secret-param'}).total,0);
+});
+
+test('uses isolated v2 cache without deleting legacy v1 cache and upgrades stale entries cleanly',t=>{
+  const f=fixture(t);
+  f.store.save(thread('legacy-cache',{
+    title:'旧缓存升级验证',
+    runs:[{
+      id:'r1',
+      prompt:'p',
+      state:'failed',
+      steps:[{
+        id:'s1',
+        kind:'summary',
+        role:'项目经理',
+        access:'read',
+        state:'failed',
+        summarySessionRecovery:{
+          state:'failed',
+          error:'旧缓存未索引的恢复原因-V2',
+        },
+      }],
+    }],
+  }));
+
+  // 模拟旧版程序已在同一工作区生成 .history-search-v1.sqlite，且源数据库不再发生修订
+  const legacyV1File=f.database+'.history-search-v1.sqlite';
+  const legacyV1=new DatabaseSync(legacyV1File);
+  legacyV1.exec("CREATE TABLE indexed_threads(id TEXT PRIMARY KEY, revision TEXT NOT NULL); INSERT INTO indexed_threads VALUES('legacy-cache','legacy-rev');");
+  legacyV1.close();
+  const v1Before=sha(legacyV1File);
+
+  // 新版首次打开时创建独立 .history-search-v2.sqlite 并完成索引，同时保留旧版 v1 文件不变
+  const first=f.open();
+  assert.equal(first.persistent,true);
+  assert.equal(first.query({query:'旧缓存未索引的恢复原因-V2'}).total,1);
+  assert.equal(fs.existsSync(f.cacheFile),true);
+  assert.equal(sha(legacyV1File),v1Before);
+
+  // 模拟旧版在并发/交错打开时改写 v1 缓存且源数据库 data_version 未变化，新版查询仍保持准确
+  const concurrentV1=new DatabaseSync(legacyV1File);
+  concurrentV1.exec("DELETE FROM indexed_threads; INSERT INTO indexed_threads VALUES('legacy-cache','old-v1-overwrite');");
+  concurrentV1.close();
+  assert.equal(first.query({query:'旧缓存未索引的恢复原因-V2'}).total,1);
+  first.close();
+
+  // 若 v2 缓存中的行修订缺少 'v2:' 前缀（模拟内容版本升级），无需源表修订也应自动重建
+  const db=new DatabaseSync(f.cacheFile);
+  const storedRow=db.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache');
+  assert.ok(storedRow && storedRow.revision.startsWith('v2:'));
+  const rawRevision=storedRow.revision.slice(3);
+  db.prepare('UPDATE indexed_threads SET revision=? WHERE id=?').run(rawRevision,'legacy-cache');
+  if(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grams'").get()) {
+    db.prepare('DELETE FROM grams WHERE rowid IN(SELECT id FROM entries WHERE thread_id=?)').run('legacy-cache');
+  }
+  db.prepare('DELETE FROM entries WHERE thread_id=?').run('legacy-cache');
+  db.close();
+
+  const upgraded=f.open();
+  const hit=upgraded.query({query:'旧缓存未索引的恢复原因-V2'});
+  assert.equal(hit.total,1);
+  assert.deepEqual(hit.results[0].valuePath,['runs',0,'steps',0,'summarySessionRecovery','error']);
+
+  const verifyDb=new DatabaseSync(f.cacheFile,{readOnly:true});
+  const upgradedRevision=verifyDb.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache').revision;
+  verifyDb.close();
+  assert.equal(upgradedRevision,'v2:'+rawRevision);
+});
+
+test('indexes historical summary recovery errors according to the displayed timeout reason',t=>{
+  const f=fixture(t);
+  f.store.save(thread('timeout-visibility',{runs:[{id:'run',steps:[{id:'step',attempt:2,attemptHistory:[{
+    attempt:1,state:'failed',error:'底层原始错误',failure:{recoverableKind:'reply-timeout'},
+    summarySessionRecovery:{state:'failed',error:replyTimeoutReason,recoveryError:'底层原始错误'},
+  }]}]}]}));
+  const index=f.open();
+  assert.equal(index.query({query:replyTimeoutReason}).total,0);
+  const recovered=index.query({query:'底层原始错误'}).results.filter(hit=>hit.valuePath.includes('summarySessionRecovery'));
+  assert.equal(recovered.length,1);
+  assert.deepEqual(recovered[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'summarySessionRecovery','recoveryError']);
 });

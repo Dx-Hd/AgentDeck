@@ -1,5 +1,6 @@
 import {overviewRanges,overviewTimeBounds} from '../core/overview-time.cjs';
 import {storageRead,storageWrite} from './preferences.mjs';
+import {replyTimeoutReason} from '../core/summary-recovery-view.cjs';
 
 export const recoveryCategories={
   delivered:'已交付',recovered:'已自动恢复',attention:'需要处理',running:'执行中',skipped:'已跳过',
@@ -11,7 +12,7 @@ export function automationStateLabel({state,waitingForProject}) {
   return automationStates[state] || state;
 }
 
-export const recoveryReasons={network:'网络连接失败',region:'地区受限',login:'登录失效',verification:'账号要求验证',quota:'额度受限',model:'模型不可用',empty:'工具已结束，未返回最终答复','reply-timeout':'原审查等待答复超时，未收到正文。'};
+export const recoveryReasons={network:'网络连接失败',region:'地区受限',login:'登录失效',verification:'账号要求验证',quota:'额度受限',model:'模型不可用',empty:'工具已结束，未返回最终答复','reply-timeout':replyTimeoutReason};
 export const recoveryStatuses={reserved:'等待重试',running:'重试中',completed:'已完成',failed:'重试失败',cancelled:'已停止',interrupted:'已中断'};
 
 const overviewPreferenceKey='agentdeck:automation-overview-filters';

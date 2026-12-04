@@ -1,5 +1,6 @@
 'use strict';
 
+const {attemptDisplayError,summaryRecoveryVisibleErrors}=require('./summary-recovery-view.cjs');
 const array=value=>Array.isArray(value)?value:[];
 const receiptId=(record,index)=>String((record?.id || record?.checkedAt) ?? 'index:'+index);
 
@@ -52,6 +53,8 @@ function searchContent(thread) {
       if(step.rawOutput!==step.output) fields('reply',current,step,s,'rawOutput');
       fields('error',current,step,s,'error');
       if(step.error && step.failure?.kind!=='other') fields('error',current,step.failure,[...s,'failure'],'hint');
+      const stepRecovery=summaryRecoveryVisibleErrors(step.summarySessionRecovery,step.state,step.error);
+      fields('error',current,stepRecovery,[...s,'summarySessionRecovery'],'error','recoveryError');
       fields('diff',current,step,s,'diff');
       files(current,step,s);
       for(const [j,old] of array(step.attemptHistory).entries()) {
@@ -59,6 +62,8 @@ function searchContent(thread) {
         const a=[...s,'attemptHistory',j],loc={...current,scope:'attempt',attempt:old.attempt || j+1};
         fields('reply',loc,old,a,'output');
         fields('error',loc,old,a,'error');
+        const oldRecovery=summaryRecoveryVisibleErrors(old.summarySessionRecovery,old.state,attemptDisplayError(old));
+        fields('error',loc,oldRecovery,[...a,'summarySessionRecovery'],'error','recoveryError');
         fields('diff',loc,old,a,'diff');
         files(loc,old,a);
       }
