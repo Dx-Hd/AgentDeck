@@ -2241,3 +2241,220 @@ test('diagnostic and investigation phrasing restricts developer/all-role dispatc
   assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
 });
 
+test('advisory, explanation and reply-only tasks restrict developer/all-role dispatch while preserving scoped reviewer limits and edit boundaries',async t=>{
+  // 1. 限定词 × 建议/说明/答复动作矩阵：必须 reviewOnly === true 且不放行写权限
+  for(const quantifier of ['只','仅','只需','只许','只能','只可','仅能','只准','只可以']) {
+    for(const action of ['给建议','提建议','提出方案','给方案','说明原因','解释原因','给出结论','给结论','回答问题','答复','列出问题','总结现状','提供思路','提思路','告诉我原因','给看法','给个方向','提出解决思路']) {
+      for(const prompt of [
+        `${quantifier}${action}。`,
+        `开发工程师${quantifier}${action}。`,
+        `请 @开发工程师 ${quantifier}${action}。`,
+        `请修改当前项目，开发工程师${quantifier}${action}。`,
+        `请修改当前项目，全体职位${quantifier}${action}。`,
+        `请修改当前项目，审查员${quantifier}给建议，开发工程师${quantifier}${action}。`,
+      ]) {
+        const policy=runPermissionPolicy(prompt);
+        assert.equal(policy.reviewOnly,true,prompt);
+        assert.deepEqual(policy.restrictedRoleIds,[],prompt);
+      }
+    }
+  }
+
+  // 2. 边界：无后续实施或引用当规则保守；先提建议/给思路后实施、否定限制、目标文案与单审查限制保持正确授权
+  for(const conservative of [
+    '先给建议。',
+    '先给思路。',
+    '先说明原因。',
+    '请修改当前项目，严格遵守“只给建议”。',
+    '请修改当前项目，严格遵守“只提思路”。',
+    '请修改当前项目，文案改为“只给建议”，并遵照该文案执行。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+  for(const editable of [
+    '请先提建议，然后修改源码。',
+    '请先给思路，再实施改动。',
+    '先给思路再实施。',
+    '请先给方案，再实施改动。',
+    '请先说明原因，然后修复这个问题。',
+    '不只给建议，还要修复源码。',
+    '不只提供思路，还要修改代码。',
+    '不要只说明原因，还要修改代码。',
+    '并非只回答问题，请一并修复。',
+    '请修改当前项目，文案改为“只给建议”。',
+    '请修改当前项目，文案改为“只给看法”。',
+  ]) {
+    const policy=runPermissionPolicy(editable);
+    assert.equal(policy.reviewOnly,false,editable);
+  }
+  for(const scoped of [
+    '请 @开发工程师 修改当前项目，审查员只给建议。',
+    '请修改当前项目，审查员只给建议并说明原因。',
+    '请修改当前项目，审查员只给建议和结论。',
+    '请修改当前项目，审查员只能提出方案。',
+    '请修改当前项目，审查员只提供思路。',
+    '请修改当前项目，@审查员 只可说明原因。',
+    '请修改当前项目，审查员仅能列出问题。',
+  ]) {
+    const policy=runPermissionPolicy(scoped);
+    assert.equal(policy.reviewOnly,false,scoped);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],scoped);
+  }
+
+  for(const text of [
+    '请修改项目，审查员只给建议和开发工程师修改。',
+    '请修改项目，审查员只给建议并修改文件。',
+    '请修改项目，审查员只给建议和开发工程师也只给建议。',
+  ]) assert.equal(runPermissionPolicy(text).reviewOnly,true,text);
+
+  // 3. 真实 Engine 派发：预设 developer=write、reviewer=write，覆盖建议/说明限制、委派、重试与自定义同名审查员
+  const dispatched=[];
+  let mode='advisory-readonly';
+  let customReviewer;
+  let handoffIds;
+  let failOnce=true;
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({mode,roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      if(mode==='custom-reviewer') {
+        return {text:JSON.stringify({reply:'开发后自定义审查',tasks:[
+          {key:'dev',role:'developer',goal:'修改实现',after:[]},
+          {key:'audit',role:customReviewer.id,goal:'仅给建议',after:['dev']},
+        ]})};
+      }
+      if(mode==='handoff') {
+        return {text:JSON.stringify({reply:'开发按需委派建议',tasks:[
+          {key:'dev',role:'developer',goal:'修改实现并请求审查员提建议',after:[]},
+        ]})};
+      }
+      return {text:JSON.stringify({reply:'按权限分派',tasks:[
+        {key:'dev',role:'developer',goal:'处理任务',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立核对并提建议',after:['dev']},
+      ]})};
+    }
+    if(mode==='handoff' && role.id==='developer' && schema) {
+      const currentRun=engine.resolve(handoffIds).run;
+      const devWork=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='work' && s.state==='running');
+      if(devWork) {
+        return {text:JSON.stringify({
+          protocol:'agentdeck.handoff.v1',
+          stepId:devWork.id,
+          action:'delegate',
+          targetRoleId:'reviewer',
+          goal:'请只给出改进建议',
+          reply:'已交接给审查员',
+        })};
+      }
+      const devContinue=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='continue' && s.state==='running');
+      return {text:JSON.stringify({
+        protocol:'agentdeck.handoff.v1',
+        stepId:devContinue.id,
+        action:'complete',
+        targetRoleId:'',
+        goal:'',
+        reply:'已结合建议完成修改',
+      })};
+    }
+    if(role.id==='reviewer') {
+      if(mode==='reviewer-retry' && failOnce) {failOnce=false;throw new Error('simulated failure');}
+      if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'仅提供建议',checks:[]})};
+      return {text:'已给出建议'};
+    }
+    return {text:'已完成'};
+  });
+
+  store.updateRole({id:'reviewer',access:'write'});
+
+  for(const text of [
+    '开发工程师只给建议。',
+    '开发工程师只提供思路。',
+    '开发工程师只需给个方向。',
+    '请 @开发工程师 只告诉我原因。',
+    '请 @开发工程师 只能说明原因。',
+    '请修改当前项目，全体职位只总结现状。',
+    '请修改当前项目，严格遵守“只提思路”。',
+    '请修改当前项目，文案改为“只给建议”，并遵照该文案执行。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,true,text);
+    assert.equal(run.prompt,text);
+    assert.ok(run.steps.every(step=>step.access==='read'),text);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),text);
+  }
+
+  mode='advisory-editable';
+  for(const text of [
+    '请先提建议，然后修改源码。',
+    '先给思路再实施。',
+    '不只给建议，还要修复源码。',
+    '请修改当前项目，文案改为“只给建议”。',
+    '请修改当前项目，文案改为“只给看法”。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.prompt,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+  }
+
+  // 同一审查职位的并列答复不应影响开发，但审查职位实际仍是 read。
+  mode='reviewer-compound';
+  for(const text of [
+    '@开发工程师 @审查员 请修改项目，审查员只给建议并说明原因。',
+    '@开发工程师 @审查员 请修改项目，审查员只给建议和结论。',
+  ]) {
+    const start=dispatched.length,ids=await engine.send({text}),run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,false,text);assert.equal(run.prompt,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(run.steps.find(step=>step.roleId==='reviewer').access,'read',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='reviewer').access,'read',text);
+  }
+
+  // 单审查员建议限制 + 重试 + handoff 委派 + 改名后同名自定义职位
+  mode='reviewer-retry';
+  const retryText='请修改当前项目，审查员只给建议。';
+  const retryIds=await engine.send({text:retryText});
+  const retryRun=engine.resolve(retryIds).run;
+  await until(()=>retryRun.state==='failed' && !engine.active.has(retryRun.id));
+  const revStep=retryRun.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(revStep.access,'read');
+  engine.retry({threadId:retryIds.threadId,runId:retryIds.runId,stepId:revStep.id});
+  await until(()=>retryRun.state==='completed' && !engine.active.has(retryRun.id));
+  assert.deepEqual(
+    dispatched.filter(item=>item.mode==='reviewer-retry' && item.roleId!=='manager').map(item=>[item.roleId,item.access]),
+    [['developer','write'],['reviewer','read'],['reviewer','read']],
+  );
+
+  mode='handoff';
+  handoffIds=await engine.send({text:'请修改当前项目，审查员只能给出结论。'});
+  const handoffRun=engine.resolve(handoffIds).run;
+  await until(()=>handoffRun.state==='completed' && !engine.active.has(handoffRun.id));
+  assert.equal(handoffRun.steps.find(step=>step.roleId==='reviewer').access,'read');
+  assert.equal(dispatched.findLast(item=>item.mode==='handoff' && item.roleId==='reviewer').access,'read');
+
+  mode='custom-reviewer';
+  store.updateRole({id:'reviewer',name:'质量复核',access:'write'});
+  customReviewer=store.createRole({name:'审查员',provider:'codex',access:'write',prompt:'仅提建议'});
+  const customText='@开发工程师 @审查员 请修复当前项目。审查员只给建议。';
+  const customIds=await engine.send({text:customText});
+  const customRun=engine.resolve(customIds).run;
+  await until(()=>customRun.state==='completed' && !engine.active.has(customRun.id));
+  assert.equal(customRun.reviewOnly,false);
+  assert.equal(customRun.prompt,customText);
+  assert.equal(customRun.steps.find(step=>step.roleId==='developer').access,'write');
+  assert.equal(customRun.steps.find(step=>step.roleId===customReviewer.id).access,'read');
+  assert.equal(dispatched.findLast(item=>item.roleId===customReviewer.id).access,'read');
+  assert.equal(store.roles.find(role=>role.id==='developer').access,'write');
+  assert.equal(store.roles.find(role=>role.id===customReviewer.id).access,'write');
+  assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
+});
+
