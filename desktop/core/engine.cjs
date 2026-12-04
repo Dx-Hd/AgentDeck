@@ -366,7 +366,22 @@ class Engine {
     const requested=named.filter(id=>id!=='manager');
     const rework=source?.kind==='diff-review',ciRepair=source?.kind==='ci-repair';
     const allowContentPreservation=!edit && !workflow && !parallel && (!source || source.kind==='followup');
-    const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:ciRepair?false:P.reviewOnly(rework?source.note:text,{allowContentPreservation}),noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
+    let permission=ciRepair?{reviewOnly:false,restrictedRoleIds:[]}:P.runPermissionPolicy(rework?source.note:text,{allowContentPreservation});
+    if(permission.restrictedRoleIds.includes('reviewer')) {
+      // Role names can be changed or reused after a rename. Restrict every
+      // matching review label as well as the built-in reviewer; never assume
+      // that a named custom role has the built-in ID.
+      const names=new Set(['审查员','审查角色','审查同事','验收员','验收角色','验收同事','质检员','质检角色','质检同事','reviewer']);
+      const namedReviewers=roles.filter(role=>names.has(String(role.name || '').toLowerCase()));
+      permission=namedReviewers.length
+        ? {...permission,restrictedRoleIds:[...new Set(roles.filter(role=>role.id==='reviewer' || names.has(String(role.name || '').toLowerCase())).map(role=>role.id))]}
+        : {reviewOnly:true,restrictedRoleIds:[]};
+    }
+    const effectiveRoles=permission.restrictedRoleIds.length
+      ? roles.map(role=>permission.restrictedRoleIds.includes(role.id)?{...role,access:'read'}:role)
+      : roles;
+    const run={id:randomUUID(),prompt:text,roles:effectiveRoles,mentions:requested,reviewOnly:permission.reviewOnly,noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
+      ...(permission.restrictedRoleIds.length?{restrictedRoleIds:permission.restrictedRoleIds}:{}),
       createdAt:now(),state:'queued',error:'',steps:[]};
     if(developThenReview) run.developThenReview=true;
     const team=!edit && !parallel && this.store.projectTeam(thread.project);
@@ -421,13 +436,13 @@ class Engine {
     } else if(edit) {
       Object.assign(run,{proposalId:edit.id,visualTarget:{...edit.target},visualRevision:edit.revision,visualInitialInstruction:edit.firstInstruction});
       edit.runId=run.id;
-      run.steps.push(createStep(roles.find(role=>role.id===edit.roleId),'work',text,[],run.reviewOnly));
+      run.steps.push(createStep(effectiveRoles.find(role=>role.id===edit.roleId),'work',text,[],run.reviewOnly));
     } else if(named.length===1 && requested.length===1) {
-      run.steps.push(createStep(roles.find(role=>role.id===requested[0]),'work',text,[],run.reviewOnly));
+      run.steps.push(createStep(effectiveRoles.find(role=>role.id===requested[0]),'work',text,[],run.reviewOnly));
     } else if(run.noDelegation && !requested.length) {
-      run.steps.push(createStep(roles.find(role=>role.id==='manager'),'work',text,[],true));
+      run.steps.push(createStep(effectiveRoles.find(role=>role.id==='manager'),'work',text,[],true));
     } else {
-      run.steps.push(createStep(roles.find(role=>role.id==='manager'),'plan','理解需求并安排职位',[],true));
+      run.steps.push(createStep(effectiveRoles.find(role=>role.id==='manager'),'plan','理解需求并安排职位',[],true));
     }
     thread.runs.push(run); this.save(thread); this.enqueue(thread,run);
     return {threadId:thread.id,runId:run.id};

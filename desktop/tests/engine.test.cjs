@@ -15,7 +15,7 @@ const {ProjectVerification} = require('../core/project-verification.cjs');
 const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
 const {ParallelJobs} = require('../core/parallel-jobs.cjs');
-const {validatePlan,mentions,reviewOnly,workerPrompt} = require('../core/planning.cjs');
+const {validatePlan,mentions,reviewOnly,runPermissionPolicy,workerPrompt} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
 
@@ -1701,5 +1701,254 @@ test('cancelled pre-review test is shared with later reviews until an explicit r
   const reviews=run.steps.filter(step=>step.kind==='review');assert.equal(reviews.length,2);
   assert.ok(reviews.every(step=>step.preReviewVerificationId===run.verifications[0].id));
   assert.equal(await fs.readFile(path.join(dir,'count.txt'),'utf8'),'x');
+});
+
+test('scoped reviewer-only restrictions preserve edit dispatch while enforcing read-only snapshots across work, plan, handoff and retry',async t=>{
+  for(const prompt of [
+    '请 @开发工程师 修改当前项目，审查员不得写文件。',
+    '请修改当前项目，审查员应保持查看权限。',
+    '请 @开发工程师 修改源码，@审查员 不得修改文件。',
+    '请 @开发工程师 修改源码，@审查员 不得写入任何文件。',
+    '请修改当前项目，但是审查角色须保持只读权限。',
+    '请修改当前项目，审查员不得写文件或自行运行项目测试。',
+    '请修改当前项目，禁止审查员写文件。',
+    '请修改当前项目，审查员也不得写文件。',
+    '请 @开发工程师 修改源码，最后由 @审查员 只读检查。',
+    '请 @开发工程师 修改源码，审查员保持原有只读权限。',
+  ]) {
+    const policy=runPermissionPolicy(prompt);
+    assert.equal(policy.reviewOnly,false,prompt);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],prompt);
+    assert.equal(reviewOnly(prompt),false,prompt);
+  }
+
+  for(const restricted of [
+    '审查员不得写文件。',
+    '请核对当前项目，审查员应保持查看权限。',
+    '请修改项目，本轮不得写文件。',
+    '请修改项目，整个项目应保持查看权限。',
+    '请修改项目，所有职位不得写文件。',
+    '请修改项目，开发工程师不得写文件。',
+    '请修改项目，@开发工程师 应保持查看权限。',
+    '请修改项目，开发工程师和审查员不得写文件。',
+    '请修改项目，审查员和开发工程师不得写文件。',
+    '请修改项目，审查员、设计师应保持查看权限。',
+    '请修改项目，审查员都不得写文件。',
+    '请修改项目，审查员不得写文件，本轮不得修改任何文件。',
+    '请修改项目，审查员不得写文件，开发工程师也一样。',
+    '请修改项目，审查员不得写文件，其他人也一样。',
+    '请修改项目，审查员不得写文件，开发工程师同理。',
+    '请修改项目，审查员不得写文件，开发工程师和其他职位都一样。',
+    '请修改项目，审查员不得写文件，实施工程师同样受限。',
+    '请修改项目，审查员不得写文件，前端开发也如此。',
+    '请修改项目，审查员不得写文件，开发工程师严禁写文件。',
+    '请修改项目，审查员不得写文件，开发工程师只许查看。',
+    '请修改项目，审查员不得写文件，开发工程师只能查看。',
+    '请修改项目，审查员不得写文件，其他职位只可查看。',
+    '请修改项目，审查员不得写文件，任何人无权写文件。',
+    '请修改项目，审查员不得写文件，开发工程师不能写任何代码。',
+    '请修改项目，审查员不得写文件，开发工程师不具备写权限。',
+    '请修改项目，审查员不得写文件，开发工程师也不要改。',
+    '请修改项目，审查员不得写文件，而开发工程师也不应写文件。',
+    '请修改项目，不允许开发工程师写文件。',
+    '请修改项目，审查员应保持查看权限，整体只读。',
+    '请修改项目，不得写文件。',
+    '请修改项目，除审查员外不得写文件。',
+    '请修改项目，审查员等不得写文件。',
+    '请修改项目，如果审查员不得写文件，就跳过验证。',
+    '请修改项目，除非审查员应保持查看权限。',
+    '请修改项目，并非审查员不得写文件。',
+    '请修改项目，不要写“审查员不得写文件”这句提示。',
+  ]) {
+    const policy=runPermissionPolicy(restricted);
+    assert.equal(policy.reviewOnly,true,restricted);
+    assert.deepEqual(policy.restrictedRoleIds,[],restricted);
+    assert.equal(reviewOnly(restricted),true,restricted);
+  }
+
+  for(const subject of ['开发工程师','其他职位','前端设计师']) {
+    for(const prohibition of ['严禁','禁止','不能','不得','不可以','不可','不准','不应','不应该','不许','无权','避免','请勿','不要','别']) {
+      for(const action of ['写文件','修改代码','编辑文件','写任何代码','改动']) {
+        const text=`请修改当前项目。审查员不得写文件，${subject}${prohibition}${action}。`;
+        assert.equal(runPermissionPolicy(text).reviewOnly,true,text);
+      }
+    }
+  }
+
+  const dispatched=[];
+  let failFirstReview=true;
+  let mode='plan-retry';
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({mode,roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      if(mode==='work-reviewer-first') {
+        return {text:JSON.stringify({reply:'先查后改',tasks:[
+          {key:'revWork',role:'reviewer',goal:'先只读核对现状',after:[]},
+          {key:'dev',role:'developer',goal:'修改实现',after:['revWork']},
+        ]})};
+      }
+      if(mode==='handoff-delegate') {
+        return {text:JSON.stringify({reply:'开发按需委派',tasks:[
+          {key:'dev',role:'developer',goal:'修改源码并在必要时委派核对',after:[]},
+        ]})};
+      }
+      return {text:JSON.stringify({reply:'先改后审',tasks:[
+        {key:'dev',role:'developer',goal:'修改项目源码',after:[]},
+        {key:'rev',role:'reviewer',goal:'审查改动',after:['dev']},
+      ]})};
+    }
+    if(mode==='handoff-delegate' && role.id==='developer' && schema) {
+      const currentRun=engine.resolve({threadId:handoffIds.threadId,runId:handoffIds.runId}).run;
+      const devWork=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='work' && s.state==='running');
+      if(devWork) {
+        return {text:JSON.stringify({
+          protocol:'agentdeck.handoff.v1',
+          stepId:devWork.id,
+          action:'delegate',
+          targetRoleId:'reviewer',
+          goal:'请以只读权限核对修改前后的状态',
+          reply:'已交接给审查员',
+        })};
+      }
+      const devContinue=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='continue' && s.state==='running');
+      return {text:JSON.stringify({
+        protocol:'agentdeck.handoff.v1',
+        stepId:devContinue.id,
+        action:'complete',
+        targetRoleId:'',
+        goal:'',
+        reply:'已结合审查员只读核对完成收尾',
+      })};
+    }
+    if(role.id==='reviewer') {
+      if(mode==='plan-retry' && failFirstReview) {
+        failFirstReview=false;
+        throw new Error('simulated review error');
+      }
+      if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'只读审查通过',checks:['权限正确']})};
+      return {text:'只读核对完成'};
+    }
+    return {text:'开发已完成'};
+  });
+
+  // 即使事先把内置 reviewer 配置为 write，受限轮次也必须在所有路径强制为 read，且不污染全局配置
+  store.updateRole({id:'reviewer',access:'write'});
+
+  // 1. 项目经理分工 + 手动重试：开发为 write，审查首轮与重试均强制 read，原提示保留
+  const promptA='请修改当前项目，审查员不得写文件。';
+  const idsA=await engine.send({text:promptA});
+  const runA=engine.resolve(idsA).run;
+  await until(()=>runA.state==='failed' && !engine.active.has(runA.id));
+  assert.equal(runA.reviewOnly,false);
+  assert.equal(runA.prompt,promptA);
+  const revStepA=runA.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(revStepA.access,'read');
+  engine.retry({threadId:idsA.threadId,runId:idsA.runId,stepId:revStepA.id});
+  await until(()=>runA.state==='completed' && !engine.active.has(runA.id));
+  assert.deepEqual(
+    dispatched.filter(item=>item.mode==='plan-retry' && item.roleId!=='manager').map(item=>[item.roleId,item.access]),
+    [['developer','write'],['reviewer','read'],['reviewer','read']],
+  );
+  assert.equal(store.roles.find(r=>r.id==='reviewer').access,'write');
+
+  // 2. 项目经理以 work 类型先派发 reviewer（无前置 write 步骤），仍强制 read
+  mode='work-reviewer-first';
+  const promptB='@开发工程师 @审查员 请修改当前项目，审查员应保持查看权限。';
+  const idsB=await engine.send({text:promptB});
+  const runB=engine.resolve(idsB).run;
+  await until(()=>runB.state==='completed' && !engine.active.has(runB.id));
+  const revStepB=runB.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(revStepB.kind,'work');
+  assert.equal(revStepB.access,'read');
+  assert.deepEqual(
+    dispatched.filter(item=>item.mode==='work-reviewer-first' && item.roleId!=='manager').map(item=>[item.roleId,item.access]),
+    [['reviewer','read'],['developer','write']],
+  );
+
+  // 3. 开发通过 handoff delegate（产生 work 类型子步骤）委派 reviewer，子步骤强制 read 且不放宽权限
+  mode='handoff-delegate';
+  const handoffIds=await engine.send({text:'请修改当前项目，审查员不得写文件。'});
+  const runC=engine.resolve(handoffIds).run;
+  await until(()=>runC.state==='completed' && !engine.active.has(runC.id));
+  const delegatedRev=runC.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(delegatedRev.kind,'work');
+  assert.equal(delegatedRev.access,'read');
+  const devCall=dispatched.find(item=>item.mode==='handoff-delegate' && item.roleId==='developer');
+  assert.match(devCall.prompt,/reviewer \| 审查员 \| read \|/);
+  assert.equal(dispatched.find(item=>item.mode==='handoff-delegate' && item.roleId==='reviewer').access,'read');
+
+  // 4. 直接派发 @审查员（work 类型）以及既有“只读检查”限定句，均强制 read
+  mode='direct-reviewer';
+  const idsD=await engine.send({text:'请修改当前项目后由 @审查员 核对，审查员不得写文件。'});
+  const runD=engine.resolve(idsD).run;
+  await until(()=>runD.state==='completed' && !engine.active.has(runD.id));
+  assert.equal(runD.steps[0].kind,'work');
+  assert.equal(runD.steps[0].access,'read');
+  assert.equal(dispatched.find(item=>item.mode==='direct-reviewer' && item.roleId==='reviewer').access,'read');
+
+  mode='legacy-masked-reviewer';
+  const idsD2=await engine.send({text:'请 @开发工程师 修改源码，最后由 @审查员 只读检查。'});
+  const runD2=engine.resolve(idsD2).run;
+  await until(()=>runD2.state==='completed' && !engine.active.has(runD2.id));
+  assert.equal(runD2.reviewOnly,false);
+  assert.deepEqual(
+    dispatched.filter(item=>item.mode==='legacy-masked-reviewer' && item.roleId!=='manager').map(item=>[item.roleId,item.access]),
+    [['developer','write'],['reviewer','read']],
+  );
+
+  // 5. 保守反例实际派发：整轮/开发/并列/组合限制下全步骤必须为 read
+  mode='counter-examples';
+  for(const text of [
+    '请修改项目，开发工程师不得写文件。',
+    '请修改项目，开发工程师和审查员不得写文件。',
+    '请修改项目，审查员不得写文件，本轮不得修改任何文件。',
+    '请修改项目，审查员不得写文件，开发工程师也一样。',
+    '请修改项目，审查员不得写文件，其他人也一样。',
+    '请修改项目，审查员不得写文件，开发工程师同理。',
+    '请修改项目，审查员不得写文件，开发工程师和其他职位都一样。',
+    '请修改项目，审查员不得写文件，开发工程师只许查看。',
+    '请修改项目，审查员不得写文件，任何人无权写文件。',
+    '请修改项目，审查员不得写文件，而开发工程师也不应写文件。',
+  ]) {
+    const beforeCount=dispatched.length;
+    const idsE=await engine.send({text});
+    const runE=engine.resolve(idsE).run;
+    await until(()=>runE.state==='completed' && !engine.active.has(runE.id));
+    assert.equal(runE.reviewOnly,true,text);
+    assert.equal(runE.prompt,text);
+    assert.ok(runE.steps.every(step=>step.access==='read'),text);
+    assert.ok(dispatched.slice(beforeCount).every(item=>item.access==='read'),text);
+  }
+});
+
+test('a renamed built-in reviewer cannot leave a custom named reviewer writable',async t=>{
+  const calls=[];
+  let custom;
+  const {store,engine}=await fixture(t,async({role,schema})=>{
+    calls.push({id:role.id,access:role.access});
+    if(role.id==='manager' && schema) return {text:JSON.stringify({reply:'安排开发和审查',tasks:[
+      {key:'dev',role:'developer',goal:'修改项目',after:[]},
+      {key:'audit',role:custom.id,goal:'审查项目',after:['dev']},
+    ]})};
+    return {text:'已完成'};
+  });
+  store.updateRole({id:'reviewer',name:'质量复核',access:'write'});
+  const ambiguous='@开发工程师 请修改当前项目。审查员不得写文件。';
+  const before=await engine.send({text:ambiguous}),beforeRun=engine.resolve(before).run;
+  await until(()=>beforeRun.state==='completed' && !engine.active.has(beforeRun.id));
+  assert.equal(beforeRun.reviewOnly,true);
+  assert.equal(beforeRun.steps.find(step=>step.roleId==='developer').access,'read');
+
+  custom=store.createRole({name:'审查员',provider:'codex',access:'write',prompt:'按本轮权限核对'});
+  const text='@开发工程师 @审查员 请修复当前项目。审查员不得写文件。';
+  const ids=await engine.send({text}),run=engine.resolve(ids).run;
+  await until(()=>run.state==='completed' && !engine.active.has(run.id));
+  assert.equal(run.reviewOnly,false);assert.equal(run.prompt,text);
+  assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write');
+  assert.equal(run.steps.find(step=>step.roleId===custom.id).access,'read');
+  assert.equal(calls.findLast(item=>item.id===custom.id).access,'read');
+  assert.ok(run.restrictedRoleIds.includes(custom.id));
+  assert.equal(store.roles.find(role=>role.id===custom.id).access,'write');
+  assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
 });
 
