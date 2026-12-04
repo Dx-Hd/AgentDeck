@@ -1381,3 +1381,100 @@ test('resumed review prompts distinguish scripts, anonymize legacy records, pref
   assert.match(boundedPrompt,/npm:test:s20\b/);
 });
 
+test('edit requests referencing a read-only summary feature or completed read-only review keep developer writable and reviewer read-only while conservative bounds hold',async t=>{
+  const summaryPrompt='请 @开发工程师 修改当前项目，修复 Antigravity 的只读 summary 会话。';
+  const completedReviewPrompt='请修改当前项目，上游工作和只读审查已经完成。';
+  assert.equal(reviewOnly(summaryPrompt),false);
+  assert.equal(reviewOnly(completedReviewPrompt),false);
+
+  // A role, project or an ambiguous instruction must not turn writable just
+  // because its restriction happens to mention a summary or completed review.
+  for(const subject of ['项目','整体','工作区','项目内','团队','该职位','管理员','我们','所有人','每个职位',
+    '仅','必须','始终','统一','一律','都','请','本步骤','这一步','全部','任何时候','本轮由开发工程师']) {
+    for(const object of ['只读 summary 会话','只读汇总步骤','只读审查已经完成']) {
+      const text='请修改当前项目，'+subject+object+'。';
+      assert.equal(reviewOnly(text),true,text);
+    }
+  }
+
+  for(const restricted of [
+    '请修改当前项目，本轮只读 summary 会话。',
+    '请修改当前项目，开发工程师只读汇总。',
+    '请修改当前项目，当前只读汇总。',
+    '请修改当前项目，保持只读 summary。',
+    '请修改源码，当前项目只读 summary。',
+    '请修改源码，本轮任务只读 summary。',
+    '请修改当前项目，项目只读 summary 会话。',
+    '请修改当前项目，团队只读汇总步骤。',
+    '请修改当前项目，所有人只读 summary 会话。',
+    '请修改当前项目，必须只读汇总步骤。',
+    '请修改当前项目，本步骤只读汇总步骤。',
+    '请修改当前项目，团队只读审查已经完成。',
+    '请 @开发工程师 修改 Antigravity 的只读 summary 会话，不要修改任何文件。',
+    '请 @开发工程师 处理 Antigravity 的只读 summary 会话。',
+    '请修改当前项目，后续只读。',
+    '请查看 Antigravity 的只读 summary 会话，并核对上游工作和只读审查已经完成。',
+  ]) {
+    assert.equal(reviewOnly(restricted),true,restricted);
+  }
+
+  const received=[];
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    received.push({roleId:role.id,access:role.access,prompt});
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'分工执行',tasks:[
+      {key:'dev',role:'developer',goal:'修改源码',after:[]},
+      {key:'rev',role:'reviewer',goal:'独立审查',after:['dev']},
+    ]})};
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'审查通过',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  const first=await engine.send({text:summaryPrompt});
+  const firstRun=engine.resolve(first).run;
+  await until(()=>firstRun.state==='completed');
+  assert.equal(firstRun.reviewOnly,false);
+  assert.equal(firstRun.prompt,summaryPrompt);
+  assert.equal(firstRun.steps.find(step=>step.roleId==='developer').access,'write');
+
+  const second=await engine.send({text:completedReviewPrompt});
+  const secondRun=engine.resolve(second).run;
+  await until(()=>secondRun.state==='completed');
+  assert.equal(secondRun.reviewOnly,false);
+  assert.equal(secondRun.prompt,completedReviewPrompt);
+  assert.equal(secondRun.steps.find(step=>step.roleId==='developer').access,'write');
+  assert.equal(secondRun.steps.find(step=>step.roleId==='reviewer').access,'read');
+
+  for(const text of [
+    '请修改当前项目，本轮只读 summary 会话。',
+    '请修改当前项目，开发工程师只读汇总。',
+    '请修改当前项目，当前只读汇总。',
+    '请修改当前项目，保持只读 summary。',
+    '请修改源码，当前项目只读 summary。',
+    '请修改源码，本轮任务只读 summary。',
+    '请修改当前项目，项目只读 summary 会话。',
+    '请修改当前项目，团队只读汇总步骤。',
+    '请修改当前项目，所有人只读 summary 会话。',
+    '请修改当前项目，必须只读汇总步骤。',
+    '请修改当前项目，本步骤只读汇总步骤。',
+    '请修改当前项目，团队只读审查已经完成。',
+    '请 @开发工程师 修改 Antigravity 的只读 summary 会话，不要修改任何文件。',
+    '请修改当前项目，后续只读。',
+  ]) {
+    const ids=await engine.send({text});
+    const {run}=engine.resolve(ids);
+    await until(()=>run.state==='completed');
+    assert.equal(run.reviewOnly,true,text);
+    assert.equal(run.prompt,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'read');
+    assert.equal(run.steps.every(step=>step.access==='read'),true);
+  }
+
+  store.updateRole({id:'developer',access:'read'});
+  const roleRestricted=await engine.send({text:summaryPrompt});
+  const roleRestrictedRun=engine.resolve(roleRestricted).run;
+  await until(()=>roleRestrictedRun.state==='completed');
+  assert.equal(roleRestrictedRun.reviewOnly,false);
+  assert.equal(roleRestrictedRun.steps.find(step=>step.roleId==='developer').access,'read');
+  assert.ok(received.some(item=>item.roleId==='developer' && item.prompt.includes(summaryPrompt)));
+});
+
