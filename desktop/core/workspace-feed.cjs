@@ -2,7 +2,7 @@
 
 const {randomUUID}=require('node:crypto');
 const {StreamDetail}=require('./stream-detail.cjs');
-const {automaticReviewStatus}=require('./automation-recovery.cjs');
+const {automaticReviewStatus,preReviewTestStatus,runningProgress}=require('./automation-recovery.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
 
 function requireThreadId(id) {
@@ -18,8 +18,10 @@ function automationStatus(thread) {
   for(const run of thread.runs) {
     if(run.source?.kind!=='automation') continue;
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
+    const test=preReviewTestStatus(run);
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
-      run.recovery,run.deliveryRecord,automaticReviewStatus(run),Boolean(run.deliveryChecks?.some(check=>check.state==='failed')),
+      runningProgress(run,test),run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,
+      Boolean(run.deliveryChecks?.some(check=>check.state==='failed')),
       automationDeliveryPreview(run)]);
   }
   return rows.length?JSON.stringify(rows):'';

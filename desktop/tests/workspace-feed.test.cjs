@@ -3,6 +3,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {WorkspaceFeed}=require('../core/workspace-feed.cjs');
+const {overview}=require('../core/automation-recovery.cjs');
 
 function fixture() {
   const store={threads:new Map()},calls={detail:[],index:0,globals:0,automation:0};
@@ -54,4 +55,28 @@ test('automation status and recovery events refresh the overview without rebuild
   assert.ok(feed.change('current').globals);
   run.verifications.push({...verification,state:'passed'});
   assert.ok(feed.change('current').globals);
+});
+
+test('parallel changes refresh the overview from active steps with no progress inferred from queued steps',()=>{
+  const {feed,store}=fixture(),run=store.threads.get('current').runs[0],at=Date.now();
+  store.settings=new Map();
+  const write={id:'write',kind:'work',access:'write',state:'running'};
+  const review={id:'review',kind:'review',access:'read',state:'running'};
+  const second={...review,id:'second'};
+  const summary={id:'summary',kind:'summary',roleName:'项目经理',state:'queued'};
+  Object.assign(run,{createdAt:at,source:{kind:'automation',id:'morning',occurrence:'manual:progress'},steps:[write,review,second,summary]});
+  const report=()=>overview(store,[],at);
+  const first=report();
+  assert.equal(first.entries[0].progress,'正在开发 · 正在审查 ×2');
+  assert.ok(feed.change('current').globals);
+  review.state='completed';
+  assert.ok(feed.change('current').globals);
+  assert.notEqual(report().revision,first.revision);
+  assert.equal(report().entries[0].progress,'正在开发 · 正在审查');
+  write.state='completed';second.state='queued';
+  assert.ok(feed.change('current').globals);
+  assert.equal(report().entries[0].progress,undefined);
+  summary.state='running';
+  assert.ok(feed.change('current').globals);
+  assert.equal(report().entries[0].progress,'正在汇总');
 });

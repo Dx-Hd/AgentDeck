@@ -4,10 +4,10 @@ import {ConditionFields,conditionLines,editConditions,readConditions} from './De
 import {WorkflowPlan,WorkflowValues} from './Workflows.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
 import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
+import {automationStates as states} from './recovery-view.mjs';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
-const states={dispatching:'正在派活',queued:'等待执行',running:'执行中',completed:'已完成',failed:'失败',cancelled:'已停止',interrupted:'已中断',skipped:'已跳过'};
 const examples=[
   {name:'每日项目巡检',roleId:'reviewer',schedule:{type:'daily',time:'09:00'},text:'只读检查项目近期改动，优先列出会影响使用者的问题。每项写明文件和依据，最后给出已核对与尚待验证的内容。'},
   {name:'每周工作交接',roleId:'manager',schedule:{type:'weekly',weekday:5,time:'16:00'},text:'汇总本周项目内已有的变更、验证结果和待办。按事实给出一份简短的交接说明，列出需要接手者优先关注的文件。'},

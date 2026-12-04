@@ -9,6 +9,8 @@ const path = require('node:path');
 const {setTimeout:delay} = require('node:timers/promises');
 const {Store,defaults} = require('../core/store.cjs');
 const {Engine} = require('../core/engine.cjs');
+const {Automations} = require('../core/automations.cjs');
+const {WorkspaceFeed} = require('../core/workspace-feed.cjs');
 const {ProjectVerification} = require('../core/project-verification.cjs');
 const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
@@ -248,6 +250,18 @@ test('pre-review tests wait for project writes and share real receipts across re
       engine.requiredValidation=(...args)=>verification.runRequired(...args);
       engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
       engine.autoReviewValidation=()=>assert.fail('unexpected post-review test');
+      const pushed=[];
+      if(scenario==='automation repair') {
+        const automations=new Automations({store});
+        const feed=new WorkspaceFeed({engine,globals:()=>({}),automations:()=>automations.snapshot()});
+        engine.onChange=(...args)=>{
+          const report=feed.change(...args).globals?.automations.overview;
+          const entry=report?.entries[0];
+          if(!entry) return;
+          pushed.push({progress:entry.progress,test:entry.preReviewTest?.state,handoff:entry.recovery.events.at(-1)?.status,
+            page:automations.readOverview({range:'day',limit:1}).entries[0]?.progress});
+        };
+      }
       const manifest=path.join(dir,'package.json'),ledger=path.join(dir,'test-count.txt');
       await fs.writeFile(manifest,JSON.stringify({scripts:{'test:review':script}}));
       await fs.writeFile(path.join(dir,'review.cjs'),`
@@ -276,6 +290,15 @@ test('pre-review tests wait for project writes and share real receipts across re
       }
       await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
       assert.equal(run.state,'completed',run.error);
+      if(scenario==='automation repair') {
+        assert.ok(pushed.every(update=>update.progress===update.page));
+        const phases=pushed.map(update=>update.progress).filter(value=>value && !value.startsWith('正在执行'));
+        assert.deepEqual(phases.filter((phase,index)=>phase!==phases[index-1]),
+          ['正在拆分','正在开发','审查前正在测试','正在审查','正在审查（备用）','正在开发','审查前正在测试','正在审查','正在汇总']);
+        assert.ok(pushed.some(update=>update.handoff==='reserved' && !update.progress));
+        assert.ok(pushed.some(update=>update.handoff==='running' && update.progress==='正在审查（备用）' && update.test==='failed'));
+        assert.ok(pushed.some(update=>update.progress==='正在汇总' && update.test==='passed'));
+      }
       const records=run.verifications || [];
       if(scenario==='no write') {
         assert.equal(calls.length,1);

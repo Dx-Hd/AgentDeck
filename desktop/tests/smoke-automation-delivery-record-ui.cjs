@@ -30,9 +30,10 @@ fs.writeFileSync(path.join(root,'case.json'),JSON.stringify({project,file:'deliv
   cases:{legacy:scenario,autoPass:'ARCH-R26-PASS',autoFail:'ARCH-R26-FAIL',fallback:'ARCH-R43-BACKUP'}}));
 fs.writeFileSync(path.join(project,'delivery.test.cjs'),`
 const fs=require('node:fs');
-require('node:test')(${JSON.stringify(testMarker)},()=>{
+require('node:test')(${JSON.stringify(testMarker)},async()=>{
   fs.appendFileSync('test-count.txt','1');
   require('node:assert/strict').equal(fs.readFileSync('delivery.txt','utf8'),'ready');
+  await require('node:timers/promises').setTimeout(1200);
 });
 `);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
@@ -377,10 +378,30 @@ async function verify() {
   await type('automation-text','ARCH-R43-BACKUP。请 @开发工程师 写入交付，再请 @审查员 核对。');
   await click('automation-save');
   await wait('保存备用审查场景',async()=> (await readRule()).text.includes('ARCH-R43-BACKUP'));
+  await dom(project=>window.agentDeck.saveProjectTeam({project,team:{roleIds:['manager','developer','reviewer'],
+    autoReviewTest:'node:test',autoReviewTiming:'before-review',reviewFallback:{provider:'receipt-fixture',model:'receipt-backup'}}}),project);
+  await click('automation-overview-tab');
+  await click('automation-overview-all');
+  await click('automation-rules-tab');
   await click(runButton);
+  await click('automation-overview-tab');
+  const live=await wait('备用审查场景的本轮任务',async()=>{
+    const entry=(await readRule()).history[0];
+    return ['queued','running'].includes(entry.state) && entry.runId && entry;
+  });
+  for(const phase of ['正在拆分','正在开发','审查前正在测试','正在审查','正在审查（备用）','正在汇总']) {
+    await wait('打开的总览显示'+phase,async()=>(await read('overview-state-'+live.runId))===phase);
+    assert.doesNotMatch(await read('automation-entry-'+live.runId),/项目经理/);
+    if(phase==='审查前正在测试') assert.equal(await read('overview-pre-review-test-'+live.runId),undefined);
+    if(phase==='正在审查') assert.match(await read('overview-pre-review-test-'+live.runId),/^审查前测试通过/);
+  }
   const backup=await wait('备用审查实际完成并保存',async()=> (await readRule()).history.find(entry=>
     entry.deliveryPreview?.startsWith('备用审查完成') && entry.deliveryRecord?.state==='saved'));
+  assert.equal(backup.runId,live.runId);
+  assert.equal(backup.preReviewTest.state,'passed');
+  assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
   const preview='备用审查完成，本轮交付已汇总。…';
+  await click('automation-rules-tab');
   await wait('规则历史单次预览',async()=> (await read('automation-history-delivery-preview-'+backup.runId))===preview);
   await click('automation-overview-tab');
   await click('automation-overview-recovered');
@@ -389,6 +410,7 @@ async function verify() {
   await wait('打开备用审查任务的完整最终交付',async()=>String(await read('final-result-'+backup.runId)).includes('原任务保留的完整交付详情。'));
   const results=fs.readFileSync(journal,'utf8').trim().split('\n').map(JSON.parse).filter(item=>item.scenario==='fallback');
   assert.deepEqual(results.map(item=>item.stage),['plan','developer','reviewer','reviewer','summary']);
+  console.log('PASS Electron 非分页总览跟随真实拆分、写入、审查前测试、首审、备用接手和汇总刷新。');
   console.log('PASS Electron 普通交付和备用审查完成均显示最终交付预览，可打开原任务查看全文。');
 }
 

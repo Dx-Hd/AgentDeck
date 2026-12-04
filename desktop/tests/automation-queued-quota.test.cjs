@@ -110,9 +110,12 @@ test('same-project rules use the original reserve, preserve the skipped receipt,
   const first=await f.startBlocker();
   const guarded=await f.save('等待额度复查',{codexReservePercent:60});
   const delivery=f.automations.run(guarded.id),pending=f.automations.get(guarded.id).pending;
+  const overviewProgress=()=>new Map(f.automations.readOverview({category:'running'}).entries.map(entry=>[entry.runId,[entry.state,entry.progress]]));
+  assert.deepEqual(overviewProgress(),new Map([['',['dispatching',undefined]],[first.runId,['running','正在开发']]]));
   const [second,replayed]=await Promise.all([delivery,f.automations.deliver(guarded.id,pending)]);
   assert.deepEqual(replayed,second);
   assert.equal(f.latest(guarded).state,'queued');
+  assert.deepEqual(overviewProgress(),new Map([[second.runId,['queued',undefined]],[first.runId,['running','正在开发']]]));
   const thirdRule=await f.save('关闭额度保留',{codexReservePercent:60});
   const disabled=await f.automations.save({...thirdRule,codexReservePercent:null});
   assert.equal(Object.hasOwn(disabled,'codexReservePercent'),false);

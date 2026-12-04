@@ -17,6 +17,7 @@ for(const dir of [first,older,profile]) fs.mkdirSync(dir,{recursive:true});
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const {Automations}=require(path.join(bundle,'desktop/core/automations.cjs'));
+const {Engine}=require(path.join(bundle,'desktop/core/engine.cjs'));
 const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
 const {reviewWriteVersion}=require(path.join(bundle,'desktop/core/project-verification.cjs'));
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
@@ -104,6 +105,12 @@ if(!reopened) {
 const original=ipcMain.handle.bind(ipcMain);
 const readOverview=Automations.prototype.readOverview;
 let liveStore;
+let liveEngine;
+const threadIndex=Engine.prototype.threadIndex;
+Engine.prototype.threadIndex=function(...args) {
+  liveEngine=this;
+  return threadIndex.apply(this,args);
+};
 Automations.prototype.readOverview=function(...args) {
   liveStore=this.store;
   return readOverview.apply(this,args);
@@ -180,6 +187,33 @@ async function verify() {
   await wait('第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
   await click('automation-overview-more');
   await wait('第二页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
+  const originalThread=liveStore.threads.get('recent');
+  const row='overview-state-recent-70',page='automation-overview-page';
+  const updateProgress=(state,steps,details)=>liveEngine.save({...originalThread,runs:originalThread.runs.map(item=>item.id==='recent-70'?
+    {...item,...details,state,steps:[...steps,{id:'next-summary',kind:'summary',roleName:'项目经理',state:'queued'}]}:item)});
+  const writerStep={id:'active-write',kind:'work',access:'write',state:'running'};
+  const reviewStep={id:'active-review',kind:'review',access:'read',state:'running'};
+  updateProgress('queued',[{...writerStep,state:'queued'}]);
+  await wait('第二页等待执行状态推送',async()=>(await read(row))==='等待执行');
+  updateProgress('running',[writerStep,reviewStep]);
+  await wait('第二页并行进度状态推送',async()=>(await read(row))==='正在开发 · 正在审查');
+  const startedAt=Date.now()-20,finishedWrite={...writerStep,state:'completed',startedAt:startedAt-10,finishedAt:startedAt-1};
+  const testSteps=[finishedWrite,{...reviewStep,state:'queued'}];
+  const progressTest={id:'live-page-test',scriptId:'node:test',kind:'test',state:'running',startedAt,
+    preReview:{lastWriteAt:finishedWrite.finishedAt,writeVersion:reviewWriteVersion({steps:testSteps})}};
+  const showTest=verification=>updateProgress('running',testSteps,{autoReviewTiming:'before-review',autoReviewTest:'node:test',verifications:[verification]});
+  const testStatus='overview-pre-review-test-recent-70';
+  showTest(progressTest);
+  await wait('第二页标题显示审查前正在测试',async()=>(await read(row))==='审查前正在测试');
+  assert.equal(await read(testStatus),undefined);
+  showTest({...progressTest,log:'可查看的测试日志'});
+  await wait('第二页测试详情只显示日志入口',async()=>(await read(testStatus))==='查看测试日志');
+  showTest({...progressTest,state:'failed',finishedAt:Date.now(),exitCode:1,log:'测试退出'});
+  await wait('第二页保留已结束的测试结果',async()=>/^审查前测试失败/.test(await read(testStatus)));
+  assert.equal(await read(page),'61–120 / 145');
+  liveEngine.save(originalThread);
+  await wait('第二页恢复真实档案的原记录',async()=>(await read(row))==='已交付');
+  console.log('PASS · 分页总览在第二页收到等待、并行和完成状态推送，页码保持不变。');
   await click('automation-overview-more');
   await wait('第三页',async()=>(await read('automation-overview-page'))==='121–145 / 145');
   assert.ok(await read('automation-entry-recent-140'));

@@ -6,7 +6,7 @@ const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
 const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
 const {reviewWriteVersion}=require('./project-verification.cjs');
-const {isProjectReviewStep}=require('./run-recovery.cjs');
+const {eventFor,isProjectReviewStep}=require('./run-recovery.cjs');
 const {isRequiredTestId}=require('./project-team.cjs');
 const {preReviewTestLabels,verificationFailed}=require('./verification-results.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
@@ -82,6 +82,25 @@ function preReviewTestStatus(run) {
   return result;
 }
 
+function runningProgress(run,preReviewTest) {
+  if(run.state!=='running') return;
+  const stages=new Map();
+  const add=label=>stages.set(label,(stages.get(label) || 0)+1);
+  if(preReviewTest?.state==='running') add('审查前正在测试');
+  for(const step of run.steps || []) {
+    if(step.state!=='running') continue;
+    if(step.kind==='plan') add('正在拆分');
+    else if(step.kind==='summary') add('正在汇总');
+    else if(isProjectReviewStep(step)) {
+      const handoff=run.recovery?.scope==='project-review'?eventFor(run,step):null;
+      if(handoff?.status==='reserved') continue;
+      add(handoff?.status==='running' && Number.isFinite(handoff.startedAt)?'正在审查（备用）':'正在审查');
+    } else if(step.access==='write') add('正在开发');
+    else add(step.roleName?'正在执行（'+step.roleName+'）':'正在执行');
+  }
+  if(stages.size) return Array.from(stages,([label,count])=>count>1?label+' ×'+count:label).join(' · ');
+}
+
 function fromRule(rule,entry) {
   return {key:rule.id+'/'+entry.occurrence,ruleId:rule.id,ruleName:rule.name,project:rule.project,
     at:entry.at,trigger:entry.trigger,state:entry.state,error:entry.error || '',roleId:rule.roleId || '',
@@ -132,7 +151,7 @@ function overview(store,rules,now) {
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
         project:thread.project,at,trigger:saved?.trigger || src.trigger || (scheduled?'schedule':'manual'),state:run.state,
         error:run.error || stepError || (saved?.state===run.state?saved.error:'') || '',roleId:step?.roleId || rule?.roleId || '',
-        roleName:step?.roleName || '',threadId:thread.id,runId:run.id,recovery:run.recovery,
+        roleName:step?.roleName || '',progress:runningProgress(run,preReviewTest),threadId:thread.id,runId:run.id,recovery:run.recovery,
         ...delivery,...automationDeliveryPreview(run,delivery),autoReview:automaticReviewStatus(run),preReviewTest,
         manuallyVerified:Boolean(run.deliveryChecks?.some(check=>check.state==='failed'))});
     }
@@ -147,7 +166,7 @@ function overview(store,rules,now) {
     counts[record.category]++;
     const event=record.recovery.events?.at(-1);
     digest.update([record.key,record.ruleName,record.ruleAvailable,record.project,record.at,record.state,
-      record.category,record.error,record.runId,record.roleName,record.recovery.used,event?.at,event?.status,event?.finishedAt,
+      record.category,record.error,record.runId,record.roleName,record.progress,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
       record.autoReview?.state,record.autoReview?.recordId,record.preReviewTest?.state,record.preReviewTest?.recordId,
@@ -179,4 +198,4 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,projectKey};
+module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,runningProgress,projectKey};
