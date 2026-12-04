@@ -100,7 +100,11 @@ test('real test output updates one live receipt, exposes the pre-review log once
       late('late on close');
       assert.equal(long.log,lastRunningLog);
       await closing;
-    } else await fs.writeFile(path.join(folder,'finish'),mode==='passed'?'0':'7');
+    } else {
+      // Publish the exit code atomically so the child cannot read an empty file.
+      await fs.writeFile(path.join(folder,'finish.tmp'),mode==='passed'?'0':'7');
+      await fs.rename(path.join(folder,'finish.tmp'),path.join(folder,'finish'));
+    }
     const final=await pending;
     assert.equal(final.id,id);
     if(mode==='passed' || mode==='failed') {

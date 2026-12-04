@@ -119,9 +119,13 @@ const timeoutCli=String.raw`
       return answer({thread:{id:'fixture-thread',cwd:params.cwd},model:params.model || 'primary',reasoningEffort:params.config.model_reasoning_effort,
         sandbox:{type:writable?'workspaceWrite':'readOnly',excludeTmpdirEnvVar:true,excludeSlashTmp:true}});
     }
-    if(method==='session/new' || method==='session/resume') return answer({sessionId:params.sessionId || active,
-      modes:{currentModeId:setupDenial?'default':'plan',availableModes:[{id:'plan'},{id:'default'}]},configOptions:[
-        {id:'model',currentValue:'backup',options:[{value:'backup'}]}, {id:'reasoning_effort',currentValue:'low',options:[{value:'low'}]}]});
+    if(method==='session/new' || method==='session/resume') {
+      if(method==='session/resume' && mode==='resume-timeout') return;
+      if(method==='session/resume' && mode==='resume-forged') return send({id,error:{code:'LOCAL_SESSION_RESUME_TIMEOUT',message:'session/resume 等待 CLI 响应超时。'}});
+      return answer({sessionId:params.sessionId || active,
+        modes:{currentModeId:setupDenial?'default':'plan',availableModes:[{id:'plan'},{id:'default'}]},configOptions:[
+          {id:'model',currentValue:'backup',options:[{value:'backup'}]}, {id:'reasoning_effort',currentValue:'low',options:[{value:'low'}]}]});
+    }
     if(method==='session/set_mode') {
       if(!setupDenial) return answer({});
       setupId=id;
@@ -1410,4 +1414,234 @@ test('a manually requested correction after a recovered CLI and a failed file ch
   assert.equal((await settle(f.engine,ids)).state,'completed');
   assert.equal(count,3);assert.ok(run.recovery.manualContinuationAt);assert.equal(run.recovery.used,1);
   assert.deepEqual(run.deliveryChecks.map(c=>c.state),['failed','passed']);
+});
+
+test('antigravity summary recovers once with a fresh session only on a local session/resume timeout, preserving upstream work and resisting restarts',async t=>{
+  const provider=timedProvider(t);
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-resume-timeout-'));
+  t.after(()=>fs.rm(base,{recursive:true,force:true,maxRetries:3,retryDelay:40}));
+  const project=path.join(base,'project');
+  await fs.mkdir(project);
+  const runResume=(mode,sessionId='existing-session')=>{
+    const promise=provider.run({
+      binary:'ignored',project,prompt:'汇总',sessionId,
+      role:{id:'manager',name:'项目经理',provider:'antigravity',model:'backup',effort:'low',access:'read'},
+      onUpdate(){},
+    },mode);
+    return promise;
+  };
+
+  const pendingTimeout=runResume('resume-timeout');
+  // initialize and session/resume both use 45 s; wait for the second request.
+  const resumeTimer=await observed(()=>provider.timers.filter(timer=>timer.ms===45_000)[1]);
+  resumeTimer.fire();
+  await assert.rejects(pendingTimeout,error=>error instanceof transport.LocalSessionResumeTimeout && error.code==='LOCAL_SESSION_RESUME_TIMEOUT');
+
+  await assert.rejects(runResume('resume-forged'),error=>!(error instanceof transport.LocalSessionResumeTimeout) && /等待 CLI 响应超时/.test(error.message));
+
+  const pendingReply=runResume('silent');
+  const replyTimer=await observed(()=>provider.timers.find(timer=>timer.ms===replyWait));
+  await observed(()=>provider.events.some(([tool,event])=>tool==='antigravity' && event==='submitted'));
+  replyTimer.fire();
+  await assert.rejects(pendingReply,error=>error instanceof transport.LocalReplyTimeout && !(error instanceof transport.LocalSessionResumeTimeout));
+
+  let writes=0,reviews=0,summaryCalls=[],cancelIds;
+  let mode='normal';
+  const f=await fixture(t,async call=>{
+    if(call.schema?.properties.tasks) {
+      return {sessionId:'mgr-old',text:JSON.stringify({reply:'开始',tasks:[
+        {key:'dev',role:'developer',goal:'写入文件',after:[]},
+        {key:'rev',role:'reviewer',goal:'核对',after:['dev']},
+      ]})};
+    }
+    if(call.role.id==='developer') {
+      writes++;
+      if(call.role.provider==='antigravity' && mode==='non-summary-write') throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      return {text:'开发完成'};
+    }
+    if(call.role.id==='reviewer') {
+      reviews++;
+      if(call.role.provider==='antigravity' && mode==='non-summary-review') throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      return {text:JSON.stringify({verdict:'pass',summary:'审查通过',checks:[]})};
+    }
+    if(call.role.id==='manager') {
+      summaryCalls.push({provider:call.role.provider,access:call.access ?? call.role.access,sessionId:call.sessionId,prompt:call.prompt});
+      if(mode==='succeed' && summaryCalls.length===1) throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      if(mode==='fail-new') {
+        if(summaryCalls.length===1) throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+        if(summaryCalls.length===2) throw new Error('新会话网络断开');
+        return {text:'手动重试后完成',sessionId:'mgr-manual'};
+      }
+      if(mode==='forged-error') throw new Error('session/resume 等待 CLI 响应超时。');
+      if(mode==='reply-timeout') throw new transport.LocalReplyTimeout('session/prompt 等待 CLI 响应超时。');
+      if(mode==='codex-summary') throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      if(mode==='cancel-during-recovery' && summaryCalls.length===1) {
+        setImmediate(()=>f.engine.cancel(cancelIds));
+        throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      }
+      return {text:'最终汇总完成',sessionId:'mgr-new'};
+    }
+    return {text:'完成'};
+  });
+
+  const first=await f.engine.send({
+    text:'请 @开发工程师 实现并由 @审查员 核对。',
+    modelOverrides:{manager:{provider:'antigravity',model:'m1',effort:'low'}},
+  });
+  const firstRun=await settle(f.engine,first);
+  assert.equal(firstRun.state,'completed');
+  assert.equal(firstRun.steps.at(-1).sessionId,'mgr-new');
+  assert.equal(firstRun.steps.at(-1).summarySessionRecovery,undefined);
+
+  let runningSnapshot,completedSnapshot;
+  f.engine.onChange=()=>{
+    const activeRun=f.store.threads.get(first.threadId)?.runs.at(-1);
+    const summaryStep=activeRun?.steps.find(step=>step.kind==='summary');
+    if(summaryStep?.summarySessionRecovery?.state==='running' && !runningSnapshot) {
+      runningSnapshot=path.join(f.root,'summary-recovery-running.sqlite');
+      f.store.db.prepare('VACUUM INTO ?').run(runningSnapshot);
+    }
+    if(summaryStep?.summarySessionRecovery?.state==='running' && summaryStep.state==='completed' && !completedSnapshot) {
+      completedSnapshot=path.join(f.root,'summary-recovery-completed.sqlite');
+      f.store.db.prepare('VACUUM INTO ?').run(completedSnapshot);
+    }
+  };
+  writes=0;reviews=0;summaryCalls=[];mode='succeed';
+  const second=await f.engine.send({
+    threadId:first.threadId,
+    text:'继续请 @开发工程师 改第二处并由 @审查员 核对。',
+    modelOverrides:{manager:{provider:'antigravity',model:'m1',effort:'low'}},
+  });
+  const secondRun=await settle(f.engine,second);
+  assert.equal(secondRun.state,'completed');
+  assert.deepEqual([writes,reviews],[1,1]);
+  assert.equal(summaryCalls.length,2);
+  assert.equal(summaryCalls[0].sessionId,'mgr-old');
+  assert.equal(summaryCalls[1].sessionId,undefined);
+  assert.equal(summaryCalls[1].access,'read');
+  assert.equal(summaryCalls[1].prompt,summaryCalls[0].prompt);
+  const summaryStep=secondRun.steps.find(step=>step.kind==='summary');
+  assert.equal(summaryStep.output,'最终汇总完成');
+  assert.equal(summaryStep.summarySessionRecovery.state,'completed');
+  assert.match(summaryStep.summarySessionRecovery.error,/session\/resume 等待 CLI 响应超时/);
+  assert.ok(runningSnapshot);
+
+  const reopenedStore=new Store(runningSnapshot),reopenedCalls=[];
+  const reopenedEngine=new Engine(reopenedStore,{runStep:async call=>{reopenedCalls.push(call);return {text:'不应自动重发'};}});
+  try {
+    assert.equal(await reopenedEngine.recoverAutomationRuns(),0);
+    assert.deepEqual(reopenedCalls,[]);
+    const crashedStep=reopenedEngine.resolve(second).run.steps.find(step=>step.kind==='summary');
+    assert.equal(crashedStep.summarySessionRecovery.state,'interrupted');
+    assert.ok(crashedStep.summarySessionRecovery.finishedAt);
+    assert.equal(reopenedEngine.sessionFor(reopenedEngine.resolve(second).thread,crashedStep,undefined),undefined);
+  } finally {await reopenedEngine.stop();reopenedStore.close();}
+
+  assert.ok(completedSnapshot);
+  const completedStore=new Store(completedSnapshot);
+  try {
+    const saved=completedStore.threads.get(second.threadId).runs.find(run=>run.id===second.runId);
+    assert.equal(saved.state,'completed');
+    assert.equal(saved.steps.find(step=>step.kind==='summary').summarySessionRecovery.state,'completed');
+  } finally {completedStore.close();}
+
+  f.engine.onChange=()=>{};
+  mode='fail-new';summaryCalls=[];
+  const failedIds=await f.engine.send({
+    threadId:first.threadId,
+    text:'第三轮请 @开发工程师 处理并由 @审查员 核对。',
+    modelOverrides:{manager:{provider:'antigravity',model:'m1',effort:'low'}},
+  });
+  const failedRun=await settle(f.engine,failedIds);
+  assert.equal(failedRun.state,'failed');
+  assert.equal(summaryCalls.length,2);
+  const failedSummary=failedRun.steps.find(step=>step.kind==='summary');
+  assert.equal(failedSummary.error,'新会话网络断开');
+  assert.equal(failedSummary.summarySessionRecovery.state,'failed');
+  assert.equal(failedSummary.summarySessionRecovery.recoveryError,'新会话网络断开');
+  assert.match(failedSummary.summarySessionRecovery.error,/session\/resume 等待 CLI 响应超时/);
+  f.engine.retry({...failedIds,stepId:failedSummary.id});
+  const retriedRun=await settle(f.engine,failedIds);
+  assert.equal(retriedRun.state,'completed');
+  assert.equal(summaryCalls.length,3);
+  assert.equal(summaryCalls[2].sessionId,undefined);
+  assert.equal(failedSummary.attemptHistory[0].summarySessionRecovery.state,'failed');
+
+  mode='cancel-during-recovery';summaryCalls=[];
+  cancelIds=await f.engine.send({
+    threadId:first.threadId,
+    text:'第四轮取消测试：请 @开发工程师 处理并由 @审查员 核对。',
+    modelOverrides:{manager:{provider:'antigravity',model:'m1',effort:'low'}},
+  });
+  const cancelledRun=await settle(f.engine,cancelIds);
+  assert.equal(cancelledRun.state,'cancelled');
+  assert.equal(summaryCalls.length,1);
+  assert.equal(cancelledRun.steps.find(step=>step.kind==='summary').summarySessionRecovery.state,'cancelled');
+
+  for(const [controlMode,overrides] of [
+    ['forged-error',{manager:{provider:'antigravity',model:'m1',effort:'low'}}],
+    ['reply-timeout',{manager:{provider:'antigravity',model:'m1',effort:'low'}}],
+    ['codex-summary',{manager:{provider:'codex',model:'c1',effort:'low'}}],
+    ['non-summary-write',{developer:{provider:'antigravity',model:'d1',effort:'low'}}],
+    ['non-summary-review',{reviewer:{provider:'antigravity',model:'r1',effort:'low'}}],
+  ]) {
+    mode=controlMode;summaryCalls=[];
+    const ctrl=await f.engine.send({
+      threadId:first.threadId,
+      text:`对照测试 ${controlMode}：请 @开发工程师 处理并由 @审查员 核对。`,
+      modelOverrides:overrides,
+    });
+    const ctrlRun=await settle(f.engine,ctrl);
+    assert.equal(ctrlRun.state,'failed');
+    if(!controlMode.startsWith('non-summary')) assert.equal(summaryCalls.length,1);
+    assert.equal(ctrlRun.steps.find(step=>step.kind==='summary').summarySessionRecovery,undefined);
+  }
+
+  let autoSummaryCalls=[];
+  const autoEngine=await fixture(t,async call=>{
+    if(call.schema?.properties.tasks) {
+      return {sessionId:'mgr-auto',text:JSON.stringify({reply:'开始自动化',tasks:[
+        {key:'dev',role:'developer',goal:'核对',after:[]},
+      ]})};
+    }
+    if(call.role.id==='manager') {
+      autoSummaryCalls.push(call.sessionId);
+      if(autoSummaryCalls.length===1) throw new transport.LocalSessionResumeTimeout('session/resume 等待 CLI 响应超时。');
+      throw new Error('ECONNRESET socket disconnected');
+    }
+    return {text:'开发完成'};
+  });
+  autoEngine.store.updateRole({id:'manager',provider:'antigravity',model:'m1',effort:'low'});
+  const autoIds=await sendRule(autoEngine,policy(2),{roleId:'manager',text:'请 @开发工程师 核对并汇总。',source:{occurrence:'summary-no-loop'}});
+  const autoRun=await settle(autoEngine.engine,autoIds);
+  assert.equal(autoRun.state,'failed');
+  assert.deepEqual(autoSummaryCalls,['mgr-auto',undefined]);
+  assert.equal(autoRun.recovery.used,0);
+  assert.equal(autoRun.recovery.events.length,0);
+  const autoSummary=autoRun.steps.find(step=>step.kind==='summary');
+  assert.equal(autoSummary.failure.recoverableKind,undefined);
+  assert.equal(autoSummary.summarySessionRecovery.state,'failed');
+  assert.equal(autoSummary.summarySessionRecovery.recoveryError,'ECONNRESET socket disconnected');
+
+  let paused=false;
+  autoEngine.engine.isAutomationPaused=()=>paused;
+  for(const reason of ['paused','tool-unavailable']) {
+    autoSummaryCalls=[];
+    autoEngine.engine.tools=[];
+    paused=false;
+    autoEngine.engine.onChange=()=>{
+      const run=[...autoEngine.store.threads.values()].flatMap(thread=>thread.runs).findLast(item=>item.state==='running');
+      if(run?.steps.some(step=>step.summarySessionRecovery?.state==='running')) {
+        if(reason==='paused') paused=true;
+        else autoEngine.engine.tools=[{id:'antigravity',available:false}];
+      }
+    };
+    const ids=await sendRule(autoEngine,policy(2),{roleId:'manager',text:'请 @开发工程师 核对并汇总。',source:{occurrence:'summary-'+reason}});
+    const run=await settle(autoEngine.engine,ids);
+    assert.equal(run.state,'failed');
+    assert.deepEqual(autoSummaryCalls,['mgr-auto']);
+    assert.equal(run.recovery.used,0);
+    assert.equal(run.steps.find(step=>step.kind==='summary').summarySessionRecovery.state,'failed');
+  }
+  autoEngine.engine.onChange=()=>{};
 });

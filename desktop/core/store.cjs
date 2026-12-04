@@ -153,6 +153,11 @@ class Store {
         run.state = 'interrupted';
         run.error = '上次运行中断。可核对已完成的步骤后继续。';
         for (const step of run.steps) {
+          if (step.summarySessionRecovery?.state === 'running') {
+            const state = ['completed','failed','cancelled'].includes(step.state) ? step.state : 'interrupted';
+            Object.assign(step.summarySessionRecovery,{state,finishedAt:step.finishedAt || Date.now()});
+            if (state === 'failed' && step.error) step.summarySessionRecovery.recoveryError = step.error;
+          }
           if (['connecting','running'].includes(step.originalReviewContinuation?.state)) {
             Object.assign(step.originalReviewContinuation,{state:'interrupted',finishedAt:Date.now()});
           }

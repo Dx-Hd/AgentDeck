@@ -34,6 +34,7 @@ function requeueStep(step, replacement) {
       ...(step.verdict?{verdict:step.verdict}:{}),
       ...(step.preReviewVerificationId?{preReviewVerificationId:step.preReviewVerificationId}:{}),
       ...(step.reviewSessionRecovery?{reviewSessionRecovery:{...step.reviewSessionRecovery}}:{}),
+      ...(step.summarySessionRecovery?{summarySessionRecovery:{...step.summarySessionRecovery}}:{}),
       ...(step.failure?{failure:{...step.failure}}:{}),...(step.sessionId?{sessionId:step.sessionId}:{}),
       output:(step.output || '').slice(0, 4000), ...(step.rawOutput?{rawOutput:step.rawOutput.slice(0,4000)}:{}), diff:(step.diff || '').slice(0, 6000),
     });
@@ -42,6 +43,7 @@ function requeueStep(step, replacement) {
   delete step.reviewVerificationId;
   delete step.preReviewVerificationId;
   delete step.reviewSessionRecovery;
+  delete step.summarySessionRecovery;
   if (replacement) {
     // This is the step's run-time snapshot. A new delegation can resume the
     // same assignment with it. Other scheduled steps keep their own snapshot.

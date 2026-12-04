@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { openRpc, abortError, deferred, LocalReplyTimeout } = require('./rpc.cjs');
+const { openRpc, abortError, deferred, LocalReplyTimeout, LocalSessionResumeTimeout } = require('./rpc.cjs');
 const { antigravityEmpty, AntigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
@@ -360,7 +360,8 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     if (!sessionId) session = await rpc.request('session/new', sessionParams);
     else {
       const method = resumeMethod(hello.agentCapabilities, false);
-      session = await rpc.request(method, { ...sessionParams, sessionId });
+      session = await rpc.request(method, { ...sessionParams, sessionId }, undefined,
+        message => !signal?.aborted && !text.trim() ? new LocalSessionResumeTimeout(message) : undefined);
     }
     activeSession = session.sessionId || sessionId;
     if (!activeSession || (sessionId && activeSession !== sessionId)) throw new Error('Antigravity 未返回所请求的会话。');

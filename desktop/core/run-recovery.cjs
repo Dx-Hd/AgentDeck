@@ -44,6 +44,11 @@ function toolPermitted(engine,id,access) {
   return true;
 }
 
+function summaryRecoveryPermitted(engine,run,step) {
+  return !paused(engine,run) && rolePermitted(engine,step) &&
+    toolPermitted(engine,step.role.provider,step.access);
+}
+
 async function availableModel(engine,thread,choice,signal) {
   // A catalogue/adapter handshake does not send a model task or open a login flow.
   const catalog=await engine.adapters.listModels({provider:choice.provider,project:thread.project,overrides:engine.overrides,signal});
@@ -212,4 +217,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,originalReviewPermitted,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};
+module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,originalReviewPermitted,summaryRecoveryPermitted,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};

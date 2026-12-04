@@ -22,6 +22,10 @@ class LocalReplyTimeout extends Error {
   code = 'LOCAL_REPLY_TIMEOUT';
 }
 
+class LocalSessionResumeTimeout extends Error {
+  code = 'LOCAL_SESSION_RESUME_TIMEOUT';
+}
+
 function deferred() {
   let resolve, reject;
   const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -173,4 +177,4 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   return { request, notify, close, stopped: stopped.promise };
 }
 
-module.exports = { openRpc, deferred, printable, abortError, LocalReplyTimeout };
+module.exports = { openRpc, deferred, printable, abortError, LocalReplyTimeout, LocalSessionResumeTimeout };

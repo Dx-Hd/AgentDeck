@@ -13,7 +13,7 @@ const V = require('./visual-edits.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {ConnectionChecks}=require('./connection-checks.cjs');
 const {providerFailure,CodexWorkspaceRoutingError,AntigravityEmptyAfterDenial}=require('./provider-errors.cjs');
-const {LocalReplyTimeout}=require('./rpc.cjs');
+const {LocalReplyTimeout,LocalSessionResumeTimeout}=require('./rpc.cjs');
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {sessionRecord,contextView,observeContext,measuredUsage}=require('./session-context.cjs');
 const {gitEnvironment}=require('./git-environment.cjs');
@@ -1174,7 +1174,7 @@ class Engine {
     if(step.freshSessionAttempt && (step.freshSessionAttempt===step.attempt || !step.sessionId)) return undefined;
     // A summary retry has all deliveries in its prompt and may follow a
     // disconnected manager session. Reopen only the final read-only step.
-    if(step.kind==='summary' && step.attempt>1) return undefined;
+    if(step.kind==='summary' && (step.attempt>1 || step.summarySessionRecovery)) return undefined;
     if(step.attempt>1 && step.sessionId) return step.sessionId;
     if(step.parallelBranchId) return undefined;
     const profile=requestedProfile(step);
@@ -1295,7 +1295,7 @@ class Engine {
       step.diff='';step.files=[];
     }
     this.save(thread);
-    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery,deniedReview;
+    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery,summaryRecovery,deniedReview;
     try {
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
@@ -1356,19 +1356,35 @@ class Engine {
       let response;
       try {response=await operation;}
       catch(error) {
-        if(!(error instanceof CodexWorkspaceRoutingError) || step.role.provider!=='codex' || control.sawReplyText ||
+        if(error instanceof LocalSessionResumeTimeout && step.role.provider==='antigravity' &&
+            step.kind==='summary' && step.access==='read' && options.sessionId &&
+            !control.sawReplyText && !signal.aborted && !this.closing &&
+            !reserved && !continuation && !step.reviewSessionRecovery && !step.summarySessionRecovery &&
+            recovery.summaryRecoveryPermitted(this,run,step)) {
+          summaryRecovery=step.summarySessionRecovery={error:errorText(error),state:'running',startedAt:now()};
+          step.detail='原汇总会话恢复超时：正在新建 Antigravity 会话汇总';
+          this.save(thread);
+          await new Promise(resolve=>setImmediate(resolve));
+          if(this.closing || signal.aborted || !recovery.summaryRecoveryPermitted(this,run,step)) throw error;
+          step.sessionId='';
+          step.freshSessionAttempt=attempt;
+          response=await this.adapters.runStep({...options,sessionId:undefined});
+        } else if(!(error instanceof CodexWorkspaceRoutingError) || step.role.provider!=='codex' || control.sawReplyText ||
             signal.aborted || this.closing || !P.ordinaryProjectRun(run) || project!==thread.project ||
-            reserved || step.reviewSessionRecovery) throw error;
-        const receipt=resumedReviewVerification(run,step,attempt)?.record;
-        if(receipt?.kind!=='test' || !receipt.workbenchTest || receipt.exitCode!==0) throw error;
-        sessionRecovery=step.reviewSessionRecovery={error:errorText(error),verificationId:receipt.id,state:'running'};
-        step.detail='恢复原审查：正在重新打开 Codex 会话';
-        this.save(thread);
-        await new Promise(resolve=>setImmediate(resolve));
-        if(this.closing || signal.aborted) throw error;
-        step.sessionId='';
-        step.freshSessionAttempt=attempt;
-        response=await this.adapters.runStep({...options,sessionId:undefined});
+            reserved || step.reviewSessionRecovery) {
+          throw error;
+        } else {
+          const receipt=resumedReviewVerification(run,step,attempt)?.record;
+          if(receipt?.kind!=='test' || !receipt.workbenchTest || receipt.exitCode!==0) throw error;
+          sessionRecovery=step.reviewSessionRecovery={error:errorText(error),verificationId:receipt.id,state:'running'};
+          step.detail='恢复原审查：正在重新打开 Codex 会话';
+          this.save(thread);
+          await new Promise(resolve=>setImmediate(resolve));
+          if(this.closing || signal.aborted) throw error;
+          step.sessionId='';
+          step.freshSessionAttempt=attempt;
+          response=await this.adapters.runStep({...options,sessionId:undefined});
+        }
       }
       inProviderCall=false;
       if(signal.aborted) throw new Error('已停止。');
@@ -1418,9 +1434,9 @@ class Engine {
           step.failure.observedPermissionDenial=true;
         }
         if(step.failure.kind==='empty' && (emptyReceipt || inProviderCall && err.name!=='AbortError' && err.code!=='ABORT_ERR')) {
-          if(!sessionRecovery) step.failure.recoverableKind='empty';
+          if(!sessionRecovery && !summaryRecovery) step.failure.recoverableKind='empty';
           step.rawOutput ||= control.partialText || '';
-        } else if(inProviderCall && !sessionRecovery) {
+        } else if(inProviderCall && !sessionRecovery && !summaryRecovery) {
           if(run.recovery && run.recovery.scope!=='project-review') {
             const kind=recovery.recoverableFailure(err,step.failure.kind);
             if(kind) step.failure.recoverableKind=kind;
@@ -1454,6 +1470,11 @@ class Engine {
       if(ordinaryWrite && completed) step.state='completed';
       if(sessionRecovery) sessionRecovery.state=step.state;
       step.finishedAt=now();recovery.finishEvent(run,step);
+      if(summaryRecovery) {
+        summaryRecovery.state=step.state;
+        summaryRecovery.finishedAt=step.finishedAt;
+        if(step.state!=='completed' && step.error) summaryRecovery.recoveryError=step.error;
+      }
       if(continuation) {
         const record=continuation.record;
         Object.assign(record,{state:step.state,finishedAt:step.finishedAt,verdict:step.verdict,error:step.error});
@@ -1497,6 +1518,8 @@ class Engine {
           s.state='interrupted';s.error=run.error;
           if(['connecting','running'].includes(s.originalReviewContinuation?.state))
             Object.assign(s.originalReviewContinuation,{state:'interrupted',finishedAt:now()});
+          if(s.summarySessionRecovery?.state==='running')
+            Object.assign(s.summarySessionRecovery,{state:'interrupted',finishedAt:now()});
         }
         this.save(thread);
       }
