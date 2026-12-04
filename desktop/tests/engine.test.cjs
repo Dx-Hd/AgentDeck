@@ -1952,3 +1952,131 @@ test('a renamed built-in reviewer cannot leave a custom named reviewer writable'
   assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
 });
 
+test('colloquial read-only phrasing restricts developer/all-role dispatch while preserving reviewer-scoped edit permissions and boundaries',async t=>{
+  // 1. 限制词（只许/只能/只可/仅能/只准/只可以）× 同义查看动作（查看/阅读/检查/核对/看/读/审查/检视/浏览）反例矩阵：必须 reviewOnly === true
+  for(const quantifier of ['只许','只能','只可','仅能','只准','只可以']) {
+    for(const action of ['查看','阅读','检查','核对','看','读','审查','检视','浏览']) {
+      for(const prompt of [
+        `开发工程师${quantifier}${action}当前项目。`,
+        `请 @开发工程师 ${quantifier}${action}项目代码。`,
+        `请修改当前项目，开发工程师${quantifier}${action}。`,
+        `请修改当前项目，全体职位${quantifier}${action}。`,
+        `请修改当前项目，审查员${quantifier}查看，开发工程师${quantifier}${action}。`,
+      ]) {
+        const policy=runPermissionPolicy(prompt);
+        assert.equal(policy.reviewOnly,true,prompt);
+        assert.deepEqual(policy.restrictedRoleIds,[],prompt);
+      }
+    }
+  }
+
+  // 2. 引用、否定、条件与功能名边界：不把引用或否定误解为可写授权；不误伤明确先查看后修改与「只看到」
+  for(const conservative of [
+    '请核对日志中的“请修改当前项目”报错，开发工程师只许查看。',
+    '请检查 `修改项目源码` 这一功能说明，审查员只许看。',
+    '如果后续需要修改当前项目，现在开发工程师只能查看。',
+    '不要修复这个功能，只可检查配置。',
+    '请查看「只读模式」配置，仅能核对当前文件。',
+    '请修改当前项目，严格遵守“只许查看”。',
+    '请修改当前项目，文案改为“只许查看”，并按此执行。',
+    '请修改当前项目，文案改为“只许查看”，并严格执行。',
+    '请修改当前项目，标题改为“只能阅读”，以此为准。',
+    '请修改当前项目，文案改为“只许查看”，开发工作须遵照该文案。',
+    '请修改当前项目，标题改为“只能阅读”，开发工程师按文案要求执行。',
+    '请修改当前项目，文案改为“只许查看”，请按这句话做。',
+    '请修改当前项目，文案改为“只许查看”，请照着它执行。',
+    '请修改当前项目，文案改为“只许查看”，开发工作需要遵循以上文案。',
+    '请修改当前项目，文案改为“只许查看”，请根据这句话执行。',
+    '请修改当前项目，标题改为“只能阅读”，这个规则对所有人适用。',
+    '请修改当前项目，文案改为“只许查看”，全体职位只许查看。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+  for(const editable of [
+    '请先查看当前实现，然后修改源码。',
+    '请先阅读配置并检查依赖，再修复这里的超时问题。',
+    '我只看到一个报错，请修复这个问题。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只许查看。',
+    '请修改当前项目，审查员只许看。',
+    '请修改当前项目，@审查员 只能检查。',
+    '请修改当前项目，审查员只可核对。',
+    '请修改当前项目，审查员仅能阅读。',
+    '请修改当前项目，文案改为“只许查看”。',
+    '请修改当前项目，标题改为“只能阅读”。',
+    '请修改当前项目，提示语设置为「只许看」。',
+    '请修改当前项目，按钮文字换成`只可核对`。',
+    '请修改当前项目，文案改为“只许查看”，并遵守项目编码规范。',
+    '请修改当前项目，文案改为“只许查看”，以常见设计规范为准。',
+  ]) {
+    const policy=runPermissionPolicy(editable);
+    assert.equal(policy.reviewOnly,false,editable);
+    if(editable.includes('审查员')) assert.deepEqual(policy.restrictedRoleIds,['reviewer'],editable);
+  }
+
+  // 3. 真实 Engine 派发：write 配置下的开发职位在口语只读限制下实际收到 read，原消息与全局配置不变
+  const dispatched=[];
+  let mode='dev-readonly';
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({mode,roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按权限分派',tasks:[
+        {key:'dev',role:'developer',goal:'处理任务',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+      ]})};
+    }
+    if(role.id==='reviewer' && schema?.properties.verdict) {
+      return {text:JSON.stringify({verdict:'pass',summary:'已完成核对',checks:[]})};
+    }
+    return {text:'已完成'};
+  });
+
+  store.updateRole({id:'reviewer',access:'write'});
+
+  for(const text of [
+    '开发工程师只许查看当前项目。',
+    '开发工程师只许看当前项目。',
+    '请 @开发工程师 只能阅读项目文件。',
+    '请修改当前项目，开发工程师只可检查。',
+    '请修改当前项目，开发工程师只可以浏览。',
+    '请修改当前项目，全体职位仅能核对。',
+    '请核对日志中的“请修改当前项目”报错，开发工程师只许查看。',
+    '@开发工程师 请修改当前项目，文案改为“只许查看”，请按这句话做。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,true,text);
+    assert.equal(run.prompt,text);
+    assert.ok(run.steps.every(step=>step.access==='read'),text);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),text);
+  }
+
+  // 4. 仅限制审查员只许查看时，开发保持 write，审查（配置为 write）强制 read；先查看后修改保持可写
+  mode='reviewer-scoped';
+  for(const text of [
+    '@开发工程师 @审查员 请修改当前项目，审查员只许查看。',
+    '请修改当前项目，审查员只许看。',
+    '请先查看当前实现，然后修改源码。',
+    '请修改当前项目，文案改为“只许查看”。',
+    '请修改当前项目，标题改为“只能阅读”。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.prompt,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+    if(text.includes('审查员')) {
+      assert.equal(run.steps.find(step=>step.roleId==='reviewer').access,'read',text);
+      assert.equal(dispatched.slice(start).find(item=>item.roleId==='reviewer').access,'read',text);
+    }
+  }
+  assert.equal(store.roles.find(role=>role.id==='developer').access,'write');
+  assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
+});
+
