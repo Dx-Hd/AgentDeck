@@ -177,7 +177,8 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
   const records=useMemo(()=>{
     const archived=snapshot.flatMap((item,index)=>item && !item.id && (item.state || receiptId(item,index)===hit?.recordId)?
       [{...item,id:receiptId(item,index),legacy:true,hasImage:false}]:[]);
-    return mergeVerifications(archived,info?.records,completed,snapshot);
+    const live=info?.records?.filter(record=>record?.state==='running');
+    return mergeVerifications(archived,info?.records,completed,snapshot,live);
   },[info?.records,completed,snapshot,hit]);
   const focused=hit?.recordId || (request?.panel==='verification' && request.run===runId && request.recordId);
   const hasFocused=Boolean(focused && records.some(record=>record.id===focused));

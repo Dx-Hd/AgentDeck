@@ -20,10 +20,17 @@ fs.writeFileSync(path.join(scriptsProject,'package.json'),JSON.stringify({script
   'test:search':'node verify.cjs search','test:format':'node verify.cjs format',
 }}));
 fs.writeFileSync(path.join(scriptsProject,'verify.cjs'),`
-const {existsSync}=require('node:fs');
+const {existsSync,appendFileSync}=require('node:fs');
 const {setTimeout}=require('node:timers/promises');
 const script=process.argv[2];
 (async()=>{
+  if(existsSync(script+'.live')) {
+    appendFileSync(script+'.starts','1');
+    console.log('PROJECT-LIVE-HEAD');
+    while(existsSync(script+'.live')) await setTimeout(30);
+    await new Promise((resolve,reject)=>process.stdout.write('x'.repeat(70000)+'\\n',error=>error?reject(error):resolve()));
+    console.error('PROJECT-LIVE-BLOCK');
+  }
   while(existsSync(script+'.wait')) await setTimeout(50);
   const failed=existsSync(script+'.fail');
   console.log(script+' fixture '+(failed?'failed':'passed'));
@@ -568,6 +575,18 @@ async function verify() {
       await wait('可运行 '+id,async()=>(await read('verification-test-run','disabled'))===false);
       await click('verification-test-run');
     };
+    const runningScript=(count,marker)=>wait('看到项目测试的运行中日志 '+marker,async()=>{
+      const items=await records(scriptsRun);
+      const record=items.at(-1);
+      if(items.length!==count || record?.state!=='running' || !record.log?.includes(marker)) return;
+      const details='verification-details-'+record.id;
+      if(await read(details,'ariaExpanded')==='false') await click(details);
+      if(!(await read('verification-log-'+record.id))?.includes(marker)) return;
+      assert.equal(await read('verification-status-'+record.id),'执行中');
+      assert.equal(await read(runButton,'disabled'),true);
+      assert.equal(record.exitCode,undefined);
+      return record;
+    });
     const openBoardFailure=async record=>{
       await click('nav-board');
       await wait('看板指向相同回执 '+record.id,()=>dom((id,recordId)=>
@@ -579,8 +598,29 @@ async function verify() {
     if(!await read('panel-tab-verification','tagName')) await click('toggle-inspector');
     await click('panel-tab-verification');
     fs.writeFileSync(marker('search.fail'),'');
-    await startScript(search);
+    fs.writeFileSync(marker('search.live'),'');
+    fs.writeFileSync(marker('search.wait'),'');
+    let liveSearch;
+    try {
+      await startScript(search);
+      liveSearch=await runningScript(1,'PROJECT-LIVE-HEAD');
+      const details='verification-details-'+liveSearch.id;
+      await click(details);await click(details);
+      assert.equal((await runningScript(1,'PROJECT-LIVE-HEAD')).id,liveSearch.id);
+      fs.unlinkSync(marker('search.live'));
+      const long=await runningScript(1,'PROJECT-LIVE-BLOCK');
+      assert.equal(long.id,liveSearch.id);
+      assert.equal(long.log.length,65536);
+      assert.match(await read('verification-log-'+long.id),/PROJECT-LIVE-HEAD.*中间输出已省略.*PROJECT-LIVE-BLOCK/s);
+      assert.equal(fs.readFileSync(marker('search.starts'),'utf8'),'1');
+    } finally {
+      fs.rmSync(marker('search.live'),{force:true});
+      fs.rmSync(marker('search.wait'),{force:true});
+    }
     const failedSearch=await scriptResult(1,search,'failed');
+    assert.equal(failedSearch.id,liveSearch.id);
+    await wait('同一条项目测试记录显示真实失败',async()=>(await read('verification-status-'+liveSearch.id))==='失败');
+    assert.match(await read('verification-record-'+liveSearch.id),/退出码 1/);
     await startScript(format);
     await scriptResult(2,format,'passed');
     await switchTo('team-summary');
@@ -913,6 +953,20 @@ async function verify() {
     assert.equal(await read(requiredSetting,'value'),'');
     await saveTeam();
     console.log('PASS 项目团队默认关闭，拒绝清单外脚本，独立保存与清除；真实 Electron 派活、实际脚本退出码 0、原审查复审和自动补测回执。');
+    await switchTo(scriptsRun);
+    if(!await read('panel-tab-verification','tagName')) await click('toggle-inspector');
+    await click('panel-tab-verification');
+    fs.writeFileSync(marker('format.live'),'');
+    try {
+      await startScript(format);
+      const live=await runningScript(6,'PROJECT-LIVE-HEAD');
+      await click('verification-cancel-'+live.id);
+      const stopped=await settled('真实项目测试已取消',6,scriptsRun);
+      assert.deepEqual([stopped.id,stopped.state],[live.id,'interrupted']);
+      await wait('同一条运行记录显示已中断',async()=>(await read('verification-status-'+live.id))==='已中断');
+      assert.match(await read('verification-log-'+live.id),/PROJECT-LIVE-HEAD/);
+    } finally {fs.rmSync(marker('format.live'),{force:true});}
+    console.log('PASS 普通项目测试在同一条记录中显示分块长日志、最终失败和取消，反复查看只启动一次。');
   } finally {server.close();}
   if(await read('toggle-inspector','ariaPressed')==='true')await click('toggle-inspector');
   await switchTo(gitThread,gitOriginal);
@@ -993,5 +1047,37 @@ async function verify() {
   console.log('PASS 双轮最终交付单击直达首轮文件和实际开发步骤，同轮切换文件、展开其他改动和打开旧轮验证。');
   console.log('PASS 多职位结果、折叠展开、历史搜索定位、切换返回、失败与取消、项目验证及网页草稿入口。');
   console.log('PASS real search worker, exact Unicode and spaces, delayed and abandoned replies, keyboard paging and selection, error/retry, moved run/step, old attempt, full parallel diffs and check log, rejecting changed attempt and similar replacement path.');
+
+  await switchTo(scriptsRun);
+  if(!await read('panel-tab-verification','tagName')) await click('toggle-inspector');
+  await click('panel-tab-verification');
+  const shutdownGate=path.join(scriptsProject,'format.live');
+  fs.writeFileSync(shutdownGate,'');
+  await wait('已加载关闭工作台用的脚本',()=>dom(()=>Array.from(
+    document.querySelector('[data-testid="verification-test-script"]')?.options || []).some(option=>option.value==='npm:test:format')));
+  await type('verification-test-script','npm:test:format');
+  await wait('可启动关闭工作台用的真实测试',async()=>(await read('verification-test-run','disabled'))===false);
+  assert.equal(await read('verification-test-script','value'),'npm:test:format');
+  await click('verification-test-run');
+  const shutdownRecord=await wait('退出前已有运行日志',async()=>{
+    const {records}=await dom(ref=>window.agentDeck.verificationInfo(ref),{threadId:scriptsRun,runId:scriptsRun});
+    const latest=records.at(-1);
+    return records.length===7 && latest.state==='running' && latest.log?.includes('PROJECT-LIVE-HEAD') && latest;
+  });
+  app.once('will-quit',()=>{
+    try {
+      const {DatabaseSync}=require('node:sqlite');
+      const db=new DatabaseSync(path.join(profile,'workspace.sqlite'),{readOnly:true});
+      try {
+        const {body}=db.prepare('SELECT body FROM threads WHERE id=?').get(scriptsRun);
+        const receipts=JSON.parse(body).runs.find(run=>run.id===scriptsRun).verifications;
+        const final=receipts.at(-1);
+        assert.deepEqual([receipts.length,final.id,final.state],[7,shutdownRecord.id,'interrupted']);
+        assert.match(final.log,/PROJECT-LIVE-HEAD/);
+        assert.doesNotMatch(final.log,/PROJECT-LIVE-BLOCK|format fixture passed/);
+      } finally {db.close();}
+      console.log('PASS 工作台退出后，同一条运行中的真实测试保存为已中断，保留退出前日志。');
+    } catch(error) {console.error(error);app.exit(1);}
+  });
 }
-verify().then(()=>app.exit(0),error=>{console.error(error.stack || error);app.exit(1);});
+verify().then(()=>app.quit(),error=>{console.error(error.stack || error);app.exit(1);});

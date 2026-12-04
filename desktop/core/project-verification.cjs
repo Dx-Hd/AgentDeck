@@ -375,10 +375,17 @@ class ProjectVerification {
     return active.job;
   }
   async complete(thread,record,signal,onComplete,inFlight,binding) {
+    const onLog=log=>{
+      if(this.closing || this.engine.closing || signal.aborted || record.state!=='running' || !this.active.has(record.id)) return;
+      const firstOutput=!record.log;
+      record.log=log;
+      // The panel polls the live record. Only the new log entry point needs a workspace notification.
+      if(firstOutput && record.preReview) this.engine.onChange?.(thread.id);
+    };
     try {
       if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
       signal.throwIfAborted();
-      const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal}):await this.browser.run(record,signal);
+      const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog}):await this.browser.run(record,signal);
       const {image,url,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,...outcome}=result;
       if(url) record.finalUrl=url;
       if(image?.length) {

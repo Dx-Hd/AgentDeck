@@ -33,7 +33,14 @@ const fs=require('node:fs');
 require('node:test')(${JSON.stringify(testMarker)},async()=>{
   fs.appendFileSync('test-count.txt','1');
   require('node:assert/strict').equal(fs.readFileSync('delivery.txt','utf8'),'ready');
-  await require('node:timers/promises').setTimeout(1200);
+  const {setTimeout}=require('node:timers/promises');
+  if(fs.existsSync('pre-review-next')) {
+    console.log('PRE-REVIEW-LIVE-HEAD');
+    while(fs.existsSync('pre-review-next')) await setTimeout(30);
+    console.error('PRE-REVIEW-LIVE-BLOCK');
+    while(fs.existsSync('pre-review-finish')) await setTimeout(30);
+    console.log('PRE-REVIEW-FINAL-TAIL');
+  } else await setTimeout(1200);
 });
 `);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
@@ -383,26 +390,63 @@ async function verify() {
   await click('automation-overview-tab');
   await click('automation-overview-all');
   await click('automation-rules-tab');
+  const nextBlock=path.join(project,'pre-review-next'),finishTest=path.join(project,'pre-review-finish');
+  fs.writeFileSync(nextBlock,'');
+  fs.writeFileSync(finishTest,'');
   await click(runButton);
   await click('automation-overview-tab');
   const live=await wait('备用审查场景的本轮任务',async()=>{
     const entry=(await readRule()).history[0];
     return ['queued','running'].includes(entry.state) && entry.runId && entry;
   });
-  for(const phase of ['正在拆分','正在开发','审查前正在测试','正在审查','正在审查（备用）','正在汇总']) {
+  const checkPhase=async phase=>{
     await wait('打开的总览显示'+phase,async()=>(await read('overview-state-'+live.runId))===phase);
     assert.doesNotMatch(await read('automation-entry-'+live.runId),/项目经理/);
-    if(phase==='审查前正在测试') assert.equal(await read('overview-pre-review-test-'+live.runId),undefined);
     if(phase==='正在审查') assert.match(await read('overview-pre-review-test-'+live.runId),/^审查前测试通过/);
+  };
+  let liveId;
+  try {
+    for(const phase of ['正在拆分','正在开发','审查前正在测试']) await checkPhase(phase);
+    liveId=await wait('运行中的审查前测试已产生输出',async()=>{
+      const test=(await readRule()).history[0].preReviewTest;
+      return test?.state==='running' && test.hasLog && test.recordId;
+    });
+    const liveLog='verification-log-'+liveId;
+    const assertRunningLog=async marker=>{
+      await wait('同一条审查前测试记录显示 '+marker,async()=>String(await read(liveLog)).includes(marker));
+      assert.equal(await read('verification-status-'+liveId),'执行中');
+      assert.doesNotMatch(await read('verification-record-'+liveId),/退出码|通过/);
+    };
+    await click('overview-pre-review-test-'+live.runId+'-log');
+    await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
+    await click('nav-automations');
+    await click('automation-rules-tab');
+    await click('automation-history-pre-review-test-'+live.runId+'-log');
+    await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
+    fs.unlinkSync(nextBlock);
+    await assertRunningLog('PRE-REVIEW-LIVE-BLOCK');
+    assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
+    await click('nav-automations');
+    await click('automation-overview-tab');
+  } finally {
+    fs.rmSync(nextBlock,{force:true});
+    fs.rmSync(finishTest,{force:true});
   }
+  for(const phase of ['正在审查','正在审查（备用）','正在汇总']) await checkPhase(phase);
   const backup=await wait('备用审查实际完成并保存',async()=> (await readRule()).history.find(entry=>
     entry.deliveryPreview?.startsWith('备用审查完成') && entry.deliveryRecord?.state==='saved'));
   assert.equal(backup.runId,live.runId);
   assert.equal(backup.preReviewTest.state,'passed');
+  assert.equal(backup.preReviewTest.recordId,liveId);
   assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
   const preview='备用审查完成，本轮交付已汇总。…';
   await click('automation-rules-tab');
   await wait('规则历史单次预览',async()=> (await read('automation-history-delivery-preview-'+backup.runId))===preview);
+  await click('automation-history-pre-review-test-'+backup.runId+'-log');
+  await wait('同一条审查前测试记录显示真实通过',async()=>(await read('verification-status-'+liveId))==='通过');
+  assert.match(await read('verification-record-'+liveId),/退出码 0/);
+  assert.match(await read('verification-log-'+liveId),/PRE-REVIEW-LIVE-HEAD.*PRE-REVIEW-LIVE-BLOCK.*PRE-REVIEW-FINAL-TAIL/s);
+  await click('nav-automations');
   await click('automation-overview-tab');
   await click('automation-overview-recovered');
   await wait('总览单次预览',async()=> (await read('overview-delivery-preview-'+backup.runId))===preview);

@@ -5,12 +5,120 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
+const {setTimeout:delay}=require('node:timers/promises');
 const {Store}=require('../core/store.cjs');
 const {Engine}=require('../core/engine.cjs');
 const {ProjectVerification,requiredTestError,settleRequiredTest}=require('../core/project-verification.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {checkedBrowser,localUrl}=require('../core/local-browser.cjs');
 const {unresolvedVerifications}=require('../core/verification-results.cjs');
+const {preReviewTestStatus}=require('../core/automation-recovery.cjs');
+
+test('real test output updates one live receipt, exposes the pre-review log once, and cannot overwrite the final result',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'ad-live-test-'));
+  const commands=new ProjectCommands({testTimeoutMs:25000});
+  const run={id:'run',autoReviewTest:'npm:test',autoReviewTiming:'before-review',steps:[
+    {id:'write',access:'write',state:'completed',startedAt:1,finishedAt:2},
+    {id:'review',kind:'review',access:'read',state:'queued'},
+  ]};
+  const thread={id:'chat',project:folder,runs:[run]};
+  const ref={threadId:thread.id,runId:run.id};
+  const saved=[],changes=[];
+  const engine={resolve:()=>({thread,run}),store:{threads:new Map([[thread.id,thread]])},
+    save:()=>saved.push(structuredClone(run.verifications.at(-1))),
+    onChange:()=>changes.push(preReviewTestStatus(run))};
+  const work=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:folder});
+  t.after(async()=>{
+    await work.close();
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:4,retryDelay:40});
+  });
+  await fs.writeFile(path.join(folder,'package.json'),JSON.stringify({scripts:{test:'node progress.cjs'}}));
+  await fs.writeFile(path.join(folder,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(folder,'progress.cjs'),`
+    const fs=require('node:fs');
+    const {setTimeout:delay}=require('node:timers/promises');
+    const wait=async name=>{while(!fs.existsSync(name)) await delay(30);};
+    (async()=>{
+      fs.appendFileSync('starts','1');
+      console.log('LIVE-HEAD');
+      await wait('emit');
+      for(let i=0;i<8;i++) {
+        process.stdout.write('M'.repeat(10000));
+        process.stderr.write('BLOCK-'+i+'\\n');
+        await delay(15);
+      }
+      await wait('finish');
+      console.log('FINAL-TAIL');
+      process.exitCode=Number(fs.readFileSync('finish','utf8'));
+    })().catch(error=>{console.error(error);process.exitCode=99;});
+  `);
+  // Keep the real process and exercise the verification boundary with delayed callbacks too.
+  const runTest=commands.runTest.bind(commands);
+  let late;
+  commands.runTest=(project,script,{signal,onLog})=>{
+    late=onLog;
+    return runTest(project,script,{signal,onLog});
+  };
+  const info=()=>work.info(folder,ref);
+  async function waitForLog(marker) {
+    const deadline=Date.now()+8000;
+    while(Date.now()<deadline) {
+      const record=(await info()).records.at(-1);
+      if(record?.log?.includes(marker)) return record;
+      assert.equal(record?.state,'running',record?.error);
+      await delay(40);
+    }
+    assert.fail('Missing running log: '+marker);
+  }
+  for(const [index,mode] of ['passed','failed','cancel','close'].entries()) {
+    for(const name of ['emit','finish']) await fs.rm(path.join(folder,name),{force:true});
+    const preReview=mode==='failed' || mode==='close';
+    if(preReview) run.steps[0].finishedAt=Date.now()-1;
+    const start=()=>preReview?work.runPreReviewTest(thread,run):work.run({...ref,kind:'test',scriptId:'npm:test'});
+    const pending=start();
+    const id=run.verifications.at(-1).id;
+    if(preReview) assert.equal(preReviewTestStatus(run).hasLog,false);
+    const first=await waitForLog('LIVE-HEAD');
+    assert.deepEqual([first.id,first.state,first.exitCode,first.workbenchTest],[id,'running',undefined,undefined]);
+    if(preReview) assert.deepEqual(preReviewTestStatus(run),{recordId:id,state:'running',hasLog:true});
+    await fs.writeFile(path.join(folder,'emit'),'');
+    const long=await waitForLog('BLOCK-7');
+    assert.deepEqual([long.id,long.state,long.exitCode,long.workbenchTest],[id,'running',undefined,undefined]);
+    assert.equal(long.log.length,65536);
+    assert.match(long.log,/^LIVE-HEAD.*中间输出已省略/s);
+    assert.equal(saved.length,2*index+1);
+    assert.equal(changes.length,index<1?0:index<3?1:2);
+    assert.equal((await info()).records.length,index+1);
+    assert.equal(await fs.readFile(path.join(folder,'starts'),'utf8'),'1'.repeat(index+1));
+    const lastRunningLog=long.log;
+    if(mode==='cancel') {
+      assert.equal(work.cancel({...ref,id}),true);
+      late('late on cancel');
+      assert.equal(long.log,lastRunningLog);
+    } else if(mode==='close') {
+      const closing=work.close();
+      late('late on close');
+      assert.equal(long.log,lastRunningLog);
+      await closing;
+    } else await fs.writeFile(path.join(folder,'finish'),mode==='passed'?'0':'7');
+    const final=await pending;
+    assert.equal(final.id,id);
+    if(mode==='passed' || mode==='failed') {
+      assert.deepEqual([final.state,final.exitCode,final.workbenchTest],[mode,mode==='passed'?0:7,true]);
+      assert.ok(final.log.endsWith('FINAL-TAIL\n'));
+    } else {
+      assert.equal(final.state,'interrupted');
+      assert.doesNotMatch(final.log,/late on|FINAL-TAIL/);
+    }
+    assert.equal(final.log.length,65536);
+    assert.match(final.log,/^LIVE-HEAD.*中间输出已省略/s);
+    const snapshot=structuredClone(final);
+    late('late after close');
+    assert.deepEqual((await info()).records.at(-1),snapshot);
+    assert.deepEqual(saved.at(-1),snapshot);
+    assert.equal(saved.length,2*index+2);
+  }
+});
 
 test('failed test selection follows real npm receipts and the owning project catalog',async t=>{
   const {failedTestSelection}=await import('../ui/verification-view.mjs');

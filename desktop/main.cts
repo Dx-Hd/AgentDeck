@@ -524,7 +524,11 @@ if(app.requestSingleInstanceLock()) {
     powerMonitor.removeListener('resume',wakeScheduler);
     tray?.destroy();tray=null;
     for(const child of loginChildren.values()) child.kill();
-    Promise.resolve(automations?.stop()).finally(()=>Promise.allSettled([engine.stop(),preview.close(),parallel?.close(),verification?.close(),compatibility?.close(),historySearch?.close()])).finally(()=>{store?.close();app.quit();}).catch(error=>console.error('工作台关闭失败',error.message));
+    Promise.resolve(automations?.stop()).finally(()=>Promise.allSettled([
+      // Keep the engine available until interrupted verification receipts are saved.
+      Promise.resolve(verification?.close()).finally(()=>engine.stop()),
+      preview.close(),parallel?.close(),compatibility?.close(),historySearch?.close(),
+    ])).finally(()=>{store?.close();app.quit();}).catch(error=>console.error('工作台关闭失败',error.message));
   });
 } else app.quit();
 

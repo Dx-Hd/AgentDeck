@@ -10,6 +10,7 @@ const {testName,isProjectTestScriptId}=require('./project-test-script.cjs');
 const {maxLog,collectTestLog}=require('./project-test-log.cjs');
 
 const windows=process.platform==='win32';
+const testLogInterval=500;
 const serverName=/^(?:dev|start|preview|serve)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
 const nodeTest=/\.test\.(?:cjs|mjs|js)$/i;
 const keyOf=value=>windows?value.toLowerCase():value;
@@ -176,7 +177,7 @@ class ProjectCommands {
     },job.probes?400:100);
     job.probeTimer.unref?.();
   }
-  launch(root,entry,server,signal) {
+  launch(root,entry,server,signal,onLog) {
     if(this.closed) throw new Error('验证服务正在关闭。');
     const {binary,args,env}=runtime(root,entry);
     const child=commandProcess(binary,args,root,env);
@@ -188,9 +189,20 @@ class ProjectCommands {
     job.started=new Promise(resolve=>{started=resolve;});
     job.finished=new Promise(resolve=>{ended=resolve;});
     const append=value=>{
+      if(testLog && job.done) return;
       const chunk=stripVTControlCharacters(value).replace(/\r\n/g,'\n').replace(/\r/g,'\n');
       if(testLog) {
         testLog.append(chunk);
+        if(chunk && onLog && !job.notification && !job.ending && !this.closed && !signal?.aborted) {
+          job.notification=setTimeout(()=>{
+            job.notification=null;
+            if(job.done || job.ending || this.closed || signal?.aborted) return;
+            const log=testLog.read();
+            if(log===state.log) return;
+            state.log=log;
+            onLog(log);
+          },testLogInterval);
+        }
         return;
       }
       const log=state.log+chunk;
@@ -232,6 +244,7 @@ class ProjectCommands {
     if(!job.done && !job.ending) {
       job.ending=reason;
       clearTimeout(job.probeTimer);
+      if(!job.server) clearTimeout(job.notification);
       if(job.server) delete job.state.url;
       if(windows) {
         // Keep the guard alive until it has assigned the suspended program and retired the entire job.
@@ -242,13 +255,13 @@ class ProjectCommands {
     }
     return job.finished;
   }
-  async runTest(project,scriptId,{signal}={}) {
+  async runTest(project,scriptId,{signal,onLog}={}) {
     const root=await this.root(project),entry=await this.entry(root,scriptId,'tests');
     if(signal?.aborted) {
       const stamp=Date.now();
       return {state:'interrupted',command:entry.command,log:'',exitCode:null,startedAt:stamp,finishedAt:stamp,error:'测试已停止。'};
     }
-    return this.launch(root,entry,false,signal).finished;
+    return this.launch(root,entry,false,signal,onLog).finished;
   }
   async startServer(project,scriptId) {
     const root=await this.root(project),entry=await this.entry(root,scriptId,'servers'),key=keyOf(root);
