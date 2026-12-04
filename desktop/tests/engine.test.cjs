@@ -3122,3 +3122,266 @@ test('literal UI copy containing delegation restrictions does not trigger noDele
   assert.equal(JSON.stringify(store.roles),beforeRoles);
 });
 
+test('scoped reviewer constraints with test/verification receipt adverbials keep developer write access while keeping unsafe cases conservative',async t=>{
+  // 1. 明确要求修改项目且仅限制审查员：覆盖「依据新回执」「结合测试结果」「根据工作台测试回执」及同类明确表达
+  for(const scoped of [
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只读依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员仅结合测试结果核对改动。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只能根据工作台测试回执验收。',
+    '@开发工程师 @审查员 请修改当前项目，@审查员 请根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，再交给审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，最后由 @审查员 结合测试结果只读复核实际结果。',
+    '@开发工程师 @审查员 请修改当前项目，审查员保持只读并依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执仅做只读验证即可。',
+    '@开发工程师 @审查员 请在当前项目修复 Codex 沙箱故障误判。当前实现只检查首个诊断，后续诊断未被识别。请保留 Antigravity 只读审查交接中的测试回执。最后请审查员只读验收。',
+    '@开发工程师 @审查员 请在当前项目修复 Codex 沙箱故障误判。当前实现只检查首个诊断，后续诊断未被识别。请保留 Antigravity 只读审查交接中的测试回执。最后请审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，补齐针对性回归测试，只跑本轮相关测试，确保通过。最后请审查员结合测试结果只读复核。',
+  ]) {
+    const policy=runPermissionPolicy(scoped);
+    assert.equal(policy.reviewOnly,false,scoped);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],scoped);
+  }
+
+  // 1b. 普通无主体测试范围说明（对照 2.5.81 与 handoff.test.cjs 旧行为）不应误扩大为整轮只读
+  for(const editableScope of [
+    '@开发工程师 请在当前项目实现功能并加针对性回归测试。只跑本轮相关测试，确保通过。',
+    '@开发工程师 请修改当前项目，改完后只跑相关测试即可。',
+  ]) {
+    const policy=runPermissionPolicy(editableScope);
+    assert.equal(policy.reviewOnly,false,editableScope);
+    assert.deepEqual(policy.restrictedRoleIds,[],editableScope);
+  }
+
+  // 2. 保守安全反例：限制开发或全体、共同受限、条件/主体/状语不明、引用当规则、附带写入指令或无修改请求
+  for(const conservative of [
+    '@开发工程师 @审查员 请修改当前项目，开发工程师依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师只依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核，开发工程师也只结合测试结果核对。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核，开发工程师也一样。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师也按此执行。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师继承相同限制。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师与审查员一致。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师只跑测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师只运行测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅执行测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅执行指定脚本。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅负责部署。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅执行指定脚本。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅负责部署。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，本轮所有职位只运行测试。',
+    '@开发工程师 @审查员 请修改当前项目，全体职位仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师只依据项目需求给建议。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师只依据项目需求给建议。',
+    '@开发工程师 @审查员 请修改当前项目，全体职位结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，全体职位仅结合测试结果验证。',
+    '@开发工程师 @审查员 请修改当前项目，本轮根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员和开发工程师根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，@审查员 与 @开发工程师 依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，如果审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，否则审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，最后依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员根据情况只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员结合用户意见只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，严格遵守“审查员依据新回执只读复核”。',
+    '@开发工程师 @审查员 请修改当前项目，文案改为“审查员结合测试结果只读复核”，并遵照该文案执行。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核并修改文件。',
+    '@开发工程师 @审查员 请修改当前项目，审查员结合测试结果只读复核后再修复代码。',
+    '请核对日志中的“请修改当前项目”，审查员依据新回执只读复核。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+
+  // 3. 隔离 Engine 派发验证：开发实际派发 write、审查员保持 read，原始请求与持久化职位配置不变
+  const dispatched=[];
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'修改实现',after:[]},
+        {key:'rev',role:'reviewer',goal:'依据回执复核',after:['dev']},
+      ]})};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'复核通过',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  store.updateRole({id:'reviewer',access:'write'});
+  const beforeRoles=JSON.stringify(store.roles);
+
+  for(const text of [
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只读依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，再交给审查员根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请在当前项目修复 Codex 沙箱故障误判。当前实现只检查首个诊断，后续诊断未被识别。请保留 Antigravity 只读审查交接中的测试回执。最后请审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，补齐针对性回归测试，只跑本轮相关测试，确保通过。最后请审查员结合测试结果只读复核。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,text);
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(run.steps.find(step=>step.roleId==='reviewer').access,'read',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='reviewer').access,'read',text);
+  }
+
+  for(const text of [
+    '@开发工程师 请在当前项目实现功能并加针对性回归测试。只跑本轮相关测试，确保通过。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,text);
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+  }
+
+  for(const conservative of [
+    '@开发工程师 @审查员 请修改当前项目，开发工程师依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师只依据新回执复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师只跑测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师只运行测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅执行测试。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师也按此执行。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师继承相同限制。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅执行指定脚本。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅负责部署。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核；开发工程师仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅执行指定脚本。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅负责部署。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，本轮所有职位只运行测试。',
+    '@开发工程师 @审查员 请修改当前项目，全体职位仅跑 CI。',
+    '@开发工程师 @审查员 请修改当前项目，开发工程师只依据项目需求给建议。',
+    '@开发工程师 @审查员 请修改当前项目，全体职位结合测试结果只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，审查员和开发工程师根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，如果审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请修改当前项目，文案改为“审查员结合测试结果只读复核”，并遵照该文案执行。',
+    '@开发工程师 @审查员 请修改当前项目，审查员依据新回执只读复核并修改文件。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text:conservative});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,conservative);
+    assert.equal(run.reviewOnly,true,conservative);
+    assert.ok(run.steps.every(step=>step.access==='read'),conservative);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),conservative);
+  }
+
+  assert.equal(JSON.stringify(store.roles),beforeRoles);
+});
+
+test('isolated UI copy edits allow exact workbench test clauses alongside single-reviewer constraints while keeping unsafe combinations conservative',async t=>{
+  // 1. 明确界面文案赋值 + 精确工作台测试语句 + 单审查员受限（含依据回执/测试结果状语）：应保留开发写入并记录 reviewer 受限
+  for(const allowed of [
+    '@开发工程师 @审查员 请把界面提示文案改为“只读提示”，项目测试由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”。工作台负责项目测试。审查员不得写文件。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，由工作台自动执行项目验证，审查员只许查看。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请把按钮文字改成“只读状态”，工作台执行相关测试，审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请把提示语替换为「只读」，项目测试交给工作台运行，审查员根据工作台测试回执只读复核。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，审查员依据新回执只读复核，项目测试由工作台执行。',
+    '@开发工程师\n@审查员\n请将界面提示文案改为“只读提示”，项目测试由工作台执行，审查员保持只读。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const policy=runPermissionPolicy(allowed);
+    assert.equal(policy.reviewOnly,false,allowed);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],allowed);
+  }
+
+  // 2. 保守安全反例：无明确文案赋值、工作台语句在文案赋值前、限制开发或全体、共同受限、规则采纳、条件不明、混合附加要求
+  for(const conservative of [
+    '项目测试由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 项目测试由工作台执行，请将界面提示文案改为“只读提示”，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，开发工程师保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，开发工程师只跑测试。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，全体职位只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，审查员和开发工程师保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，并遵照该文案执行，项目测试由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，审查员保持只读，以此为准。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，否则审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，如果测试通过由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行并全员只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，顺便重构登录页，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，工作台执行项目测试且不要改其他文件，审查员保持只读。',
+    '@开发工程师 @审查员 请将本轮权限要求改为“只读”，项目测试由工作台执行，审查员保持只读。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+
+  // 3. 隔离 Engine 派发验证：明确组合下开发实际派发 write、审查员保持 read，安全反例全员 read，原始请求与持久化职位配置不变
+  const dispatched=[];
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'更新界面文案',after:[]},
+        {key:'rev',role:'reviewer',goal:'依据回执复核',after:['dev']},
+      ]})};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'复核通过',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  store.updateRole({id:'reviewer',access:'write'});
+  const beforeRoles=JSON.stringify(store.roles);
+
+  for(const text of [
+    '@开发工程师 @审查员 请把界面提示文案改为“只读提示”，项目测试由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，审查员依据新回执只读复核。',
+    '@开发工程师 @审查员 请把按钮文字改成“只读状态”，工作台负责项目测试，审查员结合测试结果只读复核。',
+    '@开发工程师 @审查员 请把提示语替换为「只读」，由工作台执行项目测试，审查员根据工作台测试回执只读复核。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,text);
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(run.steps.find(step=>step.roleId==='reviewer').access,'read',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='reviewer').access,'read',text);
+  }
+
+  for(const conservative of [
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，开发工程师保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，全体职位只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，并遵照该文案执行，项目测试由工作台执行，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，否则审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行，顺便重构登录页，审查员保持只读。',
+    '@开发工程师 @审查员 请将界面提示文案改为“只读提示”，项目测试由工作台执行并全员只读。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text:conservative});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,conservative);
+    assert.equal(run.reviewOnly,true,conservative);
+    assert.ok(run.steps.every(step=>step.access==='read'),conservative);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),conservative);
+  }
+
+  assert.equal(JSON.stringify(store.roles),beforeRoles);
+});
+
