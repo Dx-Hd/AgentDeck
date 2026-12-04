@@ -73,6 +73,8 @@ const timeoutCli=String.raw`
     const acp=update=>send({method:'session/update',params:{sessionId:params.sessionId,update}});
     if(method==='initialize' && mode==='connection') return;
     if(method==='thread/start' || method==='thread/resume') {
+      if(mode.startsWith('route-connect')) return send({id,error:{code:-32000,
+        message:'workspace routing discovery failed: '+mode.slice('route-connect-'.length)}});
       const writable=params.sandbox==='workspace-write';
       return answer({thread:{id:'fixture-thread',cwd:params.cwd},model:params.model || 'primary',reasoningEffort:params.config.model_reasoning_effort,
         sandbox:{type:writable?'workspaceWrite':'readOnly',excludeTmpdirEnvVar:true,excludeSlashTmp:true}});
@@ -86,6 +88,23 @@ const timeoutCli=String.raw`
       if(mode==='forged') return send({id,error:{code:'LOCAL_REPLY_TIMEOUT',message:provider==='codex'
         ? '等待 Codex 完成超过 30 分钟。' : 'session/prompt 等待 CLI 响应超时。'}});
       if(provider==='codex') {
+        if(mode==='route-empty') {
+          answer({turn:{id:'fixture-turn'}});
+          codex('turn/completed',{turn:{id:'fixture-turn',status:'completed',items:[]}});
+          return;
+        }
+        if(mode==='route-pass' || mode==='route-verdict-fail' || mode==='route-partial') {
+          answer({turn:{id:'fixture-turn'}});
+          if(mode==='route-partial') {
+            codex('item/agentMessage/delta',{itemId:'answer',delta:'已开始返回审查正文'});
+            codex('turn/completed',{turn:{id:'fixture-turn',status:'failed',error:{message:'workspace routing discovery failed'}}});
+          } else {
+            const verdict=mode==='route-pass'?'pass':'fail';
+            const text=JSON.stringify({verdict,summary:'核对已完成',checks:[]});
+            codex('turn/completed',{turn:{id:'fixture-turn',status:'completed',items:[{id:'answer',type:'agentMessage',text}]}});
+          }
+          return;
+        }
         if(mode==='service-warning') codex('error',{error:{message:'upstream request timeout'}});
         if(mode==='partial') codex('item/agentMessage/delta',{itemId:'answer',delta:'正在核对的正文'});
         answer({turn:{id:'fixture-turn'}});
@@ -181,6 +200,136 @@ const agyEmpty='Antigravity 已结束，但未返回文本答复。';
 async function configureReviewFallback(f,reviewFallback=fallback) {
   return f.engine.saveProjectTeam(f.first,{roleIds:['developer','reviewer','designer'],reviewFallback});
 }
+
+test('only Codex routing failure without a reply reopens a review bound to a real passed test',async t=>{
+  const secondFailures={
+    twice:['route-connect-new route',/workspace routing discovery failed: new route/],
+    'empty after reopen':['route-empty',/Codex 已结束，但未返回最终答复。/],
+    'timeout after reopen':['timeout',/等待 Codex 完成超过 30 分钟。/],
+    'network after reopen':['service',/upstream request timeout/],
+  };
+  for(const scenario of ['pass',...Object.keys(secondFailures),'cancel before reopen','cancel after reopen',
+      'partial','other','first review','forged error','repair']) {
+    await t.test(scenario,async t=>{
+      const cli=timedProvider(t),calls=[],reopened=gate();
+      const [secondMode,secondError]=secondFailures[scenario] || [];
+      const source=scenario==='network after reopen'?{...fixed,recoveryPolicy:policy()}:null;
+      let writes=0;
+      const f=await fixture(t,async call=>{
+        const {role,schema,project}=call;
+        if(schema?.properties.tasks) return {text:JSON.stringify({reply:'实施后审查',tasks:[
+          {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+          {key:'check',role:'reviewer',goal:'核对真实测试回执',after:['edit']},
+        ]})};
+        if(role.id==='developer') {
+          writes++;
+          await fs.appendFile(path.join(project,'result.txt'),'ready\n');
+        }
+        if(!schema?.properties.verdict) return {text:'已完成'};
+        calls.push(call);
+        switch(calls.length) {
+          case 1: if(scenario==='first review') return cli.run(call,'route-connect-first');
+            break;
+          case 2:
+            if(scenario==='forged error') throw new Error('workspace routing discovery failed');
+            return cli.run(call,scenario==='partial'?'route-partial':scenario==='other'?'service':'route-connect-old route');
+          case 3:
+            if(scenario==='cancel after reopen') {
+              reopened.resolve();
+              await new Promise(resolve=>call.signal.addEventListener('abort',resolve,{once:true}));
+              call.signal.throwIfAborted();
+            }
+            return cli.run(call,secondMode || (scenario==='repair'?'route-verdict-fail':'route-pass'));
+          case 5: return cli.run(call,'route-connect-repair route');
+          case 6: return cli.run(call,'route-pass');
+        }
+        return {sessionId:'fixture-thread',text:JSON.stringify({verdict:'unverified',summary:'待验证',checks:[]})};
+      });
+      const verification=new ProjectVerification({engine:f.engine,commands:new ProjectCommands(),browser:{close(){}},dataDir:f.root});
+      t.after(()=>verification.close());
+      f.engine.requiredValidation=(...args)=>verification.runRequired(...args);
+      await configureReviewFallback(f);
+      f.store.saveProjectTeam(f.first,{...f.store.projectTeam(f.first),requiredTest:'node:test'});
+      await fs.writeFile(path.join(f.first,'result.test.cjs'),`
+        const {appendFileSync,readFileSync}=require('node:fs');
+        appendFileSync('test-count.txt','test\\n');
+        require('node:test')('bound result on disk',()=>require('node:assert/strict').match(readFileSync('result.txt','utf8'),/^ready/));
+      `);
+      const ids=await f.engine.send({text:'请 @开发工程师 实施，再请 @审查员 核对。',
+        modelOverrides:{reviewer:{provider:'codex',model:'primary',effort:'low'}}},source);
+      const run=await settle(f.engine,ids),review=run.steps.find(step=>step.kind==='review');
+      const budget=source?{used:0,maxRetries:2,events:[]}:undefined;
+      assert.equal(calls.length,1);
+      assert.deepEqual(run.recovery,budget);
+      if(scenario==='first review') {
+        assert.match(review.error,/workspace routing discovery failed: first/);
+        assert.equal(review.reviewSessionRecovery,undefined);
+        return;
+      }
+      if(scenario==='cancel before reopen') {
+        const save=f.engine.save.bind(f.engine);
+        f.engine.save=thread=>{
+          save(thread);
+          if(review.reviewSessionRecovery?.state==='running') f.engine.cancel(ids);
+        };
+      }
+      const resume=step=>verification.run({...ids,kind:'test',scriptId:'node:test',reviewContinuation:{
+        stepId:step.id,expectedAttempt:step.attempt || 1,
+      }});
+      const proof=await resume(review),original=structuredClone(proof);
+      assert.deepEqual([proof.state,proof.exitCode,proof.workbenchTest,proof.reviewContinuation.state],['passed',0,true,'resumed']);
+      assert.match(proof.log,/bound result on disk/);
+      if(scenario==='cancel after reopen') {
+        await observed(()=>calls.length===3);
+        await reopened.promise;
+        f.engine.cancel(ids);
+      }
+      if(secondMode==='timeout') {
+        const timer=await observed(()=>cli.timers.find(timer=>timer.ms===replyWait));
+        timer.fire();
+      }
+      await settle(f.engine,ids);
+      const noReopen=['partial','other','forged error'].includes(scenario);
+      const before=scenario==='cancel before reopen',cancelled=before || scenario==='cancel after reopen';
+      if(scenario==='repair') {
+        const repairReview=run.steps.find(step=>step.kind==='review' && step.repairOfStepId===review.id);
+        assert.equal(writes,2);assert.equal(repairReview.verdict,'unverified');
+        const repairProof=await resume(repairReview);
+        await settle(f.engine,ids);
+        assert.deepEqual([calls.length,run.state,repairReview.reviewSessionRecovery.verificationId],[6,'completed',repairProof.id]);
+        assert.equal(calls[4].prompt,calls[5].prompt);
+        assert.equal(await fs.readFile(path.join(f.first,'test-count.txt'),'utf8'),'test\ntest\n');
+        return;
+      }
+      assert.deepEqual([calls.length,writes,run.verifications.length,run.recovery],[before || noReopen?2:3,1,1,budget]);
+      assert.deepEqual([run.state,review.attempt],[cancelled?'cancelled':scenario==='pass'?'completed':'failed',2]);
+      assert.deepEqual(proof,scenario==='pass'?{...original,required:true}:original);
+      assert.equal(run.verifications[0],proof);
+      assert.equal(await fs.readFile(path.join(f.first,'test-count.txt'),'utf8'),'test\n');
+      if(noReopen) {
+        assert.equal(review.reviewSessionRecovery,undefined);
+        return;
+      }
+      assert.deepEqual([review.reviewSessionRecovery.verificationId,review.reviewSessionRecovery.state],
+        [proof.id,cancelled?'cancelled':run.state]);
+      assert.match(review.reviewSessionRecovery.error,/workspace routing discovery failed: old route/);
+      if(!before) {
+        assert.equal(calls[1].sessionId,'fixture-thread');
+        assert.equal(calls[2].sessionId,undefined);
+        assert.deepEqual([calls[2].project,calls[2].role,calls[2].prompt],[f.first,calls[1].role,calls[1].prompt]);
+        assert.match(calls[2].prompt,/触发继续原审查的验证回执\n项目测试 · 通过 · node:test/);
+        assert.ok(calls[2].prompt.includes(new Date(proof.finishedAt).toISOString()));
+        assert.doesNotMatch(calls[2].prompt,/workspace routing discovery failed/);
+      }
+      if(secondError) {
+        assert.match(review.error,secondError);
+        assert.equal(run.error,review.error);
+        assert.equal(review.failure.recoverableKind,undefined);
+        assert.deepEqual(cli.events.filter(([,event])=>event==='closed'),[['codex','closed'],['codex','closed']]);
+      }
+    });
+  }
+});
 
 test('local reply deadlines permit one project review takeover only after the original CLI closes',async t=>{
   const cases=[

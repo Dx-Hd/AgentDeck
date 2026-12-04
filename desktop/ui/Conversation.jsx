@@ -52,6 +52,16 @@ export function RetryStep({run,step,onRetry,pending,details=false,scope=''}) {
   </div>;
 }
 
+function ReviewSessionRecovery({record,state,error,testId}) {
+  if(!record) return null;
+  const outcomes={running:'正在重开',completed:'重开后已完成审查',failed:'重开后仍未完成审查',cancelled:'已停止自动重开'};
+  return <div className="detail-section" data-testid={testId}>
+    <label>审查会话恢复</label>
+    {record.error!==error && <p>{record.error}</p>}
+    <p>{outcomes[record.state==='running'?state:record.state] || '会话恢复已中断'}</p>
+  </div>;
+}
+
 function AttemptHistory({step,scope='',runId=''}) {
   const providerName=useProviderName();
   const selected=useHistoryHit('attempt',runId,step.id);
@@ -65,6 +75,7 @@ function AttemptHistory({step,scope='',runId=''}) {
       <strong>第 {number} 次 · {providerName(item.provider)} · {item.model || 'CLI 默认'}</strong>
       <span>{stateName(item.state)}{item.finishedAt?' · '+timeText(item.finishedAt):''}</span>
       {error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:error}</p>}
+      <ReviewSessionRecovery record={item.reviewSessionRecovery} state={item.state} error={error}/>
       {item.files?.length>0 && <p>当时已记录的文件：{key==='files'?<Origin hit={target} record={item} anchor="attempt"/>:item.files.join('、')}</p>}
       {item.output && <details open={key==='output'?true:undefined}><summary>当时的回复节选</summary><pre>{key==='output'?<Origin hit={target} record={item} anchor="attempt"/>:item.output}</pre></details>}
       {item.diff && <details open={key==='diff'?true:undefined}><summary>当时的改动节选</summary><pre>{key==='diff'?<Origin hit={target} record={item} anchor="attempt"/>:item.diff}</pre></details>}
@@ -285,6 +296,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
             {step.error && <div className="inline-error">{step.error}</div>}
             {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
+            <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'review-session-recovery-'+step.id}/>
             <AttemptHistory step={step}/>
             {canTransfer && step.state==='running' && <button type="button" className="link-btn" data-testid={'transfer-'+step.id} disabled={pending} onClick={()=>onRetry(run,step,undefined,{transfer:true})}>换工具接力<Icon name="chevron" size={12}/></button>}
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
@@ -386,6 +398,7 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,pending}) {
     {step.sessionId && <details className="text-fold session"><summary>会话编号</summary><code>{step.sessionId}</code></details>}
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
     {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
+    <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
     {hit && !['output','goal','detail','rawOutput','files','diff','error'].includes(key) && origin}
     <AttemptHistory step={step} scope="detail-" runId={run.id}/>
     {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending} details/>}

@@ -1,5 +1,7 @@
 'use strict';
 
+class CodexWorkspaceRoutingError extends Error {}
+
 function providerFailure(error) {
   const message=String(error?.message || error || '请求未完成').slice(0,3000);
   if(/Antigravity 要求完成账号验证|(?:^|\n)\s*⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?\s*$/iu.test(message)) {
@@ -32,4 +34,4 @@ function providerFailure(error) {
   return {kind:'other',title:'请求未完成',hint:'展开服务返回的信息核对原因，处理后可重新实测或重试当前步骤。'};
 }
 
-module.exports={providerFailure};
+module.exports={providerFailure,CodexWorkspaceRoutingError};

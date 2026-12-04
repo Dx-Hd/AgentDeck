@@ -18,6 +18,7 @@ const project=path.join(root,'project'),boundary=path.join(root,'saved-receipt.j
 const marker='SAVED_REVIEW_WINDOW_TEST',session='saved-original-review-session';
 const {Store}=require(path.join(desktop,'core/store.cjs'));
 const {ProjectVerification}=require(path.join(desktop,'core/project-verification.cjs'));
+const {CodexWorkspaceRoutingError}=require(path.join(desktop,'core/provider-errors.cjs'));
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
 const reviews=[];
@@ -71,7 +72,8 @@ providers.createProviders=(...args)=>({...createProviders(...args),async runStep
   }
   if(call.schema?.properties.verdict) {
     reviews.push({role:call.role,sessionId:call.sessionId,prompt:call.prompt});
-    return {sessionId:session,text:JSON.stringify({
+    if(reopened && reviews.length===1) throw new CodexWorkspaceRoutingError('workspace routing discovery failed');
+    return {sessionId:reopened?'reopened-review-session':session,text:JSON.stringify({
       verdict:reopened?'pass':'unverified',summary:reopened?'已核对原测试回执':'原审查待验证',checks:[],
     })};
   }
@@ -122,8 +124,11 @@ async function verify() {
   assert.deepEqual([completed.verifications.length,receipt.id,receipt.startedAt,receipt.finishedAt,receipt.log,receipt.reviewContinuation.state],
     [1,ref.id,startedAt,finishedAt,log,'resumed']);
   assert.deepEqual([step.attempt,step.attemptHistory[0].verdict,step.verdict],[2,'unverified','pass']);
-  assert.equal(reviews.length,1);
+  assert.deepEqual([step.reviewSessionRecovery.verificationId,step.reviewSessionRecovery.state,step.sessionId],
+    [ref.id,'completed','reopened-review-session']);
+  assert.equal(reviews.length,2);
   assert.deepEqual([reviews[0].role,reviews[0].sessionId],[role,session]);
+  assert.deepEqual(reviews[1],{...reviews[0],sessionId:undefined});
   assert.ok(reviews[0].prompt.includes('触发继续原审查的验证回执\n自动补测 · 通过 · node:test · 结束时间 '+new Date(finishedAt).toISOString()+' · 退出码 0'));
   assert.ok(reviews[0].prompt.includes(marker));
   assert.equal(writes,0);
@@ -131,7 +136,20 @@ async function verify() {
   assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'test\n');
   await wait('领取按钮消失',async()=>!await read(button,'tagName'));
   assert.equal(await read(logId),log);
-  console.log('PASS 重开后窗口领取原回执，保存失败可查原记录，重复点击只接回一次，测试与写入均为一次。');
+  async function assertRecovery(id) {
+    const entries=await wait('原审查显示路由错误和恢复结果',async()=>{
+      const entries=await dom(id=>[...document.querySelectorAll('[data-testid="'+id+'"]')].map(item=>item.textContent),id);
+      return entries.length && entries;
+    });
+    assert.equal(entries.length,1);
+    const [recoveryText]=entries;
+    assert.match(recoveryText,/workspace routing discovery failed/);
+    assert.match(recoveryText,/重开后已完成审查/);
+  }
+  await assertRecovery('review-session-recovery-'+stepId);
+  await dom(id=>document.querySelector('[data-testid="reply-'+id+'"] .inspect-link').click(),stepId);
+  await assertRecovery('detail-review-session-recovery-'+stepId);
+  console.log('PASS 重开窗口只领取原回执一次，路由错误后原职位恢复审查，审查记录可见，测试与写入均为一次。');
   app.quit();
 }
 

@@ -317,6 +317,14 @@ class ProjectVerification {
       }
     }
     if(reuseOnly) return null;
+    const recovered=run.verifications?.findLast(record=>record?.kind==='test' && record.scriptId===run.requiredTest);
+    if(recovered?.workbenchTest && recovered.state==='passed' && recovered.exitCode===0 &&
+        run.steps.some(step=>step.reviewSessionRecovery?.verificationId===recovered.id &&
+          step.reviewSessionRecovery.state==='completed') &&
+        run.steps.every(step=>step.access!=='write' || step.finishedAt<=recovered.startedAt)) {
+      recovered.required=true;
+      return recovered;
+    }
     if(run.source?.kind==='automation') {
       const existing=run.verifications?.findLast(record=>record?.kind==='test' && record.scriptId===run.requiredTest);
       if(existing?.automaticReview && existing.state==='passed' && existing.exitCode===0 &&

@@ -12,7 +12,7 @@ const H = require('./handoff.cjs');
 const V = require('./visual-edits.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {ConnectionChecks}=require('./connection-checks.cjs');
-const {providerFailure}=require('./provider-errors.cjs');
+const {providerFailure,CodexWorkspaceRoutingError}=require('./provider-errors.cjs');
 const {LocalReplyTimeout}=require('./rpc.cjs');
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {sessionRecord,contextView,observeContext,measuredUsage}=require('./session-context.cjs');
@@ -24,7 +24,7 @@ const {requireGraph,currentRoles,checkFileLocation,workflowLinks}=require('./wor
 const recovery=require('./run-recovery.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
-const {settleRequiredTest,reviewContinuationError,automaticReviewStep,skipReviewOnClose}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,resumedReviewVerification,automaticReviewStep,skipReviewOnClose}=require('./project-verification.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
 const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
 const {codexQuotaSkipReason}=require('./codex-provider.cjs');
@@ -1245,7 +1245,7 @@ class Engine {
       step.diff='';step.files=[];
     }
     this.save(thread);
-    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false;
+    let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery;
     try {
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
@@ -1298,7 +1298,23 @@ class Engine {
         run.recovery.manualContinuationAt??=now();
         delete step.manualContinuationPending;this.save(thread);
       }
-      const response=await operation;
+      let response;
+      try {response=await operation;}
+      catch(error) {
+        if(!(error instanceof CodexWorkspaceRoutingError) || step.role.provider!=='codex' || control.sawReplyText ||
+            signal.aborted || this.closing || !P.ordinaryProjectRun(run) || project!==thread.project ||
+            reserved || step.reviewSessionRecovery) throw error;
+        const receipt=resumedReviewVerification(run,step,attempt)?.record;
+        if(receipt?.kind!=='test' || !receipt.workbenchTest || receipt.exitCode!==0) throw error;
+        sessionRecovery=step.reviewSessionRecovery={error:errorText(error),verificationId:receipt.id,state:'running'};
+        step.detail='恢复原审查：正在重新打开 Codex 会话';
+        this.save(thread);
+        await new Promise(resolve=>setImmediate(resolve));
+        if(this.closing || signal.aborted) throw error;
+        step.sessionId='';
+        step.freshSessionAttempt=attempt;
+        response=await this.adapters.runStep({...options,sessionId:undefined});
+      }
       inProviderCall=false;
       if(signal.aborted) throw new Error('已停止。');
       if(typeof response?.text!=='string') throw new Error('工具没有返回有效正文。');
@@ -1343,13 +1359,15 @@ class Engine {
       if(!signal.aborted) {
         step.failure=providerFailure(err);
         if(step.failure.kind==='empty' && (emptyReceipt || inProviderCall && err.name!=='AbortError' && err.code!=='ABORT_ERR')) {
-          step.failure.recoverableKind='empty';
+          if(!sessionRecovery) step.failure.recoverableKind='empty';
           step.rawOutput ||= control.partialText || '';
-        } else if(inProviderCall && run.recovery && run.recovery.scope!=='project-review') {
-          const kind=recovery.recoverableFailure(err,step.failure.kind);
-          if(kind) step.failure.recoverableKind=kind;
-        } else if(inProviderCall && err instanceof LocalReplyTimeout && !control.sawReplyText && recovery.isProjectReviewStep(step)) {
-          step.failure.recoverableKind='reply-timeout';
+        } else if(inProviderCall && !sessionRecovery) {
+          if(run.recovery && run.recovery.scope!=='project-review') {
+            const kind=recovery.recoverableFailure(err,step.failure.kind);
+            if(kind) step.failure.recoverableKind=kind;
+          } else if(err instanceof LocalReplyTimeout && !control.sawReplyText && recovery.isProjectReviewStep(step)) {
+            step.failure.recoverableKind='reply-timeout';
+          }
         }
       }
       step.detail=signal.aborted?'已停止':'步骤未完成';
@@ -1372,6 +1390,7 @@ class Engine {
       else if(!ordinaryWrite && changed && !step.diff) step.diff=previousDiff;
       if(ordinaryWrite || changed) step.files=Array.from(new Set([...previousFiles,...step.files,...(changed?.files || [])])).slice(0,160);
       if(ordinaryWrite && completed) step.state='completed';
+      if(sessionRecovery) sessionRecovery.state=step.state;
       step.finishedAt=now();recovery.finishEvent(run,step);
       this.stepControls.delete(step.id);
       if(control.transfer && !runSignal.aborted && !this.closing) {

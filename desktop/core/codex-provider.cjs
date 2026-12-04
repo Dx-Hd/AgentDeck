@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const { openRpc, deferred, printable, LocalReplyTimeout } = require('./rpc.cjs');
+const { CodexWorkspaceRoutingError } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { version } = require('../../package.json');
 
@@ -191,6 +192,10 @@ async function listCodexModels({ binary, project, signal }) {
   } finally { await rpc.close(); }
 }
 
+function workspaceRoutingError(error) {
+  return /^workspace routing discovery failed(?:\s*$|\s*[:—])/i.test(error.message);
+}
+
 async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
@@ -280,7 +285,11 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       turnFinished=true;
       const current = params.turn;
       if (current?.status !== 'completed') {
-        completed.reject(new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`));
+        const error = new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`);
+        const hasReply = sawReplyText || Array.isArray(current?.items) &&
+          current.items.some(item=>item?.type==='agentMessage' && typeof item.text==='string' && item.text.trim());
+        completed.reject(current?.status==='failed' && !hasReply && workspaceRoutingError(error)
+          ? new CodexWorkspaceRoutingError(error.message) : error);
         return;
       }
       for (const item of current.items || []) recordItem(item);
@@ -356,6 +365,11 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
         ? new LocalReplyTimeout(message) : new Error(message));
     }, 30 * 60_000);
     return await Promise.race([completed.promise, rpc.stopped]);
+  } catch (error) {
+    if (!signal?.aborted && !sawReplyText && !turnId && !turnFinished && workspaceRoutingError(error)) {
+      throw new CodexWorkspaceRoutingError(error.message);
+    }
+    throw error;
   } finally {
     onSteerReady?.(null);
     clearTimeout(deadline);
