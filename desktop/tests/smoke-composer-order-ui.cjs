@@ -526,6 +526,33 @@ async function verify() {
   assert.ok(reviewPrompts.some(item=>item.prompt.includes(preReviewMarker)));
   console.log('PASS 窗口操作开发后审查快捷项与“只读提示”改文案衔接，先开发 write、后工作台测试并由审查员 read 核对。');
 
+  // 6. 右侧副屏验证：无点名目标文案含协作限制措辞（“不要委派”）不误触发单人项目经理 read，正常规划与开发派发
+  preReviewMarker='';
+  calls.splice(0);
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  const delegationCopyTask='请修改项目，文案改为“不要委派”。';
+  await draft(delegationCopyTask);
+  const delegationCopyRun=await sendAndWait('无点名含不要委派文案派活完成');
+  assert.equal(delegationCopyRun.state,'completed',delegationCopyRun.error);
+  assert.equal(delegationCopyRun.prompt,delegationCopyTask);
+  assert.equal(delegationCopyRun.noDelegation,false);
+  assert.equal(delegationCopyRun.reviewOnly,false);
+  assert.deepEqual(delegationCopyRun.steps.map(step=>[step.roleId,step.kind,step.access]),[
+    ['manager','plan','read'],
+    ['reviewer','work','read'],
+    ['developer','work','write'],
+    ['manager','summary','read'],
+  ]);
+  const plannedReviewer=delegationCopyRun.steps.find(step=>step.roleId==='reviewer');
+  assert.ok(plannedReviewer.preReviewVerificationId);
+  assert.deepEqual(calls.map(call=>[call[0],call[1]]),[['developer','write'],['reviewer','read']]);
+  await wait('右侧副屏呈现开发与审查步骤',async()=>await dom(()=>{
+    const text=document.body.innerText || '';
+    return text.includes('开发工程师') && text.includes('审查员');
+  }));
+  console.log('PASS 右侧副屏无点名含“不要委派”目标文案正常规划并派发开发(write)与审查(read)。');
+
   app.quit();
 }
 

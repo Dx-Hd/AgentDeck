@@ -15,7 +15,7 @@ const {ProjectVerification} = require('../core/project-verification.cjs');
 const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
 const {ParallelJobs} = require('../core/parallel-jobs.cjs');
-const {validatePlan,mentions,reviewOnly,runPermissionPolicy,workerPrompt} = require('../core/planning.cjs');
+const {validatePlan,mentions,reviewOnly,runPermissionPolicy,noDelegation,workerPrompt} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
 
@@ -2964,5 +2964,161 @@ test('explicit UI copy assignment requests with permission terms grant write whi
 
   assert.equal(JSON.stringify(store.roles),beforeRoles);
   assert.ok(dispatched.some(item=>item.roleId==='developer' && item.access==='write' && item.prompt.includes(uiPrompt)));
+});
+
+test('literal UI copy containing delegation restrictions does not trigger noDelegation while real constraints and rule adoptions stay conservative',async t=>{
+  let handoffAttempt=false;
+  const handoffSchemas=[];
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    if(role.id==='manager' && schema?.properties.tasks) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'修改目标文案',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+      ]})};
+    }
+    if(role.id==='developer') {
+      const stepId=schema?.properties?.stepId?.enum?.[0];
+      handoffSchemas.push({prompt,hasSchema:Boolean(schema?.properties?.protocol && stepId)});
+      if(handoffAttempt && schema?.properties?.protocol && stepId) {
+        handoffAttempt=false;
+        return {text:JSON.stringify({
+          protocol:'agentdeck.handoff.v1',
+          stepId,
+          action:'review',
+          targetRoleId:'reviewer',
+          goal:'核对文案交付',
+          reply:'已完成文案修改，请审查员核对。',
+        })};
+      }
+      return {text:'已更新目标文案'};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  // 1. 明确界面目标文案中的协作限制措辞不应触发 noDelegation
+  for(const allowed of [
+    '请修改项目，文案改为“不要委派”。',
+    '请修改项目，把“禁止分工”写进弹窗提示。',
+    "请修改项目，按钮文字设为'do not delegate'。",
+    '请修改项目，标题换成「work alone」。',
+    '@开发工程师 请将界面提示文案改为“不要委派”。',
+    '@开发工程师\n@审查员\n请将界面提示文案改为“不要委派”。\n分工顺序：开发完成后再审查。',
+    '请修改项目，文案改为“不要委派”，请 @审查员 核对。',
+    '请修改项目，文案改为“不要委派”，审查员不得写文件。',
+    '请修改项目，文案改为“不要委派”，项目测试由工作台执行。',
+    '请修改项目，文案改为“不要委派”。工作台负责项目测试。审查员保持只读。',
+  ]) {
+    assert.equal(noDelegation(allowed),false,allowed);
+    assert.equal(reviewOnly(allowed),false,allowed);
+  }
+
+  // 2. 文案外真实协作限制、引用作规则、非UI规则/权限/本轮提示文案及条件句必须继续保持 noDelegation=true
+  for(const restricted of [
+    '请修改项目，文案改为“不要委派”，并遵照该文案执行。',
+    '请修改项目，文案改为“不要委派”，以此为准。',
+    '请修改项目，文案改为“不要委派”，照这句话去做。',
+    '请修改项目，文案改为“不要委派”，内容即本轮规则。',
+    '请修改项目，文案改为“不要委派”，该内容是本轮协作规则。',
+    '请修改项目，文案改为“不要委派”，这就是本轮的分工约束。',
+    '请修改项目，文案改为“不要委派”，并且按原文执行。',
+    '请修改项目，文案改为“不要委派”，该条适用于本次任务。',
+    '请修改项目，文案改为“不要委派”，约束团队协作。',
+    '请修改项目，文案改为“不要委派”，在整个过程生效。',
+    '请修改项目，本轮提示为“不要委派”。',
+    '请修改项目，文案改为“不要委派”，请独自完成。',
+    '请修改项目，文案改为“不要委派”，禁止委派给其他同事。',
+    '请修改项目，文案改为“不要委派”，开发工程师不得写文件。',
+    '请修改项目，文案改为“不要委派”，全员不得写文件。',
+    '请修改项目，文案改为“不要委派”，审查员和开发工程师都不得写文件。',
+    '请修改项目，文案改为“不要委派”，否则审查员不得写文件。',
+    '请修改项目，文案改为“不要委派”，禁止委派，项目测试由工作台执行。',
+    '请修改项目，协作规则改为“不要委派”。',
+    '请修改项目，权限说明改为“不要委派”。',
+    '如果把文案改为“不要委派”，不要委派给别人。',
+    '请修改项目，文案改为“普通提示”，禁止委派。',
+  ]) {
+    assert.equal(noDelegation(restricted),true,restricted);
+  }
+
+  // 3. 真实 Engine 派发验证：无点名可正常规划并安排开发(write)+审查(read)；真实限制阻断规划与 handoff；单独授权保持 write 且 handoff 受阻；原生 handoff 正常发生
+  const beforeRoles=JSON.stringify(store.roles);
+
+  for(const unmentioned of [
+    '请修改项目，文案改为“不要委派”。',
+    '请修改项目，文案改为“不要委派”，审查员不得写文件。',
+    '请修改项目，文案改为“不要委派”，项目测试由工作台执行。',
+  ]) {
+    const ids1=await engine.send({text:unmentioned});
+    const run1=engine.resolve(ids1).run;
+    await until(()=>run1.state==='completed' && !engine.active.has(run1.id));
+    assert.equal(run1.prompt,unmentioned);
+    assert.equal(run1.noDelegation,false,unmentioned);
+    assert.equal(run1.reviewOnly,false,unmentioned);
+    assert.deepEqual(run1.steps.map(step=>[step.roleId,step.kind,step.access]),[
+      ['manager','plan','read'],
+      ['developer','work','write'],
+      ['reviewer','review','read'],
+      ['manager','summary','read'],
+    ]);
+  }
+
+  handoffAttempt=true;
+  handoffSchemas.splice(0);
+  const directAllowed='@开发工程师 请将界面提示文案改为“不要委派”。';
+  const ids2=await engine.send({text:directAllowed});
+  const run2=engine.resolve(ids2).run;
+  await until(()=>run2.state==='completed' && !engine.active.has(run2.id));
+  assert.equal(run2.prompt,directAllowed);
+  assert.equal(run2.noDelegation,false);
+  assert.equal(handoffSchemas[0].hasSchema,true);
+  assert.deepEqual(run2.steps.map(step=>[step.roleId,step.kind,step.access]),[
+    ['developer','work','write'],
+    ['reviewer','review','read'],
+    ['developer','continue','read'],
+  ]);
+
+  handoffAttempt=false;
+  for(const conservative of [
+    '请修改项目，文案改为“不要委派”，并遵照该文案执行。',
+    '请修改项目，文案改为“不要委派”，照这句话去做。',
+    '请修改项目，文案改为“不要委派”，内容即本轮规则。',
+    '请修改项目，文案改为“不要委派”，该内容是本轮协作规则。',
+    '请修改项目，文案改为“不要委派”，这就是本轮的分工约束。',
+    '请修改项目，文案改为“不要委派”，并且按原文执行。',
+    '请修改项目，文案改为“不要委派”，该条适用于本次任务。',
+    '请修改项目，文案改为“不要委派”，约束团队协作。',
+    '请修改项目，文案改为“不要委派”，在整个过程生效。',
+    '请修改项目，本轮提示为“不要委派”。',
+    '请修改项目，文案改为“不要委派”，禁止委派给其他同事。',
+    '请修改项目，文案改为“不要委派”，开发工程师不得写文件。',
+    '请修改项目，文案改为“不要委派”，审查员和开发工程师都不得写文件。',
+    '请修改项目，文案改为“不要委派”，否则审查员不得写文件。',
+    '请修改项目，文案改为“不要委派”，禁止委派，项目测试由工作台执行。',
+  ]) {
+    const ids=await engine.send({text:conservative});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,conservative);
+    assert.equal(run.noDelegation,true);
+    assert.deepEqual(run.steps.map(step=>[step.roleId,step.kind,step.access]),[
+      ['manager','work','read'],
+    ]);
+  }
+
+  handoffSchemas.splice(0);
+  const directBlocked='@开发工程师 请将界面提示文案改为“不要委派”，禁止委派给其他同事。';
+  const idsBlocked=await engine.send({text:directBlocked});
+  const runBlocked=engine.resolve(idsBlocked).run;
+  await until(()=>runBlocked.state==='completed' && !engine.active.has(runBlocked.id));
+  assert.equal(runBlocked.prompt,directBlocked);
+  assert.equal(runBlocked.noDelegation,true);
+  assert.equal(runBlocked.reviewOnly,false);
+  assert.equal(handoffSchemas.at(-1).hasSchema,false);
+  assert.deepEqual(runBlocked.steps.map(step=>[step.roleId,step.kind,step.access]),[
+    ['developer','work','write'],
+  ]);
+
+  assert.equal(JSON.stringify(store.roles),beforeRoles);
 });
 

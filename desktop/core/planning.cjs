@@ -137,6 +137,21 @@ function scopeLiteralTargets(text) {
   });
 }
 
+function isSingleReviewerConstraintClause(clause) {
+  const withoutLead=clause.replace(reviewerLead,'');
+  const leadPart=clause.slice(0,clause.length-withoutLead.length);
+  if(/(?:如果|若|倘若|假如|假设|只要|只有|除非|无论|不管|即使|哪怕|不是|并非|并不|未必|可能|是否|能否|显示|提示|报错|日志|输出|原文|标题|文案|写着|写道|除|除了|非|包括|连同|连|和|与|及|以及|跟|同|、|\/)/u.test(leadPart)) return false;
+  const directed=withoutLead.match(/^(禁止|不允许|不准|不能)\s*([@＠]?(?:审查员|审查角色)|[@＠]reviewer(?![a-z0-9_]))\s*(.+)$/iu);
+  if(directed && reviewerProhibitVerb.test(directed[1]+directed[3])) return true;
+  const subject=reviewerSubject.exec(withoutLead);
+  if(!subject) return false;
+  const body=withoutLead.slice(subject[0].length).trim();
+  if(!body || /^(?:[和与及跟同、/]|以及|等|以外|之外|都|均|一律|全部|一起|共同)/u.test(body)) return false;
+  const advisoryCompound=reviewerAdvisoryCompound.test(body);
+  if(/[和与及跟同、/]/u.test(body.replace(/仅查看\s*[/／]\s*只读/gu,'')) && !advisoryCompound) return false;
+  return reviewerProhibitVerb.test(body) || reviewerReadOnlyPhrase.test(body) || advisoryCompound;
+}
+
 // Narrow, isolated positive matcher for standalone UI-copy assignment requests
 // without changing the general 2.5.77 permission classifier.
 function isolatedUiCopyEdit(text) {
@@ -170,27 +185,9 @@ function isolatedUiCopyEdit(text) {
     if(!hasUiCopyEdit && preCheckClause.test(clause) && i+1<clauses.length && uiCopyClause.test(clauses[i+1])) {
       continue;
     }
-    if(hasUiCopyEdit) {
-      const withoutLead=clause.replace(reviewerLead,'');
-      const leadPart=clause.slice(0,clause.length-withoutLead.length);
-      if(/(?:如果|若|倘若|假如|假设|只要|只有|除非|无论|不管|即使|哪怕|不是|并非|并不|未必|可能|是否|能否|显示|提示|报错|日志|输出|原文|标题|文案|写着|写道|除|除了|非|包括|连同|连|和|与|及|以及|跟|同|、|\/)/u.test(leadPart)) return null;
-      const directed=withoutLead.match(/^(禁止|不允许|不准|不能)\s*([@＠]?(?:审查员|审查角色)|[@＠]reviewer(?![a-z0-9_]))\s*(.+)$/iu);
-      if(directed && reviewerProhibitVerb.test(directed[1]+directed[3])) {
-        restricted.add('reviewer');
-        continue;
-      }
-      const subject=reviewerSubject.exec(withoutLead);
-      if(subject) {
-        const body=withoutLead.slice(subject[0].length).trim();
-        if(body && !/^(?:[和与及跟同、/]|以及|等|以外|之外|都|均|一律|全部|一起|共同)/u.test(body)) {
-          const advisoryCompound=reviewerAdvisoryCompound.test(body);
-          if((!/[和与及跟同、/]/u.test(body.replace(/仅查看\s*[/／]\s*只读/gu,'')) || advisoryCompound)
-            && (reviewerProhibitVerb.test(body) || reviewerReadOnlyPhrase.test(body) || advisoryCompound)) {
-            restricted.add('reviewer');
-            continue;
-          }
-        }
-      }
+    if(hasUiCopyEdit && isSingleReviewerConstraintClause(clause)) {
+      restricted.add('reviewer');
+      continue;
     }
     return null;
   }
@@ -268,13 +265,60 @@ function reviewOnly(text,{allowContentPreservation=true}={}) {
   return evaluateReviewOnly(text,{allowContentPreservation}).reviewOnly;
 }
 
-function noDelegation(text) {
-  const visible=text.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
+function baseNoDelegation(text) {
+  const visible=String(text ?? '').replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
   const forbidAction=/(?:不要|不得|禁止|不许|不允许|不准|不能|无需|不用|(?<![分特个识辨鉴甄区类级性差])别)(?:再|主动|自行|额外|另行|二次|向(?:其他职位|别人)?|做|进行|任何|把(?:本次|这项)?任务){0,3}(?:转交|转派|委托|委派|派活|分派|派单|分工|协作|求助|(?:找|喊|请|让|叫|联系|通知|调用)(?:任何|别人|别的|其他|同事))/u;
   const forbidOthers=/(?:不要|禁止|无需|不用|别)(?:其他|别的)(?:同事|职位|人|角色)(?:参与|介入)|(?:只能由|仅由|只由|只允许)[@＠]?[\p{L}\p{N}_-]{1,24}(?:完成|处理|执行)/u;
   const workAlone=/(?:只(?:能|需|由|让|要)?你|你(?:独自|独立|单独|一个人|亲自)|(?:^|[，,。]|[@＠][\p{L}\p{N}_-]+\s+)\s*(?:请)?(?:独自|独立|单独))(?:自己|一人|执行|来)?(?:处理|完成|负责|回答|做)/u;
   return forbidAction.test(visible) || forbidOthers.test(visible) || workAlone.test(visible)
     || /\b(?:do not|don't|never)\s+delegat|\bno\s+delegation\b|\bwork\s+alone\b/iu.test(visible);
+}
+
+// Narrow closed allowlist for standalone literal UI-copy requests so that any
+// rule adoption or unknown trailing clause falls back to 2.5.78 noDelegation.
+function isolatedUiCopyDelegationAllowed(text) {
+  const withoutCode=String(text ?? '').replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
+  const quote=/「[^」\r\n]*」|『[^』\r\n]*』|“[^”\r\n]*”|"[^"\r\n]*"|‘[^’\r\n]*’|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60/gu;
+  const withPlaceholder=withoutCode.replace(quote,'\uFFFC');
+  const orderLine='分工顺序：开发完成后再审查。';
+  const remaining=withPlaceholder.split(/\r?\n/).filter(line=>{
+    const trimmed=line.trim();
+    if(!trimmed || trimmed===orderLine) return false;
+    return !/^(?:[@＠][\p{L}\p{N}_-]+(?:\s+[@＠][\p{L}\p{N}_-]+)*)$/u.test(trimmed);
+  }).join('\n');
+  if(baseNoDelegation(remaining)) return false;
+  const clauses=[];
+  for(const {0:raw} of remaining.matchAll(/[^。！？；;，,\r\n]+([。！？；;，,\r\n]*)/gu)) {
+    const trimmed=raw.trim();
+    if(!trimmed) continue;
+    if(/[？?]/u.test(trimmed)) return false;
+    clauses.push(trimmed.replace(/[。！？；;，,]+$/u,'').trim());
+  }
+  if(!clauses.length) return false;
+  const leadEditClause=/^(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:请\s*)?(?:修改|改动|更新|调整|修复)(?:当前|本|此|该|这个)?(?:项目|页面|界面|前端|系统|代码|组件)?$/u;
+  const uiTargetAssign=/^(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:(?:请|让|由)\s*(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:(?:把|将)\s*)?|(?:(?:再|然后|随后|接着|并|最后)\s*)*(?:(?:把|将)\s*)?)?(?:(?:界面|页面|弹窗|错误|报错|空状态|按钮|默认|占位|目标|显示)\s*)?(?:提示(?:文案|语|文字|内容|信息)?|文案|标题|副标题|按钮文字|占位符|标签|字样)\s*(?:修改为|更改为|替换为|更新为|设置为|调整为|变更为|定为|赋值为|指定为|改为|改成|换成|换为|设为|写为|写成)\s*\uFFFC$/u;
+  const uiTargetWrite=/^(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:请\s*)?(?:把|将)\s*\uFFFC\s*(?:写入|写到|写进|填入|填充到|放进|放到|更新到|设置到)\s*(?:(?:界面|页面|弹窗|错误|报错|空状态|按钮|默认|占位|目标|显示)\s*)?(?:提示(?:文案|语|文字|内容|信息)?|文案|标题|副标题|按钮文字|占位符|标签|字样)$/u;
+  const guardWord=/(?:权限|规则|约束|限制|要求|条件|协作|分工|委派|派活|本轮|本次|此轮|如果|若|倘若|假如|假设|只要|只有|除非|是否|能否|可否|吗)/u;
+  const preserveTail=/^(?:请\s*)?(?:保留|保持)(?:其他|其余|原有)(?:改动|修改|内容|文件|代码)$/u;
+  const checkTail=/^(?:请|让|由)?\s*(?:[@＠][\p{L}\p{N}_-]+\s*)?(?:核对|检查|审查|验收|复核)(?:一下|下)?(?:结果|改动|交付|文案)?$/u;
+  const workbenchTestTail=/^(?:(?:项目|相关)?(?:测试|验证)(?:由|交由|交给)工作台(?:自动)?(?:执行|运行)|(?:由|交由|交给)工作台(?:自动)?(?:执行|运行)(?:项目|相关)?(?:测试|验证)|工作台(?:负责|执行|运行)(?:项目|相关)?(?:测试|验证))$/u;
+  let hasUiTarget=false;
+  for(const clause of clauses) {
+    if(uiTargetAssign.test(clause) || uiTargetWrite.test(clause)) {
+      if(guardWord.test(clause)) return false;
+      hasUiTarget=true;
+      continue;
+    }
+    if(leadEditClause.test(clause)) continue;
+    if(hasUiTarget && (preserveTail.test(clause) || checkTail.test(clause) || workbenchTestTail.test(clause) || isSingleReviewerConstraintClause(clause))) continue;
+    return false;
+  }
+  return hasUiTarget;
+}
+
+function noDelegation(text) {
+  if(!baseNoDelegation(text)) return false;
+  return !isolatedUiCopyDelegationAllowed(text);
 }
 
 const planSchema={
