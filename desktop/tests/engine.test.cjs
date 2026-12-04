@@ -15,7 +15,7 @@ const {ProjectVerification} = require('../core/project-verification.cjs');
 const {preReviewTestStatus} = require('../core/automation-recovery.cjs');
 const {ProjectCommands} = require('../core/project-commands.cjs');
 const {ParallelJobs} = require('../core/parallel-jobs.cjs');
-const {validatePlan,mentions} = require('../core/planning.cjs');
+const {validatePlan,mentions,reviewOnly} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
 
@@ -1241,5 +1241,81 @@ test('antigravity tool capability hints differentiate manager, write, read and r
   assert.equal(cxCalls.find(item=>item.roleId==='manager' && item.kind==='plan').access,'read');
   assert.equal(cxCalls.find(item=>item.roleId==='developer').access,'write');
   assert.equal(cxCalls.find(item=>item.roleId==='reviewer').access,'read');
+});
+
+test('edit requests mentioning a read-only reviewer or read-only/writable hints keep developer writable and reviewer read-only while preserving true read-only requests',async t=>{
+  const firstPrompt='开发工程师修改源码并增加必要回归，工作台在审查前运行项目测试，并将真实回执交给只读审查员。';
+  const secondPrompt='请修改当前项目，覆盖 Antigravity 只读与可写提示。';
+  const conflictRound='请修改当前项目，本轮只读提示。';
+  const conflictThis='本次只读说明，请修改当前项目。';
+  const conflictWholeTask='请修改源码，整个任务只读提示。';
+  const conflictGlobal='全局只读说明，请修改当前项目。';
+  assert.equal(reviewOnly(firstPrompt),false);
+  assert.equal(reviewOnly(secondPrompt),false);
+  assert.equal(reviewOnly('请修改当前项目的只读提示文案。'),false);
+  assert.equal(reviewOnly('请修改当前只读提示文案。'),false);
+  assert.equal(reviewOnly(conflictRound),true);
+  assert.equal(reviewOnly(conflictThis),true);
+  assert.equal(reviewOnly(conflictWholeTask),true);
+  assert.equal(reviewOnly(conflictGlobal),true);
+  assert.equal(reviewOnly('请修改当前项目，全程只读提示。'),true);
+  assert.equal(reviewOnly('此轮只读说明，请修改当前项目。'),true);
+  assert.equal(reviewOnly('该轮只读提示，请修改当前项目。'),true);
+  assert.equal(reviewOnly('本任务只读提示，请修改当前项目。'),true);
+  assert.equal(reviewOnly('请修改源码，本轮任务都只读提示。'),true);
+  assert.equal(reviewOnly('请修改源码，全流程只读说明。'),true);
+  assert.equal(reviewOnly('这次只读说明，请修改当前项目。'),true);
+  assert.equal(reviewOnly('整轮只读文案，请修改当前项目。'),true);
+  assert.equal(reviewOnly('请修改当前项目，当前只读提示。'),true);
+  assert.equal(reviewOnly('现在只读说明，请修改当前项目。'),true);
+  assert.equal(reviewOnly('请修改源码，整个项目只读提示。'),true);
+  assert.equal(reviewOnly('请修改当前项目，保持只读提示。'),true);
+  assert.equal(reviewOnly('请只读检查当前项目，不要修改文件。'),true);
+  assert.equal(reviewOnly('请查看 Antigravity 只读与可写提示，先出方案给我看看。'),true);
+
+  const dispatches=[];
+  const {engine}=await fixture(t,async({role,schema})=>{
+    dispatches.push({roleId:role.id,access:role.access,kind:schema?.properties.tasks?'plan':schema?.properties.verdict?'review':'work'});
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'开始执行',tasks:[
+      {key:'dev',role:'developer',goal:'修改源码并补充回归',after:[]},
+      {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+    ]})};
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'核对通过',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  for(const text of [firstPrompt,secondPrompt]) {
+    const ids=await engine.send({text});
+    const {run}=engine.resolve(ids);
+    await until(()=>run.state==='completed');
+    assert.equal(run.reviewOnly,false);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write');
+    assert.equal(run.steps.find(step=>step.roleId==='reviewer').access,'read');
+  }
+
+  for(const text of [conflictRound,conflictThis,conflictWholeTask,conflictGlobal]) {
+    const readOnlyIds=await engine.send({text});
+    const {run:readOnlyRun}=engine.resolve(readOnlyIds);
+    await until(()=>readOnlyRun.state==='completed');
+    assert.equal(readOnlyRun.reviewOnly,true);
+    assert.equal(readOnlyRun.steps.find(step=>step.roleId==='developer').access,'read');
+    assert.equal(readOnlyRun.steps.find(step=>step.roleId==='reviewer').access,'read');
+  }
+
+  const singleIds=await engine.send({text:'请 @开发工程师 仅查看 Antigravity 只读与可写提示，不改文件。'});
+  const {run:singleRun}=engine.resolve(singleIds);
+  await until(()=>singleRun.state==='completed');
+  assert.equal(singleRun.reviewOnly,true);
+  assert.equal(singleRun.steps.find(step=>step.roleId==='developer').access,'read');
+  assert.equal(singleRun.steps.some(step=>step.roleId==='reviewer'),false);
+
+  assert.deepEqual(dispatches.slice(0,4),[
+    {roleId:'manager',access:'read',kind:'plan'},
+    {roleId:'developer',access:'write',kind:'work'},
+    {roleId:'reviewer',access:'read',kind:'review'},
+    {roleId:'manager',access:'read',kind:'work'},
+  ]);
+  assert.equal(dispatches.at(-2).access,'read');
+  assert.equal(dispatches.at(-1).access,'read');
 });
 

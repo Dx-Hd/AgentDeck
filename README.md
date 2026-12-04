@@ -15,6 +15,8 @@ npm start
 在 Windows 上从 AgentDeck 打开本项目的一轮任务，在右侧「验证」选择 `test:windows-ui` 并运行，同一轮会保存验证结果。
 也可以在仓库根目录运行 `npm run test:windows-ui`。
 
+多屏测试时，可将 `AGENTDECK_UI_TEST_DISPLAY_ID` 设为目标 Electron 显示器 ID，并将 `AGENTDECK_UI_TEST_PRESERVE_FOCUS` 设为 `1`，使测试窗口位于该屏且不激活。目标屏不可用时测试会失败；不设置时沿用原行为。不激活模式不验证系统前台焦点；需要验证原生焦点时，可另设 `AGENTDECK_UI_TEST_NATIVE_FOCUS=1`，此时测试可能切换当前焦点。
+
 运行 npm run package:win 可构建便携版，默认输出到 release/Windows。
 
 - [Windows 使用与开发说明](desktop/README.md)

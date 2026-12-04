@@ -6,6 +6,20 @@ import path from 'node:path';
 
 const desktop = path.resolve(import.meta.dirname, '..');
 const repository = path.dirname(desktop);
+const displayPreload = path.join(desktop, 'tests', 'fixtures', 'windows-ui-display.cjs');
+
+export function buildDisplayTestEnv(baseEnv, preloadPath = displayPreload) {
+  const hasDisplay = typeof baseEnv.AGENTDECK_UI_TEST_DISPLAY_ID === 'string' && baseEnv.AGENTDECK_UI_TEST_DISPLAY_ID.trim() !== '';
+  const preserveFocus = baseEnv.AGENTDECK_UI_TEST_PRESERVE_FOCUS === '1' && baseEnv.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
+  if (!hasDisplay && !preserveFocus) return { ...baseEnv };
+  const normalized = String(preloadPath).replaceAll('\\', '/');
+  const requireFlag = `--require "${normalized}"`;
+  const existing = typeof baseEnv.NODE_OPTIONS === 'string' ? baseEnv.NODE_OPTIONS.trim() : '';
+  return {
+    ...baseEnv,
+    NODE_OPTIONS: existing ? `${existing} ${requireFlag}` : requireFlag,
+  };
+}
 const stagedEntries = ['core', 'preload.cjs', 'extensions', 'sample', 'cli-examples', 'CLI-ADAPTERS.md', 'scripts/agentdeck.ico'];
 const fingerprintInputs = [
   'package.json', 'package-lock.json',
@@ -91,7 +105,12 @@ async function main() {
 
   const temp = await realpath(os.tmpdir());
   const scratch = await mkdtemp(path.join(temp, 'agentdeck-windows-ui-'));
-  const env = { ...process.env, TEMP: scratch, TMP: scratch, ELECTRON_OVERRIDE_DIST_PATH: dist };
+  const env = buildDisplayTestEnv({ ...process.env, TEMP: scratch, TMP: scratch, ELECTRON_OVERRIDE_DIST_PATH: dist });
+  const inactive = env.AGENTDECK_UI_TEST_PRESERVE_FOCUS === '1' && env.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
+  if (env.AGENTDECK_UI_TEST_DISPLAY_ID || inactive) {
+    console.log('[Windows UI] ' + (env.AGENTDECK_UI_TEST_DISPLAY_ID ? '测试显示器 ' + env.AGENTDECK_UI_TEST_DISPLAY_ID : '默认显示器') +
+      (inactive ? ' · 不激活模式（不验证系统前台焦点）' : ' · 原生焦点模式'));
+  }
   const options = { cwd: repository, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true, timeout: 90_000 };
   try {
     const bundle = path.join(scratch, 'app');
@@ -156,5 +175,7 @@ async function run() {
   ].join('\n'));
 }
 
-if (process.argv[2] === '--fingerprint') console.log(await sourceFingerprint());
-else await run();
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+  if (process.argv[2] === '--fingerprint') console.log(await sourceFingerprint());
+  else await run();
+}
