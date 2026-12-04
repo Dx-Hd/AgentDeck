@@ -307,7 +307,7 @@ class Engine {
     const disabled=this.store.projectRoles(thread.project).find(role=>role.enabled===false && named.includes(role.id));
     if(disabled) throw new Error(`职位「${disabled.name}」已停用，请先启用或选择其他职位。`);
     const roles=this.store.rolesForRun(modelOverrides,thread.project);
-    const ordered=developThenReview===true && named.includes('developer') && named.includes('reviewer');
+    const ordered=developThenReview===true && named.includes('developer') && named.some(id=>P.isReviewRole(roles.find(role=>role.id===id)));
     return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered);
   }
   automationReceipt(source) {
@@ -1220,7 +1220,7 @@ class Engine {
     for(const task of tasks) {
       const role=run.roles.find(r=>r.id===task.role);
       const deps=task.after.map(key=>items.get(key).id);
-      const kind=role.id==='reviewer' && !run.reviewOnly && [...items.values()].some(s=>s.access==='write')?'review':'work';
+      const kind=P.isReviewRole(role) && !run.reviewOnly && [...items.values()].some(s=>s.access==='write')?'review':'work';
       if(kind==='review') for(const item of items.values()) if(item.access==='write' && !deps.includes(item.id)) deps.push(item.id);
       const work=createStep(role,kind,task.goal,deps.length?deps:[step.id],run.reviewOnly);
       items.set(task.key,work);run.steps.push(work);

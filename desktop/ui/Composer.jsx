@@ -8,6 +8,13 @@ const developThenReview={id:'develop-then-review',label:'开发后审查'};
 export const developThenReviewLine='分工顺序：开发完成后再审查。';
 export const hasDevelopThenReviewLine=text=>text.split('\n').some(line=>line.trim()===developThenReviewLine);
 
+const reviewRoleNames=new Set(['审查员','审查角色','审查同事','验收员','验收角色','验收同事','质检员','质检角色','质检同事','reviewer']);
+export function isReviewRole(role) {
+  if(!role || typeof role!=='object') return false;
+  if(role.id==='reviewer') return true;
+  return reviewRoleNames.has(String(role.name || '').trim().toLowerCase());
+}
+
 function mentionAt(text,caret) {
   const slice=text.slice(0, caret);
   const at=Math.max(slice.lastIndexOf('@'),slice.lastIndexOf('＠'));
@@ -39,10 +46,29 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const query=mention?.query.toLocaleLowerCase();
   const choices=mention ? roles.filter(role=>role.name.toLocaleLowerCase().includes(query))
     .map(role=>({id:role.id,label:role.name,role})) : [];
-  const members=['developer','reviewer'].map(id=>roles.find(role=>role.id===id));
-  if(project && mention && developThenReview.label.includes(query) && members.every(role=>
-    role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available))) {
-    choices.push(developThenReview);
+  const isToolAvailable=role=>Boolean(role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available));
+  const developerRole=roles.find(role=>role.id==='developer');
+  const availableReviewers=roles.filter(role=>isReviewRole(role) && isToolAvailable(role));
+  const draftMentionIds=mention?draftContext(text.slice(0,mention.start)+text.slice(caret),mentionRoles).ids:new Set();
+  const mentionedAllReviewers=(mentionRoles || roles).filter(role=>isReviewRole(role) && draftMentionIds.has(role.id));
+  const unavailableMentionedReviewers=mentionedAllReviewers.filter(role=>{
+    const teamRole=roles.find(item=>item.id===role.id);
+    return !teamRole || !isToolAvailable(teamRole);
+  });
+  const mentionedReviewers=availableReviewers.filter(role=>draftMentionIds.has(role.id));
+  const builtInReviewer=availableReviewers.find(role=>role.id==='reviewer');
+  const selectedReviewers=unavailableMentionedReviewers.length?[]
+    :mentionedReviewers.length?mentionedReviewers
+    :availableReviewers.length===1?availableReviewers
+    :builtInReviewer?[builtInReviewer]
+    :[];
+  const ambiguousReviewers=!unavailableMentionedReviewers.length && !mentionedReviewers.length && availableReviewers.length>1 && !builtInReviewer;
+  const members=selectedReviewers.length && developerRole?[developerRole,...selectedReviewers]:[];
+  if(project && mention && developThenReview.label.includes(query) && isToolAvailable(developerRole) &&
+      (availableReviewers.length || unavailableMentionedReviewers.length)) {
+    if(unavailableMentionedReviewers.length) choices.push({...developThenReview,disabled:true,hint:'所选审查职位不可用'});
+    else if(ambiguousReviewers) choices.push({...developThenReview,disabled:true,hint:'请先 @ 点名审查职位'});
+    else choices.push({...developThenReview,members});
   }
   const showMenu=Boolean(focused && mention && dismissed!==anchor && choices.length);
   useVisibleCatalogs(catalogs,showMenu?choices.filter(choice=>choice.role).map(choice=>roleProfile(choice.role,overrides).provider):[]);
@@ -102,14 +128,15 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     edit(text.slice(0,from)+value+text.slice(to),from+value.length);
   }
   function pick(choice) {
-    if(!mention) return;
+    if(!mention || choice.disabled) return;
     if(choice.role) {
       replace(mention.start,caret,'@'+choice.role.name+' ');
       return;
     }
+    const targetMembers=choice.members || members;
     const before=text.slice(0,mention.start), after=text.slice(caret);
     const {ids}=draftContext(before+after,mentionRoles);
-    const missing=members.filter(role=>!ids.has(role.id));
+    const missing=targetMembers.filter(role=>!ids.has(role.id));
     const names=missing.map(role=>'@'+role.name).join(' ');
     const prefix=names && before && !/\s$/.test(before)?' ':'';
     const insertion=names?prefix+names+(/^\s/.test(after)?'':' '):'';
@@ -145,7 +172,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       }
       if ((e.key==='Tab' || e.key==='Enter') && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        pick(choices[index]);
+        if(!choices[index]?.disabled) pick(choices[index]);
         return;
       }
       if (e.key==='Escape') { e.preventDefault(); setDismissed(anchor); return; }
@@ -163,10 +190,10 @@ export default function Composer({text, setText, roles, project, activeRun, pend
         {choices.map((choice,i)=>{
           const profile=choice.role && roleProfile(choice.role,overrides);
           const model=profile && modelName(catalogs.entries[profile.provider],profile.model);
-          return <button key={choice.id} id={'mention-item-'+i} role="option" type="button" tabIndex={-1} aria-selected={i===index} className={i===index?'picked':''} data-testid={'mention-'+choice.id} onMouseDown={e=>e.preventDefault()} onMouseEnter={()=>setSelected(i)} onClick={()=>pick(choice)}>
+          return <button key={choice.id} id={'mention-item-'+i} role="option" type="button" tabIndex={-1} aria-selected={i===index} aria-disabled={choice.disabled || undefined} disabled={Boolean(choice.disabled)} className={i===index?'picked':''} data-testid={'mention-'+choice.id} onMouseDown={e=>e.preventDefault()} onMouseEnter={()=>setSelected(i)} onClick={()=>pick(choice)}>
             {choice.role?<Avatar role={choice.role} small/>:<Icon name="route" size={16}/>}<strong>{choice.label}</strong>
             {profile?<><span className="mention-model" title={model}>{model}</span><span className="mention-tool">· {providerName(profile.provider)}</span></>
-              :<span className="mention-model">{members.map(role=>role.name).join(' → ')}</span>}
+              :<span className="mention-model">{choice.hint || (choice.members || members).map(role=>role.name).join(' → ')}</span>}
           </button>;
         })}
       </div>}

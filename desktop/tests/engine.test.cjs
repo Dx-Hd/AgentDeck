@@ -1930,6 +1930,7 @@ test('a renamed built-in reviewer cannot leave a custom named reviewer writable'
       {key:'dev',role:'developer',goal:'修改项目',after:[]},
       {key:'audit',role:custom.id,goal:'审查项目',after:['dev']},
     ]})};
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已完成审查',checks:[]})};
     return {text:'已完成'};
   });
   store.updateRole({id:'reviewer',name:'质量复核',access:'write'});
@@ -2159,7 +2160,7 @@ test('diagnostic and investigation phrasing restricts developer/all-role dispatc
         {key:'rev',role:'reviewer',goal:'独立审阅',after:['dev']},
       ]})};
     }
-    if(role.id==='reviewer' && schema?.properties.verdict) {
+    if(schema?.properties.verdict) {
       return {text:JSON.stringify({verdict:'pass',summary:'审阅通过',checks:[]})};
     }
     return {text:'已完成'};
@@ -2362,6 +2363,7 @@ test('advisory, explanation and reply-only tasks restrict developer/all-role dis
       if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'仅提供建议',checks:[]})};
       return {text:'已给出建议'};
     }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'仅提供建议',checks:[]})};
     return {text:'已完成'};
   });
 
@@ -2456,5 +2458,230 @@ test('advisory, explanation and reply-only tasks restrict developer/all-role dis
   assert.equal(store.roles.find(role=>role.id==='developer').access,'write');
   assert.equal(store.roles.find(role=>role.id===customReviewer.id).access,'write');
   assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
+});
+
+test('custom review roles receive pre-review test receipts and structured verdicts without misclassifying ordinary read roles or no-write tasks',async t=>{
+  let planTasks=[];
+  let devWrites=0;
+  let handoffIds;
+  let handoffActive=false;
+  const stepObservations=[];
+  const {dir,store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按方案分工',tasks:planTasks})};
+    }
+    if(handoffActive && role.id==='developer' && schema) {
+      devWrites++;
+      const currentRun=engine.resolve(handoffIds).run;
+      const devWork=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='work' && s.state==='running');
+      if(devWork) {
+        return {text:JSON.stringify({
+          protocol:'agentdeck.handoff.v1',
+          stepId:devWork.id,
+          action:'review',
+          targetRoleId:customReviewer.id,
+          goal:'请独立审查刚才的改动',
+          reply:'已写入代码，交由自定义审查员验收',
+        })};
+      }
+      const devContinue=currentRun.steps.find(s=>s.roleId==='developer' && s.kind==='continue' && s.state==='running');
+      return {text:JSON.stringify({
+        protocol:'agentdeck.handoff.v1',
+        stepId:devContinue.id,
+        action:'complete',
+        targetRoleId:'',
+        goal:'',
+        reply:'已结合审查结论交付',
+      })};
+    }
+    stepObservations.push({
+      roleId:role.id,
+      roleName:role.name,
+      access:role.access,
+      hasReviewSchema:Boolean(schema?.properties?.verdict),
+      prompt,
+    });
+    if(role.access==='write') {
+      devWrites++;
+      return {text:'开发已完成写入'};
+    }
+    if(schema?.properties?.verdict) {
+      if(prompt.includes('失败 · 退出码 1')) {
+        return {text:JSON.stringify({verdict:'unverified',summary:'收到真实失败回执，待修复后复核',checks:['工作台测试失败退出码 1']})};
+      }
+      return {text:JSON.stringify({verdict:'pass',summary:'结构化审查通过',checks:['测试与改动核对一致']})};
+    }
+    return {text:'普通只读查看完成'};
+  });
+
+  await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'check.cjs'),`
+    const fs=require('node:fs');
+    fs.appendFileSync('runs.txt','1');
+    process.exitCode=fs.existsSync('pass.ok')?0:1;
+  `);
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:dir});
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+
+  // 把内置 reviewer 改名为「质量复核」，新建自定义「审查员」及模糊角色「外部顾问」
+  store.updateRole({id:'reviewer',name:'质量复核',access:'read'});
+  const customReviewer=store.createRole({name:'审查员',provider:'codex',access:'read',prompt:'按标准审查'});
+  const ambiguousReader=store.createRole({name:'外部顾问',provider:'codex',access:'read',prompt:'提供参考意见'});
+  const savedRolesBefore=structuredClone(store.roles);
+
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(r=>r.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+
+  // 1. 复现核心场景：自定义「审查员」接收真实失败回执并产出结构化结论，手动重试后重跑测试通过且不重复开发
+  planTasks=[
+    {key:'dev',role:'developer',goal:'修改源码',after:[]},
+    {key:'rev',role:customReviewer.id,goal:'核对改动',after:['dev']},
+  ];
+  const text1='@开发工程师 @审查员 请修改当前项目，审查员只读核对。';
+  const ids1=await engine.send({text:text1});
+  const run1=engine.resolve(ids1).run;
+  await until(()=>run1.state==='failed' && !engine.active.has(run1.id));
+  assert.equal(run1.prompt,text1);
+  assert.equal(devWrites,1);
+  assert.equal(run1.verifications.length,1);
+  assert.equal(run1.verifications[0].state,'failed');
+  assert.equal(run1.verifications[0].exitCode,1);
+  const customStep1=run1.steps.find(step=>step.roleId===customReviewer.id);
+  assert.equal(customStep1.kind,'review');
+  assert.equal(customStep1.access,'read');
+  assert.equal(customStep1.verdict,'unverified');
+  assert.equal(customStep1.preReviewVerificationId,run1.verifications[0].id);
+  const obs1=stepObservations.at(-1);
+  assert.equal(obs1.hasReviewSchema,true);
+  assert.match(obs1.prompt,/工作台审查前测试 · npm:test · 失败 · 退出码 1/);
+
+  await fs.writeFile(path.join(dir,'pass.ok'),'1');
+  engine.retry({threadId:ids1.threadId,runId:ids1.runId,stepId:customStep1.id});
+  await until(()=>run1.state==='completed' && !engine.active.has(run1.id));
+  assert.equal(devWrites,1);
+  assert.equal(run1.verifications.length,2);
+  assert.equal(run1.verifications[0].state,'failed');
+  assert.equal(run1.verifications[1].state,'passed');
+  assert.equal(customStep1.verdict,'pass');
+  assert.equal(customStep1.preReviewVerificationId,run1.verifications[1].id);
+  assert.equal(customStep1.attemptHistory[0].preReviewVerificationId,run1.verifications[0].id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,2);
+
+  // 2. handoff action:'review' 委派给自定义「审查员」：触发审查前测试、传回执并结构化验收
+  handoffActive=true;
+  planTasks=[{key:'dev',role:'developer',goal:'完成修改后委派审查',after:[]}];
+  handoffIds=await engine.send({text:'请修改当前项目并由同事验收。'});
+  const runHandoff=engine.resolve(handoffIds).run;
+  await until(()=>runHandoff.state==='completed' && !engine.active.has(runHandoff.id));
+  handoffActive=false;
+  const handoffRev=runHandoff.steps.find(step=>step.roleId===customReviewer.id);
+  assert.equal(handoffRev.kind,'review');
+  assert.equal(handoffRev.access,'read');
+  assert.equal(handoffRev.verdict,'pass');
+  assert.equal(handoffRev.preReviewVerificationId,runHandoff.verifications[0].id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,3);
+
+  // 3. 内置 reviewer 改名为「质量复核」后作为审查被分派，仍正常触发审查前测试与结构化验收
+  planTasks=[
+    {key:'dev',role:'developer',goal:'修改功能',after:[]},
+    {key:'rev',role:'reviewer',goal:'复核质量',after:['dev']},
+  ];
+  const idsRenamed=await engine.send({text:'请 @开发工程师 修改项目，由 @质量复核 复核。'});
+  const runRenamed=engine.resolve(idsRenamed).run;
+  await until(()=>runRenamed.state==='completed' && !engine.active.has(runRenamed.id));
+  const renamedStep=runRenamed.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(renamedStep.kind,'review');
+  assert.equal(renamedStep.access,'read');
+  assert.equal(renamedStep.verdict,'pass');
+  assert.equal(renamedStep.preReviewVerificationId,runRenamed.verifications[0].id);
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,4);
+
+  // 4. 防误判对照：普通 read 职位(designer)、模糊名称角色(外部顾问)、无写入纯查看任务均不标为 review 且不触发测试
+  for(const [tasks,text] of [
+    [[{key:'dev',role:'developer',goal:'修改',after:[]},{key:'des',role:'designer',goal:'核对交互',after:['dev']}],'请 @开发工程师 修改项目，@交互设计师 核对。'],
+    [[{key:'dev',role:'developer',goal:'修改',after:[]},{key:'adv',role:ambiguousReader.id,goal:'给出意见',after:['dev']}],'请 @开发工程师 修改项目，@外部顾问 查看。'],
+    [[{key:'rev',role:customReviewer.id,goal:'只读查看现状',after:[]}],'请 @审查员 只读查看当前项目。'],
+  ]) {
+    const obsBefore=stepObservations.length;
+    const runsBefore=(await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length;
+    planTasks=tasks;
+    const idsCtrl=await engine.send({text});
+    const runCtrl=engine.resolve(idsCtrl).run;
+    await until(()=>runCtrl.state==='completed' && !engine.active.has(runCtrl.id));
+    assert.equal(runCtrl.verifications,undefined,text);
+    assert.ok(runCtrl.steps.every(step=>step.kind!=='review'),text);
+    assert.ok(stepObservations.slice(obsBefore).every(item=>!item.hasReviewSchema),text);
+    assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,runsBefore,text);
+  }
+
+  // 5. 未配置审查前测试时，自定义「审查员」在开发写入后仍作为结构化 review 步骤并产出结论
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(r=>r.id)});
+  planTasks=[
+    {key:'dev',role:'developer',goal:'修改实现',after:[]},
+    {key:'rev',role:customReviewer.id,goal:'结构化核对',after:['dev']},
+  ];
+  const idsNoTest=await engine.send({text:'@开发工程师 @审查员 请更新实现并核对。'});
+  const runNoTest=engine.resolve(idsNoTest).run;
+  await until(()=>runNoTest.state==='completed' && !engine.active.has(runNoTest.id));
+  const stepNoTest=runNoTest.steps.find(step=>step.roleId===customReviewer.id);
+  assert.equal(runNoTest.verifications,undefined);
+  assert.equal(stepNoTest.kind,'review');
+  assert.equal(stepNoTest.access,'read');
+  assert.equal(stepNoTest.verdict,'pass');
+
+  assert.deepEqual(store.roles,savedRolesBefore);
+
+  // 6. 原配置 write 的内置 reviewer 与自定义「审查员」在无额外只读限定句时仍为 review/read 并接收真实测试回执；developThenReview 对自定义审查自动排序；普通可写角色不误判
+  store.updateRole({id:'reviewer',access:'write'});
+  store.updateRole({id:customReviewer.id,access:'write'});
+  const ordinaryWriter=store.createRole({name:'后端工程师',provider:'codex',access:'write',prompt:'协助编写后端接口'});
+  await engine.saveProjectTeam(dir,{roleIds:store.roles.map(r=>r.id),autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+
+  for(const [roleId,text,expectedCount] of [
+    ['reviewer','@开发工程师 @质量复核 请更新功能并核对。',5],
+    [customReviewer.id,'@开发工程师 @审查员 请更新功能并核对。',6],
+  ]) {
+    planTasks=[
+      {key:'dev',role:'developer',goal:'编写改动',after:[]},
+      {key:'rev',role:roleId,goal:'核对改动',after:[]},
+    ];
+    const obsBefore=stepObservations.length;
+    const idsWriteRev=await engine.send({text,developThenReview:true});
+    const runWriteRev=engine.resolve(idsWriteRev).run;
+    await until(()=>runWriteRev.state==='completed' && !engine.active.has(runWriteRev.id));
+    assert.equal(runWriteRev.developThenReview,true,text);
+    assert.equal(runWriteRev.verifications.length,1,text);
+    const devStep=runWriteRev.steps.find(step=>step.roleId==='developer');
+    const revStep=runWriteRev.steps.find(step=>step.roleId===roleId);
+    assert.ok(revStep.dependsOn.includes(devStep.id),text);
+    assert.equal(revStep.kind,'review',text);
+    assert.equal(revStep.access,'read',text);
+    assert.equal(revStep.verdict,'pass',text);
+    assert.equal(revStep.preReviewVerificationId,runWriteRev.verifications[0].id,text);
+    const revObs=stepObservations.slice(obsBefore).find(item=>item.roleId===roleId);
+    assert.equal(revObs.access,'read',text);
+    assert.equal(revObs.hasReviewSchema,true,text);
+    assert.match(revObs.prompt,/工作台审查前测试 · npm:test · 通过 · 退出码 0/,text);
+    assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,expectedCount,text);
+  }
+
+  // 普通可写自定义职位不被误判为结构化审查，保持 kind='work' 与 access='write'
+  planTasks=[
+    {key:'dev',role:'developer',goal:'前端修改',after:[]},
+    {key:'be',role:ordinaryWriter.id,goal:'补充后端逻辑',after:['dev']},
+  ];
+  const obsBeforeWriter=stepObservations.length;
+  const idsWriter=await engine.send({text:'请 @开发工程师 和 @后端工程师 协作完成改造。'});
+  const runWriter=engine.resolve(idsWriter).run;
+  await until(()=>runWriter.state==='completed' && !engine.active.has(runWriter.id));
+  const beStep=runWriter.steps.find(step=>step.roleId===ordinaryWriter.id);
+  assert.equal(runWriter.verifications,undefined);
+  assert.equal(beStep.kind,'work');
+  assert.equal(beStep.access,'write');
+  assert.ok(stepObservations.slice(obsBeforeWriter).every(item=>!item.hasReviewSchema));
+  assert.equal((await fs.readFile(path.join(dir,'runs.txt'),'utf8')).length,6);
+  assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
+  assert.equal(store.roles.find(role=>role.id===customReviewer.id).access,'write');
 });
 

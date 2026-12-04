@@ -237,6 +237,14 @@ function jsonReply(text) {
   catch { throw new Error('工具返回的结构化结果无法读取，可以重试此步骤。'); }
 }
 
+const reviewRoleNames=new Set(['审查员','审查角色','审查同事','验收员','验收角色','验收同事','质检员','质检角色','质检同事','reviewer']);
+
+function isReviewRole(role) {
+  if(!role || typeof role!=='object') return false;
+  if(role.id==='reviewer') return true;
+  return reviewRoleNames.has(String(role.name || '').trim().toLowerCase());
+}
+
 function validatePlan(value,roles,requested,developThenReview=false) {
   if (!value || typeof value.reply!=='string' || !Array.isArray(value.tasks) || value.tasks.length>8) throw new Error('项目经理需要返回答复和最多 8 个子任务。');
   const allowed=new Set(roles.filter(r=>r.id!=='manager' && r.enabled!==false).map(r=>r.id));
@@ -249,7 +257,8 @@ function validatePlan(value,roles,requested,developThenReview=false) {
   if (requested.length && (requested.some(id=>!tasks.some(t=>t.role===id)) || tasks.some(t=>!requested.includes(t.role)))) throw new Error('项目经理的分工和你点名的职位不一致。');
   if(developThenReview) {
     const development=tasks.filter(task=>task.role==='developer').map(task=>task.key);
-    for(const task of tasks) if(task.role==='reviewer') task.after=[...new Set([...task.after,...development])];
+    const reviewIds=new Set(roles.filter(isReviewRole).map(role=>role.id));
+    for(const task of tasks) if(reviewIds.has(task.role)) task.after=[...new Set([...task.after,...development])];
   }
   const ordered=[], done=new Set();
   while(ordered.length<tasks.length) {
@@ -527,5 +536,5 @@ function runPermissionPolicy(text,{allowContentPreservation=true}={}) {
   return evaluateReviewOnly(text,{allowContentPreservation});
 }
 
-module.exports={mentions,reviewOnly,runPermissionPolicy,noDelegation,planSchema,reviewSchema,jsonReply,validatePlan,plannerPrompt,workerPrompt,upstream,ordinaryProjectRun,bounded};
+module.exports={mentions,reviewOnly,runPermissionPolicy,isReviewRole,noDelegation,planSchema,reviewSchema,jsonReply,validatePlan,plannerPrompt,workerPrompt,upstream,ordinaryProjectRun,bounded};
 

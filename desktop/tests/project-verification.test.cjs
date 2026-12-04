@@ -402,3 +402,42 @@ test('runPreReviewTest reruns when retried review already used prior receipt, sa
   assert.notEqual(r6.id,r5a.id);
   assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,6);
 });
+
+test('runPreReviewTest treats custom review steps (kind=review, access=read) identically to built-in reviewer while ignoring non-review read roles',async t=>{
+  const temp=await fs.realpath(os.tmpdir());
+  const folder=await fs.realpath(await fs.mkdtemp(path.join(temp,'ad-custom-prereview-')));
+  await fs.writeFile(path.join(folder,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(folder,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(folder,'check.cjs'),"require('node:fs').appendFileSync('count.txt','1');");
+  const commands=new ProjectCommands({testTimeoutMs:25000});
+  const customReview={id:'rev-custom',roleId:'role_custom_reviewer',kind:'review',access:'read',state:'queued',attempt:1};
+  const plainReader={id:'read-plain',roleId:'role_plain_reader',kind:'work',access:'read',state:'queued',attempt:2,attemptHistory:[{attempt:1,state:'completed',startedAt:999}]};
+  const run={id:'run',autoReviewTest:'npm:test',autoReviewTiming:'before-review',steps:[
+    {id:'write',access:'write',state:'completed',startedAt:100,finishedAt:200},
+    customReview,
+    plainReader,
+  ]};
+  const thread={id:'chat',project:folder,runs:[run]};
+  const engine={resolve:()=>({thread,run}),store:{threads:new Map([[thread.id,thread]])},save(){},onChange(){}};
+  const work=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:folder});
+  t.after(async()=>{
+    await work.close();
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:4,retryDelay:40});
+  });
+
+  const r1=await work.runPreReviewTest(thread,run,undefined,[customReview]);
+  assert.equal(r1.state,'passed');
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,1);
+
+  // 普通非审查 read 职位不被当成重试审查
+  const rSame=await work.runPreReviewTest(thread,run,undefined,[plainReader]);
+  assert.equal(rSame.id,r1.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,1);
+
+  // 自定义审查步骤手动重试时重新运行测试
+  customReview.attempt=2;
+  customReview.attemptHistory=[{attempt:1,state:'failed',startedAt:r1.finishedAt+1,preReviewVerificationId:r1.id}];
+  const r2=await work.runPreReviewTest(thread,run,undefined,[customReview]);
+  assert.notEqual(r2.id,r1.id);
+  assert.equal((await fs.readFile(path.join(folder,'count.txt'),'utf8')).length,2);
+});

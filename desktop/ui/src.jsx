@@ -5,7 +5,7 @@ import {filterHistory, historyBlocks, historyTime, pageHistory, visibleHistory} 
 import {WorkspaceHistory} from './workspace-history.mjs';
 import {storageRead,storageWrite} from './preferences.mjs';
 import {projectTeamKey,projectRolesFor} from '../core/project-team.cjs';
-import Composer, {hasDevelopThenReviewLine} from './Composer.jsx';
+import Composer, {hasDevelopThenReviewLine, isReviewRole} from './Composer.jsx';
 import {Inspector, StarterActions, Transcript} from './Conversation.jsx';
 import {ProjectPanel} from './ProjectPanel.jsx';
 import EnvironmentPanel from './EnvironmentPanel.jsx';
@@ -364,7 +364,7 @@ function App() {
     updateDraft(old=>{
       const context=draftContext(value,enabledRoles);
       const developThenReview=(ordered || old.developThenReview) && hasDevelopThenReviewLine(value) &&
-        context.ids.has('developer') && context.ids.has('reviewer');
+        context.ids.has('developer') && enabledRoles.some(role=>isReviewRole(role) && context.ids.has(role.id));
       const keepFocus=ordered || old.focus && draftContext(old.text,enabledRoles).key===context.key;
       return {...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:keepFocus?old.focus:'',developThenReview:Boolean(developThenReview)};
     });

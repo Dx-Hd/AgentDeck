@@ -28,7 +28,7 @@ try {
 } finally {seed.close();}
 
 let reviewConnected=true, useFallback=false;
-let preReviewMarker='';
+let preReviewMarker='', activeReviewRoleId='reviewer';
 const plans=[], calls=[], reviewPrompts=[];
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
@@ -50,7 +50,7 @@ providers.createProviders=(...args)=>({...createProviders(...args),
       plans.push(prompt);
       // Intentionally return the reviewer first, without any dependency.
       return {text:JSON.stringify({reply:'已分工',tasks:[
-        {key:'check',role:'reviewer',goal:'审查交付',after:[]},
+        {key:'check',role:activeReviewRoleId,goal:'审查交付',after:[]},
         {key:'edit',role:'developer',goal:'处理交付',after:[]},
       ]})};
     }
@@ -316,6 +316,127 @@ async function verify() {
   }
   assert.equal(fs.readFileSync(ledger,'utf8'),'0\n1\n');
   console.log('PASS 两轮各执行一次，通过轮的同脚本必跑测试复用原回执。');
+
+  // 1. 团队只含开发 + 自定义「审查员」（无内置 reviewer）：自动匹配并补入自定义审查员，实际发送先开发后结构化审查
+  useFallback=false;
+  preReviewMarker='CUSTOM-PRE-REVIEW';
+  fs.writeFileSync(script,`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    require('node:test')('自定义审查前真实测试',()=>{
+      assert.equal(fs.readFileSync('delivery.txt','utf8'),'开发已写入\\n');
+      console.log('${preReviewMarker}');
+    });
+  `);
+  const builtInRev=(await snapshot()).roles.find(r=>r.id==='reviewer');
+  await dom(role=>window.agentDeck.saveRole({...role,name:'质量复核'}),builtInRev);
+  const customReviewer=await dom(()=>window.agentDeck.createRole({
+    name:'审查员',provider:'codex',model:'project-developer',access:'read',prompt:'按标准审查',
+  }));
+  await saveTeam({
+    roleIds:['manager','developer',customReviewer.id],
+    profiles:{developer:team.profiles.developer,[customReviewer.id]:{provider:'codex',model:'project-developer'}},
+    autoReviewTest:'node:test',autoReviewTiming:'before-review',
+  });
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft(task,0);
+  await mouse('insert-mention');
+  await waitCombo();
+  assert.equal(await read(combo,'disabled'),false);
+  assert.match(await read(combo,'textContent'),/开发工程师 → 审查员/);
+  await mouse(combo);
+  assert.equal(await text(),'@开发工程师 @审查员 '+task+'\n'+order);
+  activeReviewRoleId=customReviewer.id;
+  const customRun=await sendAndWait('仅自定义审查员团队派活完成');
+  assert.equal(customRun.state,'completed',customRun.error);
+  assert.equal(customRun.developThenReview,true);
+  const customDevStep=customRun.steps.find(step=>step.roleId==='developer');
+  const customRevStep=customRun.steps.find(step=>step.roleId===customReviewer.id);
+  assert.equal(customRevStep.kind,'review');
+  assert.equal(customRevStep.access,'read');
+  assert.ok(customRevStep.dependsOn.includes(customDevStep.id));
+  assert.ok(customRevStep.preReviewVerificationId);
+  assert.ok(reviewPrompts.some(item=>item.prompt.includes(preReviewMarker)));
+  reviewPrompts.splice(0);
+  console.log('PASS 团队只含开发+自定义审查员时快捷项可选并自动补入，实际按开发后结构化只读审查执行。');
+
+  // 2. 团队同时含改名内置 reviewer（质量复核）+ 自定义「审查员」：未点名默认内置，已点名 @审查员 时不额外加入质量复核
+  await saveTeam({
+    roleIds:['manager','developer','reviewer',customReviewer.id],
+    profiles:{...team.profiles,[customReviewer.id]:{provider:'codex',model:'project-developer'}},
+    autoReviewTest:'node:test',autoReviewTiming:'before-review',
+  });
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft('@开发后审查');
+  await waitCombo();
+  assert.match(await read(combo,'textContent'),/开发工程师 → 质量复核/);
+  await draft('`@审查员` 仅在代码片段中\n@开发后审查');
+  await waitCombo();
+  assert.match(await read(combo,'textContent'),/开发工程师 → 质量复核/,'代码片段内 @ 不应误识别为已点名');
+  await draft('@审查员 '+task+'\n@开发后审查');
+  await waitCombo();
+  assert.match(await read(combo,'textContent'),/开发工程师 → 审查员/);
+  assert.doesNotMatch(await read(combo,'textContent'),/质量复核/);
+  await mouse(combo);
+  assert.doesNotMatch(await text(),/质量复核/);
+  assert.ok((await text()).includes('@开发工程师 '));
+  const mixedRun=await sendAndWait('同时含改名内置与已点名自定义审查员派活完成');
+  assert.equal(mixedRun.state,'completed',mixedRun.error);
+  assert.equal(mixedRun.steps.some(step=>step.roleId==='reviewer'),false,'未选择的改名内置 reviewer 不得参与');
+  assert.equal(mixedRun.steps.find(step=>step.roleId===customReviewer.id).kind,'review');
+  reviewPrompts.splice(0);
+  console.log('PASS 同时含改名内置与自定义审查员时优先已点名职位，绝不额外加入未选择的内置审查职位。');
+
+  // 3. 无可用内置 reviewer 且存在多个可用自定义审查职位时，未点名设为不可选并提示先点名；点名或仅剩一个可用时恢复可选
+  const secondReviewer=await dom(()=>window.agentDeck.createRole({
+    name:'验收员',provider:'antigravity',model:'project-reviewer',access:'read',prompt:'按标准验收',
+  }));
+  await saveTeam({
+    roleIds:['manager','developer',customReviewer.id,secondReviewer.id],
+    profiles:{
+      developer:team.profiles.developer,
+      [customReviewer.id]:{provider:'codex',model:'project-developer'},
+      [secondReviewer.id]:{provider:'antigravity',model:'project-reviewer'},
+    },
+  });
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft('@开发后审查');
+  await waitCombo();
+  assert.equal(await read(combo,'disabled'),true);
+  assert.match(await read(combo,'textContent'),/请先 @ 点名审查职位/);
+  await key('Enter',13);
+  assert.equal(await text(),'@开发后审查','禁用项按 Enter 不应插入文本');
+  await draft('@验收员 @开发后审查');
+  await waitCombo();
+  assert.equal(await read(combo,'disabled'),false);
+  assert.match(await read(combo,'textContent'),/开发工程师 → 验收员/);
+
+  // 第二个审查职位工具不可用时，若未点名且仅剩一个可用自定义审查员，自动恢复可选；若明确点名不可用审查职位，禁用且不改选其他可用审查员
+  reviewConnected=false;
+  await dom(()=>window.agentDeck.refreshTools());
+  await draft('@开发后审查');
+  await wait('仅剩一个可用自定义审查员恢复可选',async()=>await read(combo,'disabled')===false);
+  assert.match(await read(combo,'textContent'),/开发工程师 → 审查员/);
+
+  // 内置质量复核（改为 codex 可用）在团队中可用，但用户已明确点名工具不可用的 @验收员 时不得静默改选质量复核
+  await saveTeam({
+    roleIds:['manager','developer','reviewer',secondReviewer.id],
+    profiles:{
+      developer:team.profiles.developer,
+      reviewer:{provider:'codex',model:'project-developer'},
+      [secondReviewer.id]:{provider:'antigravity',model:'project-reviewer'},
+    },
+  });
+  await draft('@验收员 @开发后审查');
+  await waitCombo();
+  assert.equal(await read(combo,'disabled'),true);
+  assert.match(await read(combo,'textContent'),/所选审查职位不可用/);
+  await key('Enter',13);
+  assert.equal(await text(),'@验收员 @开发后审查','点名不可用审查职位按 Enter 不应改选内置审查或插入文本');
+  console.log('PASS 无内置多自定义审查职位歧义与已点名不可用审查职位均安全禁用提示，不擅自改选其他审查员。');
+
   app.quit();
 }
 
