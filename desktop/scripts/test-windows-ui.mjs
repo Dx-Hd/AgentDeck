@@ -17,6 +17,7 @@ const suites = [
   ['smoke-tray-overview.cjs', 'ad-tray-'],
   ['smoke-recovery-pages.cjs', 'agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'],
   ['smoke-saved-review-ui.cjs', 'agentdeck-saved-review-', '--agentdeck-saved-review-reopened'],
+  ['smoke-verification-log-ui.cjs', 'agentdeck-verification-log-'],
   ['smoke-dispatch-access-ui.cjs', 'agentdeck-dispatch-access-'],
   ['smoke-composer-order-ui.cjs', 'agentdeck-composer-order-'],
   ['smoke-project-team-ui.cjs', 'agentdeck-project-team-'],

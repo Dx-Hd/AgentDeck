@@ -2,6 +2,7 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,timeText} from './components.jsx';
 import {failedTestSelection,localVerificationUrl,mergeVerifications,verificationDuration,verificationSteps} from './verification-view.mjs';
 import {Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
+import VerificationLog from './VerificationLog.jsx';
 import './verification.css';
 
 const actionNames={fill:'填写',click:'点击',assertText:'断言文字'};
@@ -71,8 +72,9 @@ function EvidenceImage({record,threadId,runId,api}) {
   </div>;
 }
 
-function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continueError,canRun,cancelling,threadId,runId,api,now,hit}) {
+function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continueError,canRun,cancelling,threadId,runId,api,now,hit,visible}) {
   const running=record.state==='running';
+  const liveLog=running && record.kind==='test' && !record.legacy;
   const elapsed=verificationDuration((record.finishedAt ?? (running?now:NaN))-record.startedAt);
   const browser=record.kind==='browser';
   const plan=record.steps || [],results=record.results || [];
@@ -112,7 +114,8 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continu
           {number===index && !['selector','value','detail'].includes(part) && origin}
         </li>;
       })}</ol>}
-      {record.log && <pre className="verify-log" data-testid={'verification-log-'+record.id} tabIndex={0} aria-label="测试日志">{key==='log'?origin:record.log}</pre>}
+      {record.log && <VerificationLog id={record.id} log={record.log} active={visible && liveLog} visible={visible}
+        origin={!liveLog && key==='log'?origin:null}/>}
       {record.hasImage && <EvidenceImage record={record} threadId={threadId} runId={runId} api={api}/>}
       {record.evidenceError && <p className="verify-note">截图记录 · {key==='evidenceError'?origin:record.evidenceError}</p>}
       {hit && !['command','url','finalUrl','error','steps','results','log','evidenceError'].includes(key) && origin}
@@ -300,7 +303,7 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
         const onContinue=api.verificationContinueReview && info?.reviewReceipts?.includes(record.id) &&
           record.reviewContinuation?.state!=='resumed'?()=>continueReview(record):undefined;
         return <RecordCard key={record.id} record={record} expanded={open} hit={hit?.recordId===record.id?hit:null} onExpand={()=>setExpanded(open?'':record.id)} onRepeat={repeat} onStop={stop} onContinue={onContinue}
-          continueError={continueError?.id===record.id?continueError.message:''} canRun={record.required?canRecheck:canRun} cancelling={cancelling===record.id} threadId={threadId} runId={runId} api={api} now={now}/>;
+          continueError={continueError?.id===record.id?continueError.message:''} canRun={record.required?canRecheck:canRun} cancelling={cancelling===record.id} threadId={threadId} runId={runId} api={api} now={now} visible={visible}/>;
       })}
     </section>
   </>;

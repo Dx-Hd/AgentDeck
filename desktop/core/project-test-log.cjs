@@ -35,4 +35,10 @@ function excerptTestLog(log) {
   return headOf(log,headLimit)+'\n… 中间输出已省略，见验证记录 …\n'+tailOf(log,headLimit);
 }
 
-module.exports={maxLog,collectTestLog,excerptTestLog};
+function testLogTruncation(log) {
+  if(log.length<maxLog-1 || log.length>maxLog) return null;
+  const headEnd=log.startsWith(omitted,headLimit)?headLimit:headLimit-1;
+  return log.startsWith(omitted,headEnd)?{headEnd,tailStart:headEnd+omitted.length}:null;
+}
+
+module.exports={maxLog,collectTestLog,excerptTestLog,testLogTruncation};
