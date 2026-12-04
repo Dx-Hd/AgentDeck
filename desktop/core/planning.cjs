@@ -137,7 +137,68 @@ function scopeLiteralTargets(text) {
   });
 }
 
+// Narrow, isolated positive matcher for standalone UI-copy assignment requests
+// without changing the general 2.5.77 permission classifier.
+function isolatedUiCopyEdit(text) {
+  const quote=/「[^」\r\n]*」|『[^』\r\n]*』|“[^”\r\n]*”|"[^"\r\n]*"|‘[^’\r\n]*’|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60/gu;
+  const withPlaceholder=String(text ?? '').replace(quote,'\uFFFC');
+  const orderLine='分工顺序：开发完成后再审查。';
+  const remaining=withPlaceholder.split(/\r?\n/).filter(line=>{
+    const trimmed=line.trim();
+    if(!trimmed || trimmed===orderLine) return false;
+    return !/^(?:[@＠][\p{L}\p{N}_-]+(?:\s+[@＠][\p{L}\p{N}_-]+)*)$/u.test(trimmed);
+  }).join('\n');
+  const clauses=[];
+  for(const {0:raw} of remaining.matchAll(/[^。！？；;，,\r\n]+([。！？；;，,\r\n]*)/gu)) {
+    const trimmed=raw.trim();
+    if(!trimmed) continue;
+    if(/[？?]/u.test(trimmed)) return null;
+    clauses.push(trimmed.replace(/[。！？；;，,]+$/u,'').trim());
+  }
+  if(!clauses.length) return null;
+  const uiCopyClause=/^(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:(?:请|让|由)\s*(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:(?:把|将)\s*)?|(?:(?:再|然后|随后|接着|并|最后)\s*)*(?:把|将)\s*)(?:(?:界面|页面|弹窗|错误|报错|空状态|按钮|默认|占位|目标|显示)\s*)?(?:提示(?:文案|语|文字|内容|信息)?|文案|标题|副标题|按钮文字|占位符|标签|字样)\s*(?:修改为|更改为|替换为|更新为|设置为|调整为|变更为|改为|改成|换成|换为|设为|写为|写成)\s*\uFFFC$/u;
+  const preCheckClause=/^(?:(?:[@＠][\p{L}\p{N}_-]+\s*)+)?(?:请\s*)?先(?:检查|查看|核对|确认)(?:当前|现有)?(?:页面|界面|代码|文案|实现|问题)?$/u;
+  let hasUiCopyEdit=false;
+  const restricted=new Set();
+  for(let i=0;i<clauses.length;i++) {
+    const clause=clauses[i];
+    if(uiCopyClause.test(clause)) {
+      if(!/(?:请|让|由|把|将)/u.test(clause)) return null;
+      hasUiCopyEdit=true;
+      continue;
+    }
+    if(!hasUiCopyEdit && preCheckClause.test(clause) && i+1<clauses.length && uiCopyClause.test(clauses[i+1])) {
+      continue;
+    }
+    if(hasUiCopyEdit) {
+      const withoutLead=clause.replace(reviewerLead,'');
+      const leadPart=clause.slice(0,clause.length-withoutLead.length);
+      if(/(?:如果|若|倘若|假如|假设|只要|只有|除非|无论|不管|即使|哪怕|不是|并非|并不|未必|可能|是否|能否|显示|提示|报错|日志|输出|原文|标题|文案|写着|写道|除|除了|非|包括|连同|连|和|与|及|以及|跟|同|、|\/)/u.test(leadPart)) return null;
+      const directed=withoutLead.match(/^(禁止|不允许|不准|不能)\s*([@＠]?(?:审查员|审查角色)|[@＠]reviewer(?![a-z0-9_]))\s*(.+)$/iu);
+      if(directed && reviewerProhibitVerb.test(directed[1]+directed[3])) {
+        restricted.add('reviewer');
+        continue;
+      }
+      const subject=reviewerSubject.exec(withoutLead);
+      if(subject) {
+        const body=withoutLead.slice(subject[0].length).trim();
+        if(body && !/^(?:[和与及跟同、/]|以及|等|以外|之外|都|均|一律|全部|一起|共同)/u.test(body)) {
+          const advisoryCompound=reviewerAdvisoryCompound.test(body);
+          if((!/[和与及跟同、/]/u.test(body.replace(/仅查看\s*[/／]\s*只读/gu,'')) || advisoryCompound)
+            && (reviewerProhibitVerb.test(body) || reviewerReadOnlyPhrase.test(body) || advisoryCompound)) {
+            restricted.add('reviewer');
+            continue;
+          }
+        }
+      }
+    }
+    return null;
+  }
+  return hasUiCopyEdit ? {reviewOnly:false,restrictedRoleIds:[...restricted]} : null;
+}
+
 function evaluateReviewOnly(text,{allowContentPreservation=true}={}) {
+  const originalText=text;
   const restricted=new Set();
   if (allowContentPreservation) {
     const scopedRole=scopeReviewerConstraints(text);
@@ -153,6 +214,8 @@ function evaluateReviewOnly(text,{allowContentPreservation=true}={}) {
   // Explicit prohibitions take precedence over an edit or a scoped review.
   if (editProhibition.test(text) || directedEditProhibition.test(text)
     || /(?:本轮|本次|这次|当前|现在|全程)\s*不(?:再)?写(?:入)?(?:任何|项目|源代码?|代码)*文件/u.test(text)) {
+    const uiCopyPolicy=allowContentPreservation?isolatedUiCopyEdit(originalText):null;
+    if(uiCopyPolicy) return uiCopyPolicy;
     return {reviewOnly:true,restrictedRoleIds:[]};
   }
   // A separate clause can limit the whole request even when another clause asks
@@ -194,6 +257,10 @@ function evaluateReviewOnly(text,{allowContentPreservation=true}={}) {
 
   const isReviewOnly=new RegExp(`(?:只读|保持查看权限|(?<!不|不要|并非|不是)(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*(?:检查|核对|查看|阅读|读取|查阅|复核|审查|检视|浏览|排查|调查|诊断|审阅|梳理|定位|核查|看(?!到|见)|读|分析|${advisoryAction})|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何|项目)*文件|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看|再决定)|\\bread.only\\b|\\bdo not (?:edit|write|modify) (?:any )?files\\b)`,'iu').test(scoped)
     || (/先(?:出|给|给出|写|做|提交|提供|提|提出|说明|解释).{0,6}(?:方案|计划|建议|意见|原因|思路|看法|方向)/u.test(scoped) && !/(?:然后|接着|随后|再).{0,12}(?:实施|开发|修改|改动|修复|改|写入|执行|做完)/u.test(scoped));
+  if(isReviewOnly && allowContentPreservation) {
+    const uiCopyPolicy=isolatedUiCopyEdit(originalText);
+    if(uiCopyPolicy) return uiCopyPolicy;
+  }
   return {reviewOnly:isReviewOnly,restrictedRoleIds:isReviewOnly?[]:[...restricted]};
 }
 

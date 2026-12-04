@@ -2749,7 +2749,7 @@ test('literal target copy mentions are treated as delivery data consistently acr
   }
   // Preserve 2.5.76's conservative policy for wording outside the existing edit classifier.
   assert.equal(reviewOnly('请修改项目，文案为“只读”。'),true);
-  assert.equal(reviewOnly('@开发工程师 请将界面提示文案改为“只读提示”。'),true);
+  assert.equal(reviewOnly('@开发工程师 请将界面提示文案改为“只读提示”。'),false);
 
   const realRoleRef='参与审查的职位名称设置为“@审查员”，由它负责核对。';
   assert.deepEqual(mentions(realRoleRef,roles),['reviewer']);
@@ -2772,8 +2772,8 @@ test('literal target copy mentions are treated as delivery data consistently acr
   const runUiCopy=engine.resolve(idsUiCopy).run;
   await until(()=>runUiCopy.state==='completed' && !engine.active.has(runUiCopy.id));
   assert.equal(runUiCopy.prompt,promptUiCopy);
-  assert.equal(runUiCopy.reviewOnly,true);
-  assert.deepEqual(runUiCopy.steps.map(step=>[step.roleId,step.access]),[['developer','read']]);
+  assert.equal(runUiCopy.reviewOnly,false);
+  assert.deepEqual(runUiCopy.steps.map(step=>[step.roleId,step.access]),[['developer','write']]);
 
   const promptRoleRef='参与审查的职位名称设置为“@审查员”，由它负责核对。';
   const idsRoleRef=await engine.send({text:promptRoleRef});
@@ -2816,5 +2816,153 @@ test('literal target copy mentions are treated as delivery data consistently acr
   assert.equal(runQuoted.steps[0].roleId,'reviewer');
 
   await assert.rejects(()=>engine.send({text:'@不存在 请验收'}),/没有找到 @不存在/);
+});
+
+test('explicit UI copy assignment requests with permission terms grant write while keeping permission rules conservative',async t=>{
+  const dispatched=[];
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      return {text:JSON.stringify({reply:'按分工执行',tasks:[
+        {key:'dev',role:'developer',goal:'处理文案',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+      ]})};
+    }
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已完成'};
+  });
+
+  // 1. 明确界面输出文案赋值实施请求（无修改/更新字样、含权限词、中英文引号、先检查后实施）应按授权写入
+  for(const text of [
+    '@开发工程师 请将界面提示文案改为“只读提示”。',
+    '请把标题改为“只读”。',
+    '请把按钮文字改成“只读状态”。',
+    '请把提示语替换为「只读」。',
+    "请把占位符设为'只读'。",
+    '@开发工程师 请先检查当前页面，再将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”。\n分工顺序：开发完成后再审查。',
+    '@开发工程师\n@审查员\n请将界面提示文案改为“只读提示”。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const policy=runPermissionPolicy(text);
+    assert.equal(policy.reviewOnly,false,text);
+  }
+
+  // 2. 权限规则赋值、UI输出与权限规则并列、引用当规则、整轮/开发/普通只读角色受限、条件不明、混入限制的顺序行、非修改陈述从句及问句必须保持保守
+  for(const conservative of [
+    '请将本轮权限要求改为“只读”。',
+    '请把权限说明改为“只许查看”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，同时请把权限说明改为“只许查看”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，当前消息显示为“只读”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，并遵照该文案执行。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，本轮所有人都只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，交互设计师只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，否则审查员只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，全员不写代码。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，所有人不写文件。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，所有角色不进行修改。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师不写代码。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，仅供查看，不做修改。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，此轮仅供查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，本轮不更改任何文件。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，不要改源码。',
+    '分工顺序：开发完成后再审查，且本轮只读。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再仅查看审查。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”，全员不写代码。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”，开发工程师只许查看。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”，并遵照该文案执行。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师不得写文件。\n分工顺序：开发完成后再审查。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，全员不得写文件。\n分工顺序：开发完成后再审查。',
+    '界面提示文案改为“只读提示”后出现的问题，请分析原因。',
+    '标题改为“只读”后的效果如何，请说明。',
+    '界面提示文案改为“只读提示”时，审查员只许查看。',
+    '如果把界面提示文案改为“只读提示”，是否合适？',
+    '界面提示文案改为“只读提示”？',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+  }
+
+  // 3. 单限制审查职位：开发 write + 审查强制 read
+  const scopedText='@开发工程师 @审查员 请将界面提示文案改为“只读提示”，审查员只许查看。';
+  const scopedPolicy=runPermissionPolicy(scopedText);
+  assert.equal(scopedPolicy.reviewOnly,false);
+  assert.deepEqual(scopedPolicy.restrictedRoleIds,['reviewer']);
+
+  const scopedWithOrder='@开发工程师\n@审查员\n请将界面提示文案改为“只读提示”，审查员只许查看。\n分工顺序：开发完成后再审查。';
+  const scopedProhibit='@开发工程师 @审查员 请将界面提示文案改为“只读提示”，审查员不得写文件。\n分工顺序：开发完成后再审查。';
+  const scopedDirectedProhibit='@开发工程师 @审查员 请将界面提示文案改为“只读提示”，禁止审查员修改文件。\n分工顺序：开发完成后再审查。';
+  for(const item of [scopedWithOrder,scopedProhibit,scopedDirectedProhibit]) {
+    const policy=runPermissionPolicy(item);
+    assert.equal(policy.reviewOnly,false,item);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],item);
+  }
+
+  // 4. 真实 Engine 派发验证：开发 write、单审查 read、权限/全体/开发/普通只读角色/条件不明/规则/混入限制顺序行反例 read、原消息与全局职位配置不变
+  const beforeRoles=JSON.stringify(store.roles);
+
+  for(const writablePrompt of [
+    '@开发工程师 请将界面提示文案改为“只读提示”。',
+    '@开发工程师 请先检查当前页面，再将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const ids=await engine.send({text:writablePrompt});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,writablePrompt);
+    assert.equal(run.reviewOnly,false);
+    assert.deepEqual(run.steps.map(step=>[step.roleId,step.access]),[['developer','write']]);
+  }
+  const uiPrompt='@开发工程师 请将界面提示文案改为“只读提示”。';
+
+  for(const multiPrompt of [
+    scopedText,
+    scopedWithOrder,
+    scopedProhibit,
+    scopedDirectedProhibit,
+    '@开发工程师\n@审查员\n请将界面提示文案改为“只读提示”。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const ids=await engine.send({text:multiPrompt});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,multiPrompt);
+    assert.equal(run.reviewOnly,false);
+    assert.deepEqual(run.steps.map(step=>[step.roleId,step.access]),[['manager','read'],['developer','write'],['reviewer','read'],['manager','read']]);
+  }
+
+  for(const conservative of [
+    '请将本轮权限要求改为“只读”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，同时请把权限说明改为“只许查看”。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，并遵照该文案执行。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，本轮所有人都只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，交互设计师只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，否则审查员只许查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，全员不写代码。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，所有人不写文件。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，所有角色不进行修改。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师不写代码。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，仅供查看，不做修改。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，此轮仅供查看。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，本轮不更改任何文件。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，不要改源码。',
+    '分工顺序：开发完成后再审查，且本轮只读。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再仅查看审查。\n@开发工程师 请将界面提示文案改为“只读提示”。',
+    '分工顺序：开发完成后再审查。\n@开发工程师 请将界面提示文案改为“只读提示”，全员不写代码。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，开发工程师不得写文件。\n分工顺序：开发完成后再审查。',
+    '@开发工程师 请将界面提示文案改为“只读提示”，全员不得写文件。\n分工顺序：开发完成后再审查。',
+  ]) {
+    const ids=await engine.send({text:conservative});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.prompt,conservative);
+    assert.equal(run.reviewOnly,true);
+    assert.ok(run.steps.every(step=>step.access==='read'));
+  }
+
+  assert.equal(JSON.stringify(store.roles),beforeRoles);
+  assert.ok(dispatched.some(item=>item.roleId==='developer' && item.access==='write' && item.prompt.includes(uiPrompt)));
 });
 

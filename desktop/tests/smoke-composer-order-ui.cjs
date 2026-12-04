@@ -479,6 +479,53 @@ async function verify() {
   assert.match(await read(combo,'textContent'),/开发工程师 → 审查员/,'目标文案中的同名 @审查员 不应被视为已点名');
   console.log('PASS 目标文案中的 @ 标记在窗口草稿上下文、模型选择、快捷项与实际派活中均不误识别。');
 
+  // 5. 「开发后审查」快捷项与含「只读提示」的明确改文案请求衔接：逆序规划下仍先开发(write)、真实测试、后审查(read)
+  preReviewMarker='UI-COPY-ORDER-PRE-REVIEW';
+  fs.writeFileSync(script,`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    require('node:test')('界面文案修改后真实测试',()=>{
+      assert.equal(fs.readFileSync('delivery.txt','utf8'),'开发已写入\\n');
+      console.log('${preReviewMarker}');
+    });
+  `);
+  await saveTeam({
+    roleIds:['manager','developer','reviewer'],
+    profiles:{
+      developer:team.profiles.developer,
+      reviewer:{provider:'codex',model:'project-developer'},
+    },
+    autoReviewTest:'node:test',autoReviewTiming:'before-review',
+  });
+  activeReviewRoleId='reviewer';
+  calls.splice(0);
+  reviewPrompts.splice(0);
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  const uiCopyTask='@开发工程师 请将界面提示文案改为“只读提示”。';
+  await draft(uiCopyTask+'\n@开发后审查');
+  await waitCombo();
+  await mouse(combo);
+  const expectedOrderPrompt=uiCopyTask+'\n@审查员 \n'+order;
+  assert.equal(await text(),expectedOrderPrompt);
+  const uiCopyOrderRun=await sendAndWait('开发后审查衔接只读提示改文案派活完成');
+  assert.equal(uiCopyOrderRun.state,'completed',uiCopyOrderRun.error);
+  assert.equal(uiCopyOrderRun.prompt,expectedOrderPrompt);
+  assert.equal(uiCopyOrderRun.developThenReview,true);
+  assert.equal(uiCopyOrderRun.reviewOnly,false);
+  const uiDevStep=uiCopyOrderRun.steps.find(step=>step.roleId==='developer');
+  const uiRevStep=uiCopyOrderRun.steps.find(step=>step.roleId==='reviewer');
+  assert.equal(uiDevStep.access,'write');
+  assert.equal(uiRevStep.kind,'review');
+  assert.equal(uiRevStep.access,'read');
+  assert.ok(uiRevStep.dependsOn.includes(uiDevStep.id));
+  assert.ok(uiRevStep.preReviewVerificationId);
+  assert.equal(calls[0][0],'developer');
+  assert.equal(calls[0][1],'write');
+  assert.equal(calls[1][0],'reviewer');
+  assert.equal(calls[1][1],'read');
+  assert.ok(reviewPrompts.some(item=>item.prompt.includes(preReviewMarker)));
+  console.log('PASS 窗口操作开发后审查快捷项与“只读提示”改文案衔接，先开发 write、后工作台测试并由审查员 read 核对。');
+
   app.quit();
 }
 
