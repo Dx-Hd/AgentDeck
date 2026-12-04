@@ -272,14 +272,14 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           {gitInHeading?gitDeliveryLabel(run.gitDelivery):run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>;
       const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId
         ?{stepId:verificationReview.id,expectedAttempt:verificationReview.attempt || 1}:undefined;
-      const verificationLink=(record,recordId,label='项目验证',suffix='',continuation)=><button type="button" className="workflow-capture" key={recordId ?? suffix}
-        data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId,continuation)}><Icon name="verify" size={13}/>
+      const verificationLink=(record,recordId,label='项目验证',suffix='',continuation,selectFailedTest)=><button type="button" className="workflow-capture" key={recordId ?? suffix}
+        data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId,continuation,selectFailedTest)}><Icon name="verify" size={13}/>
         {label}{verificationStatus[record?.state] || ''}</button>;
       const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
       const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
       const failedVerification=record=>{
         const id=archiveId(record);
-        return verificationLink(record,id,verificationLabel(record),'-'+id);
+        return verificationLink(record,id,verificationLabel(record),'-'+id,undefined,record.kind==='test' && record.state==='failed');
       };
       const passedChecks=attentionChecks && [browser,test].filter(record=>record?.state==='passed' &&
         !attentionChecks.some(failure=>failure.kind===record.kind) && record!==reviewVerification);

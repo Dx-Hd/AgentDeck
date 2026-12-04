@@ -10,6 +10,55 @@ const {Engine}=require('../core/engine.cjs');
 const {ProjectVerification,requiredTestError,settleRequiredTest}=require('../core/project-verification.cjs');
 const {ProjectCommands}=require('../core/project-commands.cjs');
 const {checkedBrowser,localUrl}=require('../core/local-browser.cjs');
+const {unresolvedVerifications}=require('../core/verification-results.cjs');
+
+test('failed test selection follows real npm receipts and the owning project catalog',async t=>{
+  const {failedTestSelection}=await import('../ui/verification-view.mjs');
+  const temp=await fs.realpath(os.tmpdir());
+  const folder=await fs.realpath(await fs.mkdtemp(path.join(temp,'ad-failed-selection-')));
+  const project=path.join(folder,'project'),other=path.join(folder,'other');
+  const engine=new Engine(new Store(path.join(folder,'workspace.sqlite')),{});
+  const verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:{close(){}},dataDir:folder});
+  t.after(async()=>{
+    await verification.close();await engine.stop();engine.store.close();
+    assert.equal(path.dirname(folder),temp);
+    assert.match(path.basename(folder),/^ad-failed-selection-[a-z0-9]{6}$/i);
+    await fs.rm(folder,{recursive:true,force:true,maxRetries:4,retryDelay:40});
+  });
+  const scripts={'test:search':'node check.cjs search','test:format':'node check.cjs format'};
+  const manifest=path.join(project,'package.json');
+  for(const dir of [project,other]) {
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir,'package.json'),JSON.stringify({scripts}));
+  }
+  await fs.writeFile(path.join(project,'check.cjs'),
+    "const name=process.argv[2]; console.log('receipt '+name); process.exitCode=require('node:fs').existsSync(name+'.ok')?0:1;");
+  const run={id:'run',state:'completed',steps:[]};
+  const ref={threadId:'thread',runId:run.id};
+  engine.store.save({id:ref.threadId,project,runs:[run],createdAt:1,updatedAt:1});
+  const runTest=scriptId=>verification.run({...ref,kind:'test',scriptId});
+  const search=await runTest('npm:test:search');
+  const format=await runTest('npm:test:format');
+  const catalog=await verification.info(project,ref);
+  for(const record of [search,format]) {
+    assert.equal(record.exitCode,1);
+    assert.match(record.log,new RegExp('receipt '+record.scriptId.split(':').at(-1)));
+    assert.equal(failedTestSelection(catalog.records,record.id,project,catalog),record.scriptId);
+  }
+  const {id,scriptId,...legacy}=search;
+  assert.equal(failedTestSelection([legacy],'index:0',project,catalog),scriptId);
+  assert.equal(failedTestSelection([{...legacy,command:legacy.command+' -- --extra'}],'index:0',project,catalog),undefined);
+  assert.equal(failedTestSelection(catalog.records,id,project,await verification.info(other)),undefined);
+  for(const patch of [{kind:'browser'},{state:'running'},{state:'passed'},{scriptId:'npm:test:removed'}]) {
+    assert.equal(failedTestSelection([{...search,...patch}],id,project,catalog),undefined);
+  }
+  await fs.writeFile(manifest,JSON.stringify({scripts:{'test:format':scripts['test:format']}}));
+  assert.equal(failedTestSelection(catalog.records,id,project,await verification.info(project,ref)),undefined);
+  await fs.writeFile(manifest,JSON.stringify({scripts}));
+  await fs.writeFile(path.join(project,'search.ok'),'');
+  assert.equal((await runTest(scriptId)).exitCode,0);
+  assert.deepEqual(unresolvedVerifications(catalog.records),[format]);
+});
 
 test('browser checks accept loopback pages and preserve ordered operations including an empty input',()=>{
   const steps=[{action:'fill',selector:'#q',value:''},{action:'click',selector:'#go'},{action:'assertText',selector:'.results',value:'找到商品'}];

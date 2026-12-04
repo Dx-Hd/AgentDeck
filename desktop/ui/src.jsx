@@ -567,7 +567,7 @@ function App() {
     setInspected(previous=>({run,step,file,location,panel:'diff',diffRevision:(previous.diffRevision || 0)+1}));
     setRailOpen(true);
   }
-  function showVerification(run,recordId,reviewContinuation) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId,reviewContinuation});setRailOpen(true);}
+  function showVerification(run,recordId,reviewContinuation,selectFailedTest) {setSearchFocus(null);setVisualFocus(null);setInspected({run,step:null,panel:'verification',recordId,reviewContinuation,selectFailedTest});setRailOpen(true);}
   function showGitDelivery(run) {setVisualFocus(null);setInspected({run,step:null,panel:'git'});setRailOpen(true);}
   async function saveDelivery(ref) {
     const result=await act('save-delivery',()=>api.saveDeliveryRecord(ref));

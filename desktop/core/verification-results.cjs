@@ -59,4 +59,4 @@ function verificationLabel(record) {
   return detail?kind+'（'+detail+'）':kind;
 }
 
-module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,preReviewTestLabels};
+module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,preReviewTestLabels,legacyNpmScriptId};

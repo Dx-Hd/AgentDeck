@@ -1,4 +1,15 @@
+import {receiptId} from '../core/history-search-content.cjs';
+import {legacyNpmScriptId} from '../core/verification-results.cjs';
+
 const actions=new Set(['fill','click','assertText']);
+
+export function failedTestSelection(records,id,project,catalog) {
+  if(!id || !catalog || catalog.project!==project) return;
+  const record=records.find((item,index)=>item && receiptId(item,index)===id);
+  if(record?.kind!=='test' || record.state!=='failed') return;
+  const scriptId=record.scriptId || legacyNpmScriptId(record.command);
+  return catalog.tests.find(item=>item.id===scriptId)?.id;
+}
 export function localVerificationUrl(input) {
   const text=String(input || '').trim();
   if(!text) return '';

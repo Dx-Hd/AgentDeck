@@ -93,8 +93,8 @@ try {
       member('board-other-final','开发工程师','另一项目最终交付原文'),
     ]},
   ]});
-  function saveRun(id,steps,properties={},visualEdits=[]) {
-    store.save({id,title:id,project,createdAt:now-2,updatedAt:now-2,visualEdits,
+  function saveRun(id,steps,properties={},visualEdits=[],folder=project) {
+    store.save({id,title:id,project:folder,createdAt:now-2,updatedAt:now-2,visualEdits,
       runs:[{id,steps,prompt:id,createdAt:now-2,state:'completed',...properties}]});
   }
   const gitRun=(id,properties={})=>({id,prompt:id,state:'completed',createdAt:now-30,finishedAt:now-20,
@@ -158,7 +158,7 @@ try {
       {id:id+'-other-pass',kind:other,state:'passed',startedAt:now-4},
       ...(kind==='test'?[{kind,command:'npm run test:format',state:'passed',exitCode:0,startedAt:now-3}]:[]),
       {},
-    ]});
+    ]},[],kind==='test'?scriptsProject:project);
   }
   const filePatch=(file,before,after)=>['--- a/'+file,'+++ b/'+file,'@@ -1 +1 @@','-'+before,'+'+after].join('\n');
   const notes='docs/search-notes.md';
@@ -429,6 +429,15 @@ async function verify() {
         button=>button.dataset.testid)),['verification-details-'+record.id]);
     };
     const failureLink=(runId,recordId)=>'open-verification-'+runId+'-'+recordId;
+    const search='npm:test:search',format='npm:test:format';
+    const scriptField='verification-test-script',runButton='verification-test-run';
+    const selectedScript=id=>wait('选中 '+id,async()=>await read(scriptField,'value')===id);
+    const hasScript=id=>dom((field,id)=>Array.from(document.querySelector('[data-testid="'+field+'"]')?.options || [])
+      .some(option=>option.value===id),scriptField,id);
+    const selectScript=async id=>{
+      await wait('已加载 '+id,()=>hasScript(id));
+      await type(scriptField,id);
+    };
     const runTest=async(count,runId,button='verification-test-run')=>{
       await wait('可运行项目测试',async()=>(await read(button,'disabled'))===false);
       await click(button);
@@ -489,6 +498,9 @@ async function verify() {
     await openRecord(failedBrowserLink,failedBrowser);
     assert.equal(await read('verification-status-'+failedBrowser.id),'失败');
     assert.match(await read('verification-record-'+failedBrowser.id),/failed-stock-check/);
+    await selectedScript('node:test');
+    assert.equal(await read('verification-url','value'),base+'/failed-stock-check');
+    assert.equal(await read('verification-step-value-0','value'),'库存 4 件');
     await shortcut();await present(input);await query('failed-stock-check','verification');await click(result);await present(match);
     assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
       'verification-record-'+failedBrowser.id);
@@ -526,9 +538,15 @@ async function verify() {
       assert.match(await read('run-attention-'+legacyRun),new RegExp(other+'通过'));
       assert.equal(await read(link),failureLabel);
       assert.equal(await read('final-result-'+legacyRun,'tagName'),undefined);
+      if(kind==='test') {
+        await click('panel-tab-verification');
+        await selectScript(format);
+        await selectedScript(format);
+      }
       await openRecord(link,{id:'index:2'},legacyRun);
       assert.match(await read('verification-record-index:2'),new RegExp(legacyRun+'-failure'));
       if(kind==='test') {
+        await selectedScript(search);
         assert.equal(await read('verification-log-index:2'),'归档搜索脚本失败日志');
         await clickBoardRow(legacyRun,'打开验收','verification');
         await wait('历史看板直达原搜索日志',async()=>(await read('verification-log-index:2'))==='归档搜索脚本失败日志');
@@ -539,13 +557,7 @@ async function verify() {
     }
 
     const boardRow='task-board-row-'+scriptsRun,attention='run-attention-'+scriptsRun;
-    const search='npm:test:search',format='npm:test:format';
     const marker=name=>path.join(scriptsProject,name);
-    const selectScript=async id=>{
-      await wait('已加载 '+id,()=>dom(id=>Array.from(document.querySelector('[data-testid="verification-test-script"]')?.options || [])
-        .some(option=>option.value===id),id));
-      await type('verification-test-script',id);
-    };
     const scriptResult=async(count,id,state)=>{
       const record=await settled(id,count,scriptsRun);
       assert.deepEqual([record.scriptId,record.state,record.exitCode],[id,state,state==='passed'?0:1]);
@@ -585,16 +597,46 @@ async function verify() {
     const failedFormat=await scriptResult(3,format,'failed');
     for(const [record,log] of [[failedSearch,/search fixture failed/],[failedFormat,/format fixture failed/]]) {
       await openRecord(failureLink(scriptsRun,record.id),record,scriptsRun);
+      await selectedScript(record.scriptId);
+      await wait('打开失败记录后可手动复跑',async()=>await read(runButton,'disabled')===false);
       assert.match(await read('verification-log-'+record.id),log);
+      assert.equal((await records(scriptsRun)).length,3);
     }
 
+    const manifest=marker('package.json'),originalManifest=fs.readFileSync(manifest,'utf8');
+    const reduced=JSON.parse(originalManifest);
+    delete reduced.scripts['test:search'];
+    fs.writeFileSync(manifest,JSON.stringify(reduced));
+    try {
+      await openRecord(failureLink(scriptsRun,failedSearch.id),failedSearch,scriptsRun);
+      await wait('打开记录时刷新已移除的脚本',async()=>!await hasScript(search));
+      await selectedScript(format);
+      assert.equal((await records(scriptsRun)).length,3);
+    } finally {fs.writeFileSync(manifest,originalManifest);}
+
+    await shortcut();await present(input);await query('failed-stock-check','verification');await click(result);await present(match);
+    assert.equal(await read('verification-run','value'),browserRun);
+    await selectedScript('node:test');
+    assert.equal(await hasScript(search),false);
+    await switchTo(scriptsRun);
+    await openRecord(failureLink(scriptsRun,failedFormat.id),failedFormat,scriptsRun);
+    await selectedScript(format);
+    await type('verification-url',base+'/script-draft');
+    await type('verification-step-selector-0','#draft');
     fs.unlinkSync(marker('search.fail'));
     fs.writeFileSync(marker('search.wait'),'');
     try {
       await openRecord(failureLink(scriptsRun,failedSearch.id),failedSearch,scriptsRun);
-      await click('verification-rerun-'+failedSearch.id);
+      await selectedScript(search);
+      assert.equal(await read('verification-url','value'),base+'/script-draft');
+      assert.equal(await read('verification-step-selector-0','value'),'#draft');
+      await wait('原搜索脚本等待用户复跑',async()=>await read(runButton,'disabled')===false);
+      await click(runButton);
       await wait('search 复测进行中',async()=>(await records(scriptsRun)).at(-1)?.state==='running');
       assert.match(await read(attention),/npm:test:search）失败/);
+      await openRecord(failureLink(scriptsRun,failedFormat.id),failedFormat,scriptsRun);
+      assert.equal(await read(scriptField,'value'),search);
+      assert.equal(await read(runButton,'disabled'),true);
       await openBoardFailure(failedFormat);
     } finally {fs.unlinkSync(marker('search.wait'));}
     await scriptResult(4,search,'passed');
@@ -609,6 +651,7 @@ async function verify() {
     await click('nav-board');
     await wait('两条失败都解决后退出看板',async()=>!(await dom(()=>window.agentDeck.taskBoard())).some(row=>row.runId===scriptsRun));
     console.log('PASS 真实 npm 项目验证：不同脚本通过保留失败，每条失败打开对应日志，复测运行时保留失败，同脚本通过只清除对应失败。');
+    console.log('PASS 第 47 轮失败记录预选：两个真实 npm 脚本、旧命令、脚本移除、跨项目日志、浏览器选项、运行中及通过后的原状态。');
 
     await clickBoardRow('team-rejected','打开验收','run');
     assert.equal(await read('verification-pane','tagName'),undefined);

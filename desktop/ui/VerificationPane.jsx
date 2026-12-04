@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,timeText} from './components.jsx';
-import {localVerificationUrl,mergeVerifications,verificationDuration,verificationSteps} from './verification-view.mjs';
+import {failedTestSelection,localVerificationUrl,mergeVerifications,verificationDuration,verificationSteps} from './verification-view.mjs';
 import {Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import './verification.css';
 
@@ -13,7 +13,7 @@ const human=error=>String(error?.message || error || '操作未完成。').repla
 let stepNumber=0;
 const newStep=(action='assertText')=>({key:++stepNumber,action,selector:'',value:''});
 
-function useInfo({api,visible,threadId,runId,project,revision,working,token}) {
+function useInfo({api,visible,threadId,runId,project,revision,working,token,testRequest}) {
   const scope=JSON.stringify([project,threadId,runId]);
   const [result,setResult]=useState(null);
   useEffect(()=>{
@@ -23,16 +23,16 @@ function useInfo({api,visible,threadId,runId,project,revision,working,token}) {
       try {
         const info=await api.verificationInfo({...(threadId?{threadId}:{}),...(runId?{runId}:{})});
         if(!current) return;
-        setResult({scope,info});
-        const active=working || ['running','starting','stopping'].includes(info.server?.state) || info.records?.some(record=>record.state==='running');
+        setResult({scope,info,testRequest});
+        const active=working || ['running','starting','stopping'].includes(info.server?.state) || info.records?.some(record=>record?.state==='running');
         if(active) timer=setTimeout(read,info.server?.url&&!working?1800:650);
       } catch(error) {
-        if(current) {setResult(old=>({scope,info:old?.scope===scope?old.info:null,error:human(error)}));if(working)timer=setTimeout(read,1000);}
+        if(current) {setResult(old=>({scope,info:old?.scope===scope?old.info:null,error:human(error),testRequest}));if(working)timer=setTimeout(read,1000);}
       }
     }
     read();
     return ()=>{current=false;clearTimeout(timer);};
-  },[api,visible,threadId,runId,project,scope,revision,working,token]);
+  },[api,visible,threadId,runId,project,scope,revision,working,token,testRequest]);
   return result?.scope===scope?result:null;
 }
 
@@ -163,6 +163,7 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
   const [notice,setNotice]=useState(''),[completed,setCompleted]=useState([]),[expanded,setExpanded]=useState(null),[continuing,setContinuing]=useState(false);
   const [continueError,setContinueError]=useState(null);
   const [selectedRequest,setSelectedRequest]=useState(null);
+  const [handledTestRequest,setHandledTestRequest]=useState(null);
   const hit=useHistoryHit('verification',runId);
   const [now,setNow]=useState(Date.now);
   const mounted=useRef(false),sendLock=useRef(false),controlLock=useRef(false),history=useRef(null);
@@ -170,7 +171,8 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
   useEffect(()=>{if(!visible)setSelectedRequest(null);},[visible]);
   const revision=JSON.stringify([run?.state,snapshot.map((record,index)=>record &&
     [receiptId(record,index),record.state,record.reviewContinuation?.state])]);
-  const state=useInfo({api,visible,threadId,runId,project,revision,working:Boolean(pending || serverAction || cancelling),token});
+  const testRequest=request?.selectFailedTest && request.run===runId?request:null;
+  const state=useInfo({api,visible,threadId,runId,project,revision,working:Boolean(pending || serverAction || cancelling),token,testRequest});
   const info=state?.info,server=info?.server;
   const records=useMemo(()=>{
     const archived=snapshot.flatMap((item,index)=>item && !item.id && (item.state || receiptId(item,index)===hit?.recordId)?
@@ -194,12 +196,20 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
   const plan=useMemo(()=>verificationSteps(draft.steps),[draft.steps]);
   const expected=(items,choice,defaultId)=>items?.find(item=>item.id===choice) || items?.find(item=>item.id===defaultId) || items?.[0];
   const dev=expected(info?.servers,draft.serverScript),test=expected(info?.tests,draft.testScript,info?.defaultTest);
+  const update=(key,value)=>onDraft({...draft,[key]:value});
+  const selectingTest=Boolean(testRequest && handledTestRequest!==testRequest);
+  useEffect(()=>{
+    if(!visible || !selectingTest || (canRun && state?.testRequest!==testRequest)) return;
+    setHandledTestRequest(testRequest);
+    if(!canRun || state.error) return;
+    const id=failedTestSelection(snapshot,testRequest.recordId,project,info);
+    if(id && draft.testScript!==id) onDraft({...draft,testScript:id});
+  },[visible,selectingTest,canRun,state,testRequest,info,project,snapshot,draft,onDraft]);
   useEffect(()=>{
     if(!visible || !running) return;
     setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);
     return ()=>clearInterval(timer);
   },[visible,running?.id]);
-  const update=(key,value)=>onDraft({...draft,[key]:value});
   const refresh=()=>setToken(n=>n+1);
   async function control(name,operation) {
     if(controlLock.current) return;
@@ -272,8 +282,8 @@ function VerificationWorkspace({project,threadId,run,request,reviewContinuation,
       通过后继续审查
     </label>}
     <section className="verify-section"><h3><Icon name="terminal" size={15}/>项目测试</h3>
-      <div className="verify-script-row"><ScriptChoice scripts={info?.tests || []} selected={test?.id} onChange={value=>update('testScript',value)} id="verification-test-script" label="测试脚本"/>
-        <button type="button" className="project-action" data-testid="verification-test-run" disabled={!canRun || !test} onClick={()=>submit({kind:'test',scriptId:test.id},false,true)}>运行测试</button></div>
+      <div className="verify-script-row"><ScriptChoice scripts={info?.tests || []} selected={test?.id} onChange={value=>{setHandledTestRequest(testRequest);update('testScript',value);}} id="verification-test-script" label="测试脚本"/>
+        <button type="button" className="project-action" data-testid="verification-test-run" disabled={!canRun || !test || selectingTest} onClick={()=>submit({kind:'test',scriptId:test.id},false,true)}>运行测试</button></div>
       {test && <code className="verify-command">{test.command}</code>}
       {canRecheck && !records.some(record=>record.required) && <button type="button" className="project-text-action" data-testid="verification-required-start"
         onClick={()=>submit({},true)}><Icon name="retry" size={12}/>运行本轮必跑测试</button>}
