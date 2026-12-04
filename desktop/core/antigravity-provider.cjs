@@ -22,6 +22,11 @@ function antigravityFailure(text) {
     const reset=quotaMatch[1].replace(/\s+/g,'');
     return `Antigravity 第三方模型额度已达上限（Third-party quota reached）。请切换至 Gemini 模型或升级订阅以提高额度，预计 ${reset} 后恢复。`;
   }
+  const individualQuota=/^⚠[\uFE0E\uFE0F]?\s*Individual quota reached\.\s*Please upgrade your subscription to increase your limits\.\s*Resets in\s+(\d+[wdhms](?:\s*\d+[wdhms]){0,4})\.?$/iu.exec(trimmed);
+  if(individualQuota) {
+    const reset=individualQuota[1].replace(/\s+/g,'');
+    return `Antigravity 个人额度已达上限（Individual quota reached），服务预计 ${reset} 后恢复。`;
+  }
   const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(trimmed);
   if(!match) return '';
   const message=/user location is not supported/i.test(match[3])?'服务端拒绝了本次请求的地区资格。':match[3];

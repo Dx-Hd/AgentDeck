@@ -6,6 +6,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const transport = require('../core/rpc.cjs');
+const {providerFailure} = require('../core/provider-errors.cjs');
+const {Engine} = require('../core/engine.cjs');
+const {Store} = require('../core/store.cjs');
+const {setTimeout:delay} = require('node:timers/promises');
 
 const id = 'saved-test-session';
 const occupancy = (used, size = 4096) => ({sessionUpdate:'usage_update', used, size});
@@ -40,6 +44,49 @@ async function fixture(t, handle) {
   const opts = {binary:'fake-agy',project:temp,sessionId:id,role:{access:'read'},onUpdate:()=>{}};
   return {provider,opts,history};
 }
+
+test('Antigravity propagates a standalone individual quota warning as a provider failure and retains the original reply', async t => {
+  const warning='\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 52m28s.\n';
+  const {provider,opts}=await fixture(t,(method,_,notify)=>{
+    if(method==='session/prompt') { notify(chunk(warning)); return {stopReason:'end_turn'}; }
+  });
+  await assert.rejects(provider.runAntigravity({...opts,prompt:'检查项目'}), error=>{
+    assert.equal(error.providerOutput,warning);
+    assert.equal(providerFailure(error).kind,'quota');
+    assert.match(error.message,/52m28s/);
+    return true;
+  });
+});
+
+test('a writer receiving an ACP individual quota warning fails instead of completing without changes', async t => {
+  const warning='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 52m28s.';
+  const {provider,opts}=await fixture(t,(method,_,notify)=>{
+    if(method==='session/prompt') { notify(chunk(warning)); return {stopReason:'end_turn'}; }
+  });
+  const target=path.join(opts.project,'result.txt');
+  await fs.writeFile(target,'before');
+  const store=new Store(path.join(opts.project,'state.sqlite'));
+  const engine=new Engine(store,{runStep:call=>provider.runAntigravity({...call,binary:opts.binary,role:{...call.role,model:'',effort:''}})});
+  try {
+    await engine.setProject(opts.project);
+    const ids=await engine.send({text:'@开发工程师 请修改 result.txt 的内容，不要委派。',modelOverrides:{developer:{provider:'antigravity'}}});
+    let run;
+    for(let i=0;i<500;i++) {
+      run=engine.resolve(ids).run;
+      if(!['queued','running'].includes(run.state) && !engine.active.has(run.id)) break;
+      await delay(10);
+    }
+    const step=run.steps[0];
+    assert.equal(step.access,'write');
+    assert.equal(step.state,'failed');
+    assert.equal(run.state,'failed');
+    assert.equal(step.failure.kind,'quota');
+    assert.equal(step.rawOutput,warning);
+    assert.equal(await fs.readFile(target,'utf8'),'before');
+  } finally {
+    await engine.stop();store.close();
+  }
+});
 
 test('Antigravity publishes session-scoped window measurements and changes in advertised compact support', async t => {
   const {provider,opts} = await fixture(t, (method, _, notify) => {

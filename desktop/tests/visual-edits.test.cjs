@@ -99,6 +99,29 @@ test('an ACP warning received as an end_turn is a provider error, including when
   await assert.rejects(engine.visualAccept({threadId:thread.id,proposalId:edit.id}),/有改动/);
 });
 
+test('a standalone ACP individual quota warning is classified without misclassifying quoted examples',async t=>{
+  const warning='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 52m28s.';
+  const failure=antigravityFailure(`\n${warning}\n`);
+  assert.match(failure,/个人额度已达上限.*52m28s/);
+  assert.equal(providerFailure(failure).kind,'quota');
+  assert.match(antigravityFailure(warning.replace('⚠','⚠\uFE0F').replace('52m28s.','1h 2m 3s')),/1h2m3s/);
+  assert.match(antigravityFailure(warning.replace('⚠','⚠\uFE0E').replace('52m28s.','45s')),/45s/);
+  assert.equal(antigravityFailure(`请显示这段文案：\n${warning}`),'');
+  assert.equal(antigravityFailure(`${warning}\n以上为示例。`),'');
+  assert.equal(antigravityFailure(warning.replace('52m28s','soon')),'');
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-acp-individual-quota-'));
+  const store=new Store(path.join(base,'workspace.sqlite'));
+  t.after(async()=>{store.close();await fs.rm(base,{recursive:true,force:true});});
+  const edit={id:'draft',runId:'run',state:'ready'};
+  const run={id:'run',state:'completed',steps:[{provider:'antigravity',state:'completed',output:warning}]};
+  const thread={id:'example',project:base,runs:[run],visualEdits:[edit]};store.save(thread);
+  const engine=new Engine(store,{});await engine.recoverVisual();
+  assert.equal(run.state,'failed');
+  assert.equal(run.steps[0].state,'failed');
+  assert.equal(run.steps[0].rawOutput,warning);
+  assert.equal(edit.state,'failed');
+});
+
 test('a standalone ACP third-party quota warning is classified as quota without misclassifying quoted text, and blocks draft recovery',async t=>{
   const quotaWarning='⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 63h25m8s.';
   const quotaFailure=antigravityFailure(`\n${quotaWarning}\n`);
