@@ -125,12 +125,22 @@ function describeQuotaWindow({kind, windowDurationMins, remainingPercentText, re
   return `${window}${duration ? `（${duration}）` : ''}剩余 ${remainingPercentText}%${reset}`;
 }
 
+const quotaReadFailures = {
+  'login-required': '读取额度需要登录 ChatGPT 账户。请在「工具」中打开 Codex 登录后重试。',
+  timeout: '读取 Codex 额度超时。请稍后重试。',
+  unsupported: '当前 Codex CLI 不支持读取额度。请更新或选择新版 CLI 后重试。',
+  unavailable: '当前自动化无法使用所选 Codex CLI。请在「工具」中重新检测或选择 CLI 后重试。',
+  invalid: 'Codex 未返回有效的额度数据。请在「工具」中重新读取额度后重试。',
+  failed: 'Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。',
+};
+
 async function checkCodexQuota(read, signal, reserve) {
   const reserveText=`${reserve}%`;
   try {
     const result=await read?.(signal,reserve);
+    const status=result?.status;
     const windows=result?.windows;
-    if (!signal.aborted && result?.status==='ready' && typeof result.aboveReserve==='boolean' &&
+    if (!signal.aborted && status==='ready' && typeof result.aboveReserve==='boolean' &&
         Array.isArray(windows) && windows.length &&
         windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
       if (result.aboveReserve) return null;
@@ -143,6 +153,9 @@ async function checkCodexQuota(read, signal, reserve) {
         const details = codexQuota.windows.map(window => describeQuotaWindow(window, checkedAt));
         return {error:`${error}${details.join('。')}。`, codexQuota};
       }
+    }
+    if (!signal.aborted && typeof status==='string' && Object.hasOwn(result,'status') && Object.hasOwn(quotaReadFailures,status)) {
+      return {error:`无法确认 Codex 剩余额度（保留 ${reserveText}）。${quotaReadFailures[status]}`};
     }
   } catch {
     // A failed quota read never authorizes delivery.

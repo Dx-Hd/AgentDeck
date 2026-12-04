@@ -72,15 +72,36 @@ test('ambiguous or failed reads produce one retryable skip and preserve enabled 
   let read;
   const {rules,clock,calls}=memory(t,{readCodexQuota:()=>read()});
   const rule=await rules.save({...task,codexReservePercent:0,schedule:{type:'interval',minutes:1}});
-  const outcomes=[()=>{throw new Error('read failed');},()=>({status:'login-required'}),()=>quota(),()=>quota(90,NaN),()=>quota(0)];
-  for (const [index,outcome] of outcomes.entries()) {
+  const generic='无法确认 Codex 剩余额度（保留 0%），可重试。';
+  const diagnostics=[
+    ['login-required','读取额度需要登录 ChatGPT 账户。请在「工具」中打开 Codex 登录后重试。'],
+    ['timeout','读取 Codex 额度超时。请稍后重试。'],
+    ['unsupported','当前 Codex CLI 不支持读取额度。请更新或选择新版 CLI 后重试。'],
+    ['unavailable','当前自动化无法使用所选 Codex CLI。请在「工具」中重新检测或选择 CLI 后重试。'],
+    ['invalid','Codex 未返回有效的额度数据。请在「工具」中重新读取额度后重试。'],
+    ['failed','Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。'],
+  ];
+  const outcomes=[
+    ...diagnostics.map(([status,explanation])=>[()=>({status,error:'private CLI reply',account:'private@example.test'}),
+      `无法确认 Codex 剩余额度（保留 0%）。${explanation}`]),
+    [()=>{throw new Error('Not logged in: private@example.test');},generic],
+    [()=>({status:'toString'}),generic],
+    [()=>({status:['login-required']}),generic],
+    [()=>Object.create({status:'login-required'}),generic],
+    [()=>quota(),generic],
+    [()=>quota(90,NaN),generic],
+    [()=>quota(0),'Codex 最低剩余额度 0%，保留 0%，本次已跳过。'],
+  ];
+  for (const [index,[outcome,expected]] of outcomes.entries()) {
     read=outcome;
     clock.at+=minute;
     await Promise.all([rules.tick(),rules.tick()]);
     const current=rules.get(rule.id);
     assert.equal(current.history.length,index+1);
     assert.equal(current.history[0].state,'skipped');
-    assert.match(current.history[0].error,index===4?/最低剩余额度 0%，保留 0%/:/保留 0%.*可重试/);
+    assert.equal(current.history[0].error,expected);
+    const [row]=rules.readOverview({category:'skipped'}).entries;
+    assert.equal(row.error,expected);
     assert.equal(current.enabled,true);
     assert.equal(current.nextAt,clock.at+minute);
     assert.equal(current.pending,null);
@@ -90,6 +111,17 @@ test('ambiguous or failed reads produce one retryable skip and preserve enabled 
   clock.at+=minute;
   await rules.tick();
   assert.equal(calls.length,1);
+});
+
+test('legacy quota skips preserve the saved generic reason in rule history and overview',async t=>{
+  const {rules,store,calls}=memory(t);
+  const rule=await rules.save({...task,codexReservePercent:60});
+  const error='无法确认 Codex 剩余额度（保留 60%），可重试。';
+  const entry={occurrence:'manual:legacy',at:morning,trigger:'manual',state:'skipped',error,threadId:'',runId:''};
+  store.set(prefs,[{...rules.get(rule.id),history:[entry]}]);
+  assert.deepEqual(rules.snapshot().rules[0].history,[entry]);
+  assert.equal(rules.readOverview({category:'skipped'}).entries[0].error,error);
+  assert.equal(calls.length,0);
 });
 
 test('preparation precedes a fresh quota read, and a receipt during preparation bypasses it',async t=>{

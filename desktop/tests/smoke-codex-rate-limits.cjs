@@ -40,12 +40,27 @@ const providers = core('providers.cjs');
 const createProviders = providers.createProviders;
 const initial = path.join(profile, 'first', 'codex.exe');
 const next = path.join(profile, 'second', 'codex.exe');
+const genericReason = reserve => `无法确认 Codex 剩余额度（保留 ${reserve}%），可重试。`;
+const legacyId = 'legacy-quota-rule';
+const legacy = {occurrence:'manual:legacy-quota', state:'skipped', trigger:'manual', error:genericReason(60), runId:'', threadId:''};
 const modelCalls = [];
 const releaseModel = transport.deferred();
+let nextAutomationRead;
 providers.createProviders = store => {
   const selected = () => store.settings.get('tools')?.codex || initial;
+  const adapters = createProviders(store);
+  const project = core('workspace.cjs').ensureSample(process.env.AGENTDECK_SAMPLE_ROOT, path.join(bundle, 'desktop/sample'));
+  const at = Date.now();
+  store.set('automations.v1', [{id:legacyId, project, name:'旧版额度记录', text:'检查额度。', roleId:'developer',
+    schedule:{type:'manual'}, enabled:false, createdAt:at, updatedAt:at, history:[{...legacy, at}]}]);
   return {
-    ...createProviders(store),
+    ...adapters,
+    readCodexRateLimits(options) {
+      if (options.reservePercent === undefined || !nextAutomationRead) return adapters.readCodexRateLimits(options);
+      const read = nextAutomationRead;
+      nextAutomationRead = undefined;
+      return read();
+    },
     findBinary: id => id === 'codex' ? selected() : null,
     async runStep({role, project}) {
       modelCalls.push({role:role.id, project});
@@ -195,8 +210,9 @@ async function verify() {
   assert.equal(rule.codexReservePercent, 100);
   assert.equal(requests.length, 6);
   const run = 'automation-run-'+rule.id;
-  const history = 'automation-history-'+rule.id;
   const ruleHistory = async id => (await snapshot()).automations.rules.find(item => item.id === id)?.history[0];
+  const historyReason = (ruleId, expected) => dom((id, expected) => [...document.querySelectorAll(`[data-testid="${id}"] li p`)]
+    .some(paragraph => paragraph.innerText === expected), 'automation-history-'+ruleId, expected);
   const firstReset = Math.floor(Date.now()/1000)+3600;
   const secondReset = firstReset+86400;
   const formatReset = new Intl.DateTimeFormat('zh-CN', {
@@ -212,6 +228,15 @@ async function verify() {
     [{primary:{usedPercent:18,resetsAt:1}}, reason(82,100,'主窗口剩余 82%')],
   ];
   const initialSkips = [];
+  const recordInitialSkip = async expected => {
+    const entry = await wait('规则保存本次跳过原因', async () => {
+      const current = await ruleHistory(rule.id);
+      return current?.state === 'skipped' && current.occurrence !== initialSkips.at(-1)?.occurrence && current;
+    });
+    assert.deepEqual([entry.trigger,entry.runId,entry.error], ['manual','',expected]);
+    await wait('规则历史显示本次说明', () => historyReason(rule.id, expected));
+    initialSkips.push(entry);
+  };
   for (const [rateLimits, expected] of cases) {
     await wait('规则可运行', async () => (await read(run, 'disabled')) === false);
     const index = requests.length;
@@ -219,15 +244,33 @@ async function verify() {
     const ruleRead = await wait('规则读取额度', () => requests[index]);
     assert.equal(ruleRead.binary, next);
     ruleRead.response.resolve({rateLimits});
-    const entry = await wait('规则保存本次跳过原因', async () => {
-      const current = await ruleHistory(rule.id);
-      return current?.state === 'skipped' && current.occurrence !== initialSkips.at(-1)?.occurrence && current;
-    });
-    assert.deepEqual([entry.trigger,entry.runId,entry.error], ['manual','',expected]);
-    await wait('规则历史显示本次说明', async () => (await read(history, 'textContent'))?.includes(expected));
-    initialSkips.push(entry);
+    await recordInitialSkip(expected);
   }
+  const failureCases = [
+    ['login-required', '读取额度需要登录 ChatGPT 账户。请在「工具」中打开 Codex 登录后重试。'],
+    ['timeout', '读取 Codex 额度超时。请稍后重试。'],
+    ['unsupported', '当前 Codex CLI 不支持读取额度。请更新或选择新版 CLI 后重试。'],
+    ['unavailable', '当前自动化无法使用所选 Codex CLI。请在「工具」中重新检测或选择 CLI 后重试。'],
+    ['invalid', 'Codex 未返回有效的额度数据。请在「工具」中重新读取额度后重试。'],
+    ['failed', 'Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。'],
+    ['unknown-status', ''],
+    [null, ''],
+  ];
+  const raw = 'Not logged in: private@example.test';
+  for (const [status, explanation] of failureCases) {
+    await wait('失败后规则可再次运行', async () => (await read(run, 'disabled')) === false);
+    nextAutomationRead = () => {
+      if (status === null) throw new Error(raw);
+      return {status, error:raw, account:raw};
+    };
+    await click(run);
+    await recordInitialSkip(explanation ? `无法确认 Codex 剩余额度（保留 100%）。${explanation}` : genericReason(100));
+  }
+  assert.equal(nextAutomationRead, undefined);
+  assert.equal(modelCalls.length, 0);
   assert.equal((await snapshot()).threads.length, 0);
+  await click('automation-rule-'+legacyId);
+  await wait('规则历史保留旧记录的通用说明', () => historyReason(legacyId, legacy.error));
 
   win.showInactive();
   await wait('实际 Electron 窗口可见', () => win.isVisible());
@@ -268,6 +311,14 @@ async function verify() {
   const waitingLabel = '已派出，等待同项目执行结束';
   const waitingHistory = 'automation-history-'+waiting.id;
   await wait('规则历史说明等待原因', async () => (await read(waitingHistory, 'textContent'))?.includes(waitingLabel));
+  const failureRule = await saveRule('排队后额度读取失败', '复查失败时跳过。');
+  await click('automation-run-'+failureRule.id);
+  const failureInitial = await wait('失败用例的预约额度', () => requests[blockerIndex+2]);
+  failureInitial.response.resolve({rateLimits:{primary:{usedPercent:20}}});
+  const queuedFailure = await wait('失败用例已排队', async () => {
+    const entry = await ruleHistory(failureRule.id);
+    return entry?.state === 'queued' && entry.waitingForProject && entry;
+  });
   await click('automation-overview-tab');
   const queuedState = 'overview-state-'+queued.runId;
   await wait('总览说明等待原因', async () => (await read(queuedState, 'textContent')) === waitingLabel);
@@ -276,13 +327,23 @@ async function verify() {
   await click('return-automation-overview');
   await wait('返回本轮总览记录', async () => (await read(queuedState, 'textContent')) === waitingLabel);
   releaseModel.resolve();
-  const recheck = await wait('项目槽位释放后重新读取额度', () => requests[blockerIndex+2]);
+  const recheck = await wait('项目槽位释放后重新读取额度', () => requests[blockerIndex+3]);
   assert.equal(recheck.binary, next);
   await wait('总览推送清除同项目等待说明', async () => (await read(queuedState, 'textContent')) === '等待执行');
   recheck.response.resolve({rateLimits:{primary:{usedPercent:5,windowDurationMins:300},
     secondary:{usedPercent:40,windowDurationMins:10080,resetsAt:secondReset}}});
   const queuedReason = reason(60,60,`次窗口（7 天）剩余 60%${reset(secondReset)}`);
   await wait('总览推送显示已跳过', async () => (await read(queuedState, 'textContent')) === '已跳过');
+  const failedRecheck = await wait('第二条排队规则复查额度', () => requests[blockerIndex+4]);
+  failedRecheck.response.reject(new Error('Service unavailable: private@example.test'));
+  const failureReason = '无法确认 Codex 剩余额度（保留 60%）。Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。';
+  await wait('总览推送显示复查失败已跳过', async () => (await read('overview-state-'+queuedFailure.runId, 'textContent')) === '已跳过');
+  await click('automation-entry-rule-'+queuedFailure.runId);
+  await wait('规则历史显示复查失败说明', () => historyReason(failureRule.id, failureReason));
+  const afterFailure = await ruleHistory(failureRule.id);
+  assert.deepEqual([afterFailure.state, afterFailure.error, afterFailure.runId], ['skipped',failureReason,queuedFailure.runId]);
+  await click('automation-overview-tab');
+  await wait('可查看触线跳过的规则', () => read('automation-entry-rule-'+queued.runId, 'tagName'));
   await click('automation-entry-rule-'+queued.runId);
   assert.match(await wait('规则历史显示排队后的跳过原因', async () => {
     const value = await read(waitingHistory, 'textContent');
@@ -301,10 +362,10 @@ async function verify() {
     .some(option => option.value === project), project));
   await input('automation-overview-project', project);
   await click('automation-overview-skipped');
-  const skips = [...initialSkips, afterQueue];
-  const overviewId = entry => entry.runId || `${rule.id}/${entry.occurrence}`;
+  const skips = [...initialSkips, afterQueue, afterFailure, legacy];
+  const overviewId = entry => entry.runId || `${entry === legacy ? legacyId : rule.id}/${entry.occurrence}`;
   const readOverviewReason = entry => dom(id => Array.from(document.querySelectorAll('.overview-list > li'))
-    .find(row => row.dataset.testid === id)?.querySelector('.overview-error')?.textContent, 'automation-entry-'+overviewId(entry));
+    .find(row => row.dataset.testid === id)?.querySelector('.overview-error')?.innerText, 'automation-entry-'+overviewId(entry));
   for (const entry of skips) {
     assert.equal(await wait('筛选后回看本次记录', () => readOverviewReason(entry)), entry.error);
   }
@@ -314,7 +375,7 @@ async function verify() {
   for (const entry of skips) assert.ok(summary.includes(entry.error), entry.error);
   await click('automation-entry-rule-'+overviewId(afterQueue));
   await wait('总览返回规则重新显示原说明', async () => (await read(waitingHistory,'textContent'))?.includes(queuedReason));
-  assert.deepEqual([requests.length, modelCalls.length, (await snapshot()).threads.length], [blockerIndex+3,1,2]);
+  assert.deepEqual([requests.length, modelCalls.length, (await snapshot()).threads.length], [blockerIndex+5,1,3]);
 
   await click('automation-open-'+queued.runId);
   const queuedRun = 'run-'+queued.runId;
@@ -339,9 +400,9 @@ async function verify() {
 
   await wait('规则可再次运行', async () => (await read(run, 'disabled')) === false);
   await click(run);
-  const closingRule = await wait('再次读取额度', () => requests[blockerIndex+3]);
+  const closingRule = await wait('再次读取额度', () => requests[blockerIndex+5]);
   await open();
-  const closing = await start(blockerIndex+4);
+  const closing = await start(blockerIndex+6);
   win.close();
   assert.equal(win.isDestroyed(), false);
   assert.equal(closing.signal.aborted, true);
@@ -353,7 +414,7 @@ async function verify() {
   app.on('will-quit', event => event.preventDefault());
   app.quit();
   await wait('退出时取消自动化读取', () => closingRule.signal.aborted);
-  closingRule.response.resolve(data(3));
+  closingRule.response.reject(new Error(raw));
   await wait('退出时清理自动化读取', () => closingRule.closed);
   const db = new DatabaseSync(path.join(profile, 'workspace.sqlite'), {readOnly:true});
   try {
@@ -368,7 +429,7 @@ async function verify() {
         initialSkips.slice().reverse().map(entry => [entry.occurrence,entry.error]));
       assert.deepEqual(saved.history.at(-1).codexQuota.windows,
         [{kind:'primary',windowDurationMins:300,resetsAt:firstReset,remainingPercentText:'78'}]);
-      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 2);
+      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 3);
       const archived = JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(queued.threadId).body).runs[0];
       assert.equal(archived.error, queuedReason);
       assert.deepEqual(archived.codexQuota.windows,
@@ -376,8 +437,10 @@ async function verify() {
       return true;
     });
   } finally {db.close();}
+  assert.equal(modelCalls.length, 1);
   console.log('PASS Codex quota card: idle with the default project, manual and duplicate clicks, loading, window labels and reset, login error and retry, stale navigation and CLI responses, window close.');
   console.log('PASS 自动化额度保留：预约跳过覆盖有效重置时间、缺失时间、两个触线窗口和已到期时间；同项目排队后按复查结果跳过；历史、总览筛选、导出和原对话保留本次说明；退出取消未完成的预约读取。');
+  console.log('PASS 自动化额度读取说明：六种已知状态、未知状态、读取抛错、旧记录和排队复查失败均核对规则历史与总览的文本，跳过和取消均无额外模型调用。');
 }
 
 verify().then(() => app.exit(0), error => {console.error(error.stack || error); app.exit(1);});

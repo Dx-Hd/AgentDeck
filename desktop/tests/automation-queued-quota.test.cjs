@@ -246,7 +246,9 @@ test('missing readings skip before any work, and a simultaneous account refresh 
   queued.resolve({rateLimits:{}});
   await waitFor(()=>f.engine.resolve(ids).run.finishedAt);
   assert.deepEqual([f.latest(rule).state,f.models.length,f.reads.length],['skipped',1,4]);
-  assert.match(f.latest(rule).error,/无法确认 Codex 剩余额度（保留 60%）/);
+  const expected='无法确认 Codex 剩余额度（保留 60%）。Codex 未返回有效的额度数据。请在「工具」中重新读取额度后重试。';
+  assert.equal(f.latest(rule).error,expected);
+  assert.equal(f.automations.readOverview({category:'skipped'}).entries.find(entry=>entry.runId===ids.runId).error,expected);
   assert.equal(f.engine.resolve(ids).run.verifications,undefined);
   assert.equal(await fs.readFile(path.join(f.project,'writes.txt'),'utf8'),'model\n');
   assert.equal(await fs.readFile(path.join(f.project,'tests.txt'),'utf8'),'test\n');
@@ -289,11 +291,13 @@ test('cancelling in the queue, cancelling a pending recheck, and exiting cannot 
       } else {
         f.engine.cancel(ids);
         await waitFor(()=>signal.aborted);
-        response.resolve(usage(1));
+        response.reject(new Error('Not logged in: private@example.test'));
       }
     }
     await waitFor(()=>[first,ids,next].every(task=>f.engine.resolve(task).run.finishedAt) && f.engine.busyProjects.size===0);
     assert.equal(f.latest(rule).state,'cancelled');
+    assert.equal(f.latest(rule).error,'已停止派活。');
+    assert.equal(f.automations.readOverview({category:'skipped'}).entries.find(entry=>entry.runId===ids.runId).error,'已停止派活。');
     assert.equal(f.latest(rule).waitingForProject,undefined);
     assert.equal(f.engine.resolve(ids).run.verifications,undefined);
     assert.deepEqual(await f.engine.dispatchAutomation(f.deliveries[1]),ids);
