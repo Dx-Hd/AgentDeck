@@ -2080,3 +2080,164 @@ test('colloquial read-only phrasing restricts developer/all-role dispatch while 
   assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
 });
 
+test('diagnostic and investigation phrasing restricts developer/all-role dispatch while preserving scoped reviewer limits and edit boundaries',async t=>{
+  // 1. 限定词 × 诊断调查动作矩阵：必须 reviewOnly === true 且不放行写权限
+  for(const quantifier of ['只','仅','只许','只能','只可','仅能','只准','只可以']) {
+    for(const action of ['排查','调查','诊断','审阅','梳理','定位','核查']) {
+      for(const prompt of [
+        `${quantifier}${action}当前项目问题。`,
+        `开发工程师${quantifier}${action}。`,
+        `请 @开发工程师 ${quantifier}${action}报错原因。`,
+        `请修改当前项目，开发工程师${quantifier}${action}。`,
+        `请修改当前项目，全体职位${quantifier}${action}。`,
+        `请修改当前项目，审查员${quantifier}审阅，开发工程师${quantifier}${action}。`,
+      ]) {
+        const policy=runPermissionPolicy(prompt);
+        assert.equal(policy.reviewOnly,true,prompt);
+        assert.deepEqual(policy.restrictedRoleIds,[],prompt);
+      }
+    }
+  }
+
+  // 2. 边界：引用当规则保持只读；否定限制、先排查后修改、目标文案与单审查限制保持正确授权
+  for(const conservative of [
+    '请修改当前项目，严格遵守“只排查”。',
+    '请修改当前项目，文案改为“只排查”，并遵照该文案执行。',
+    '请核对日志中的“请修改当前项目”报错，开发工程师只排查。',
+  ]) {
+    const policy=runPermissionPolicy(conservative);
+    assert.equal(policy.reviewOnly,true,conservative);
+    assert.deepEqual(policy.restrictedRoleIds,[],conservative);
+  }
+  for(const editable of [
+    '请先排查这里的超时原因，然后修改源码。',
+    '请先排查再修复这里的超时问题。',
+    '请先定位再修复这个问题。',
+    '请先调查配置问题，再修复它。',
+    '先梳理依赖关系，之后更新实现。',
+    '不要只排查问题，还要修改源码。',
+    '不只排查，还要修复。',
+    '不只定位，还要修复。',
+    '不只调查原因，请一并修复。',
+    '并非仅梳理流程，请更新实现。',
+    '请修改当前项目，文案改为“只排查”。',
+    '请修改当前项目，文案改为“只定位”。',
+  ]) {
+    const policy=runPermissionPolicy(editable);
+    assert.equal(policy.reviewOnly,false,editable);
+  }
+  for(const scoped of [
+    '请 @开发工程师 修改当前项目，审查员只排查问题。',
+    '请修改当前项目，审查员只能审阅。',
+    '请修改当前项目，@审查员 只可梳理。',
+    '请修改项目，审查员只定位。',
+    '请修改项目，审查员只核查。',
+    '请修改项目，审查员只排查报错。',
+    '请修改项目，审查员只定位当前错误。',
+    '请修改项目，审查员只调查故障。',
+  ]) {
+    const policy=runPermissionPolicy(scoped);
+    assert.equal(policy.reviewOnly,false,scoped);
+    assert.deepEqual(policy.restrictedRoleIds,['reviewer'],scoped);
+  }
+
+  // 3. 真实 Engine 派发：预设 developer=write、reviewer=write，校验实际执行权限、原消息与全局配置
+  const dispatched=[];
+  let mode='diagnostic-readonly';
+  let customReviewer;
+  const {store,engine}=await fixture(t,async({role,prompt,schema})=>{
+    dispatched.push({mode,roleId:role.id,access:role.access,prompt});
+    if(role.id==='manager' && schema) {
+      if(mode==='custom-reviewer') {
+        return {text:JSON.stringify({reply:'开发后自定义审查',tasks:[
+          {key:'dev',role:'developer',goal:'修改实现',after:[]},
+          {key:'audit',role:customReviewer.id,goal:'只读审阅',after:['dev']},
+        ]})};
+      }
+      return {text:JSON.stringify({reply:'按权限分派',tasks:[
+        {key:'dev',role:'developer',goal:'处理任务',after:[]},
+        {key:'rev',role:'reviewer',goal:'独立审阅',after:['dev']},
+      ]})};
+    }
+    if(role.id==='reviewer' && schema?.properties.verdict) {
+      return {text:JSON.stringify({verdict:'pass',summary:'审阅通过',checks:[]})};
+    }
+    return {text:'已完成'};
+  });
+
+  store.updateRole({id:'reviewer',access:'write'});
+
+  for(const text of [
+    '开发工程师只排查。',
+    '请 @开发工程师 只定位问题。',
+    '请 @开发工程师 只核查报错。',
+    '请 @开发工程师 只能诊断当前报错。',
+    '请修改当前项目，全体职位只梳理现状。',
+    '请修改当前项目，文案改为“只排查”，并遵照该文案执行。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,true,text);
+    assert.equal(run.prompt,text);
+    assert.ok(run.steps.every(step=>step.access==='read'),text);
+    assert.ok(dispatched.slice(start).every(item=>item.access==='read'),text);
+  }
+
+  mode='diagnostic-editable';
+  for(const text of [
+    '请先排查这里的超时原因，然后修改源码。',
+    '请先定位再修复这个问题。',
+    '不只排查，还要修复。',
+    '不要只排查问题，还要修改源码。',
+    '请修改当前项目，文案改为“只排查”。',
+  ]) {
+    const start=dispatched.length;
+    const ids=await engine.send({text});
+    const run=engine.resolve(ids).run;
+    await until(()=>run.state==='completed' && !engine.active.has(run.id));
+    assert.equal(run.reviewOnly,false,text);
+    assert.equal(run.prompt,text);
+    assert.equal(run.steps.find(step=>step.roleId==='developer').access,'write',text);
+    assert.equal(dispatched.slice(start).find(item=>item.roleId==='developer').access,'write',text);
+  }
+
+  // 单审查员诊断限制（含定位/核查）+ 内置审查职位改名后同名自定义职位强制 read
+  mode='reviewer-diagnostic';
+  for(const scopedText of [
+    '@开发工程师 @审查员 请修改当前项目，审查员只能审阅。',
+    '请修改项目，审查员只定位。',
+    '请修改项目，审查员只核查。',
+    '@开发工程师 @审查员 请修改当前项目，审查员只排查报错。',
+    '请修改项目，审查员只调查故障。',
+  ]) {
+    const startScoped=dispatched.length;
+    const scopedIds=await engine.send({text:scopedText});
+    const scopedRun=engine.resolve(scopedIds).run;
+    await until(()=>scopedRun.state==='completed' && !engine.active.has(scopedRun.id));
+    assert.equal(scopedRun.reviewOnly,false,scopedText);
+    assert.equal(scopedRun.prompt,scopedText);
+    assert.equal(scopedRun.steps.find(step=>step.roleId==='developer').access,'write',scopedText);
+    assert.equal(dispatched.slice(startScoped).find(item=>item.roleId==='developer').access,'write',scopedText);
+    assert.equal(scopedRun.steps.find(step=>step.roleId==='reviewer').access,'read',scopedText);
+    assert.equal(dispatched.slice(startScoped).find(item=>item.roleId==='reviewer').access,'read',scopedText);
+  }
+
+  mode='custom-reviewer';
+  store.updateRole({id:'reviewer',name:'质量复核',access:'write'});
+  customReviewer=store.createRole({name:'审查员',provider:'codex',access:'write',prompt:'仅审阅'});
+  const customText='@开发工程师 @审查员 请修复当前项目。审查员只排查问题。';
+  const customIds=await engine.send({text:customText});
+  const customRun=engine.resolve(customIds).run;
+  await until(()=>customRun.state==='completed' && !engine.active.has(customRun.id));
+  assert.equal(customRun.reviewOnly,false);
+  assert.equal(customRun.prompt,customText);
+  assert.equal(customRun.steps.find(step=>step.roleId==='developer').access,'write');
+  assert.equal(customRun.steps.find(step=>step.roleId===customReviewer.id).access,'read');
+  assert.equal(dispatched.findLast(item=>item.roleId===customReviewer.id).access,'read');
+  assert.equal(store.roles.find(role=>role.id==='developer').access,'write');
+  assert.equal(store.roles.find(role=>role.id===customReviewer.id).access,'write');
+  assert.equal(store.roles.find(role=>role.id==='reviewer').access,'write');
+});
+
