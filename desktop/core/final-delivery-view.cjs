@@ -49,6 +49,22 @@ function existingVerificationAttention(run,browser,test,verification) {
     verificationFailed(verification) && !['browser','test'].includes(verification.kind);
 }
 
+function readOnlyExecutionNote(run) {
+  if(!run || run.state!=='completed' || run.parallel || run.proposalId ||
+    run.workflow || run.source?.workflowId || run.source?.kind==='workflow') return '';
+  const steps=Array.isArray(run.steps)?run.steps:[];
+  if(!steps.length || !steps.some(step=>step?.state==='completed') ||
+    !steps.every(step=>step?.state==='completed' || step?.state==='skipped') ||
+    !steps.every(step=>step?.access==='read')) return '';
+  const required=run.requiredTest && Array.isArray(run.verifications)
+    ? run.verifications.findLast(record=>record?.kind==='test' && record.required && record.scriptId===run.requiredTest)
+    : null;
+  const verifiedCurrentState=required?.workbenchTest===true && required.state==='passed' && required.exitCode===0;
+  return verifiedCurrentState
+    ? '本轮职位按只读权限执行；必跑测试通过仅反映执行时的项目状态。'
+    : '本轮职位按只读权限执行。';
+}
+
 function finalDeliveryView(run) {
   const steps=run.steps || [];
   const records=run.verifications;
@@ -66,7 +82,8 @@ function finalDeliveryView(run) {
     ?steps.findLast(step=>step.state==='completed' && step.output?.trim()):undefined;
   const directReply=ordinary && !multiRole && finalReply && canAnswer(finalReply) && deliversReply(finalReply)
     ?finalReply:undefined;
-  return {collaboration,finalReply,saveableReply:result || recordableReply || directReply,browser,test,verification};
+  const readOnlyNote=readOnlyExecutionNote(run);
+  return {collaboration,finalReply,saveableReply:result || recordableReply || directReply,browser,test,verification,readOnlyNote};
 }
 
 function finalChanges(run,project) {
@@ -84,4 +101,4 @@ function finalChanges(run,project) {
   return [...latest];
 }
 
-module.exports={finalDeliveryView,finalChanges,ordinaryCollaboration,taskTitle,verificationKind,verificationStatus};
+module.exports={finalDeliveryView,finalChanges,ordinaryCollaboration,readOnlyExecutionNote,taskTitle,verificationKind,verificationStatus};

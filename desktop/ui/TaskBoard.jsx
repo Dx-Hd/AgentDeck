@@ -106,7 +106,7 @@ function TaskGroup({id,label,rows,heading,onOpen}) {
             data-proposal-id={row.proposalId} data-step-id={row.stepId} data-record-id={row.recordId} data-state={id}>
             <span className="task-board-row-icon" data-kind={row.kind}><Icon name={row.kind==='parallel'?'branch':row.kind==='visual'?'screen':'messages'} size={17}/></span>
             <span className="task-board-row-body"><strong title={row.title}>{row.title}</strong>
-              <span title={row.project}><Icon name="folder" size={13}/>{projectName(row.project)}{row.detail && ' · '+row.detail}</span>
+              <span title={row.detail?[row.project,row.detail].filter(Boolean).join(' · '):row.project}><Icon name="folder" size={13}/>{projectName(row.project)}{row.detail && <> · <span className="task-board-row-detail" data-testid={'task-board-detail-'+row.runId}>{row.detail}</span></>}</span>
             </span>
             {stamp && <time dateTime={stamp.iso} title={stamp.full}>{stamp.short}</time>}
             <span className="task-board-row-action">{row.reviewContinuation?'补做验证':action}<Icon name="chevron" size={13}/></span>

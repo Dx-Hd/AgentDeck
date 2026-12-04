@@ -2,7 +2,7 @@
 
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {requiredTestError,reviewContinuationError}=require('./project-verification.cjs');
-const {ordinaryCollaboration,taskTitle}=require('./final-delivery-view.cjs');
+const {ordinaryCollaboration,readOnlyExecutionNote,taskTitle}=require('./final-delivery-view.cjs');
 const {unresolvedVerifications,verificationFailed,verificationKey,verificationLabel}=require('./verification-results.cjs');
 const {receiptId}=require('./history-search-content.cjs');
 
@@ -150,7 +150,8 @@ function getTaskBoard(threads,options) {
       const candidate=run.proposalId && edits.get(run.id);
       const edit=candidate?.id===run.proposalId?candidate:null;
       const completedAt=recent?completionTime(run,edit):0;
-      const entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed'}):runEntry(run,edit,run===latest);
+      const completedDetail=completedAt?readOnlyExecutionNote(run):'';
+      const entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed',...(completedDetail?{detail:completedDetail}:{})}):runEntry(run,edit,run===latest);
       const {at,kind,status,stepId,panel,detail,recordId,reviewStep}=entry || {};
       if(!status) continue;
       const expectedAttempt=reviewStep?.attempt || 1;

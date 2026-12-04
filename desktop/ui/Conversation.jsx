@@ -310,7 +310,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
     {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
       const steps=run.steps || [];
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
-      const {collaboration,finalReply,saveableReply,browser,test,verification}=finalDeliveryView(run);
+      const {collaboration,finalReply,saveableReply,browser,test,verification,readOnlyNote}=finalDeliveryView(run);
       const selected=hit?.runId===run.id?hit:null;
       const runHit=selected?.scope==='run'?selected:null;
       const ciRepair=run.source?.kind==='ci-repair';
@@ -414,6 +414,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             {copyDelivery}
             {saveDelivery}
           </div>
+          {readOnlyNote && <p className="run-access-note" data-testid={'run-access-note-'+run.id}>{readOnlyNote}</p>}
           <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
           {reply(result)}
         </div>}
@@ -435,6 +436,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <RecoveryLog recovery={run.recovery} policy={run.source?.recoveryPolicy} steps={steps} testId={'recovery-log-'+run.id}/>
         {!failedDelivery && receipt}
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
+        {!result && readOnlyNote && <p className="run-access-note" data-testid={'run-access-note-'+run.id}>{readOnlyNote}</p>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {!gitInHeading && gitEntry}
           {verification && verification!==singleAutomationFailure && !verificationReview && !attentionChecks && !finalChecks.length &&

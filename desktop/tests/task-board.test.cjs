@@ -3,7 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {getTaskBoard}=require('../core/task-board.cjs');
-const {finalDeliveryView}=require('../core/final-delivery-view.cjs');
+const {finalDeliveryView,readOnlyExecutionNote}=require('../core/final-delivery-view.cjs');
 
 const run=(id,state='completed',extra={})=>({id,state,createdAt:100,steps:[],...extra});
 const thread=(id,runs,visualEdits=[])=>({id,title:id,project:`C:/projects/${id}`,runs,visualEdits});
@@ -300,4 +300,148 @@ test('a matching non-required retest restores a run to the latest 40 at the time
   assert.deepEqual(rows.slice(0,2).map(row=>[row.runId,row.updatedAt]),[['rechecked',300],['ordinary-39',239]]);
   assert.equal(rows.at(-1).runId,'ordinary-1');
   assert.deepEqual(getTaskBoard(records),[]);
+});
+
+test('read-only execution note marks ordinary completed read-only runs and required test scope without reading bodies or logs',()=>{
+  const baseNote='本轮职位按只读权限执行。';
+  const testedNote='本轮职位按只读权限执行；必跑测试通过仅反映执行时的项目状态。';
+  const lazyStep=(id,extra={})=>({
+    id,roleId:'developer',roleName:'开发工程师',access:'read',state:'completed',
+    get output(){throw new Error('do not read step output');},
+    get rawOutput(){throw new Error('do not read step rawOutput');},
+    get diff(){throw new Error('do not read step diff');},
+    ...extra,
+  });
+  const lazyTest=(extra={})=>({
+    id:'req-1',kind:'test',required:true,scriptId:'npm:test:review',workbenchTest:true,state:'passed',exitCode:0,finishedAt:320,
+    get log(){throw new Error('do not read verification log');},
+    ...extra,
+  });
+
+  const singleAnalysis=run('single-analysis','completed',{finishedAt:300,steps:[lazyStep('s1')]});
+  const multiReadOnly=run('multi-readonly','completed',{finishedAt:310,steps:[
+    lazyStep('m1',{roleId:'developer',roleName:'开发工程师'}),
+    lazyStep('m2',{roleId:'reviewer',roleName:'审查员',state:'skipped'}),
+    lazyStep('m3',{roleId:'manager',roleName:'项目经理',kind:'summary'}),
+  ]});
+  const verifiedRequired=run('verified-required','completed',{
+    finishedAt:330,requiredTest:'npm:test:review',
+    steps:[lazyStep('v1'),lazyStep('v2',{roleId:'reviewer',roleName:'审查员'})],
+    verifications:[
+      lazyTest({id:'req-old',state:'failed',exitCode:1,finishedAt:305}),
+      lazyTest({id:'req-latest',finishedAt:325}),
+      lazyTest({id:'other-non-required',required:false,state:'failed',exitCode:1,scriptId:'npm:lint',finishedAt:328}),
+    ],
+  });
+  const nonWorkbenchReceipt=run('non-workbench','completed',{
+    finishedAt:340,requiredTest:'npm:test:review',
+    steps:[lazyStep('nw1')],
+    verifications:[lazyTest({workbenchTest:false})],
+  });
+  const nonZeroExitReceipt=run('nonzero-exit','completed',{
+    finishedAt:345,requiredTest:'npm:test:review',
+    steps:[lazyStep('nz1')],
+    verifications:[lazyTest({exitCode:1})],
+  });
+  const missingWorkbenchFlag=run('missing-workbench','completed',{
+    finishedAt:348,requiredTest:'npm:test:review',
+    steps:[lazyStep('mw1')],
+    verifications:[{kind:'test',required:true,scriptId:'npm:test:review',state:'passed',exitCode:0,finishedAt:347}],
+  });
+  const unmatchedRequired=run('unmatched-required','completed',{
+    finishedAt:350,requiredTest:'npm:test:review',
+    steps:[lazyStep('ur1')],
+    verifications:[
+      lazyTest({required:false}),
+      lazyTest({scriptId:'npm:test'}),
+    ],
+  });
+  const latestRequiredFailed=run('latest-required-failed','completed',{
+    finishedAt:355,requiredTest:'npm:test:review',
+    steps:[lazyStep('lrf1')],
+    verifications:[
+      lazyTest({id:'old-pass',finishedAt:350}),
+      lazyTest({id:'new-fail',state:'failed',exitCode:1,finishedAt:352}),
+    ],
+  });
+
+  assert.equal(readOnlyExecutionNote(singleAnalysis),baseNote);
+  assert.equal(readOnlyExecutionNote(multiReadOnly),baseNote);
+  assert.equal(readOnlyExecutionNote(verifiedRequired),testedNote);
+  assert.equal(readOnlyExecutionNote(nonWorkbenchReceipt),baseNote);
+  assert.equal(readOnlyExecutionNote(nonZeroExitReceipt),baseNote);
+  assert.equal(readOnlyExecutionNote(missingWorkbenchFlag),baseNote);
+  assert.equal(readOnlyExecutionNote(unmatchedRequired),baseNote);
+  assert.equal(readOnlyExecutionNote(latestRequiredFailed),baseNote);
+
+  const mixedWrite=run('mixed-write','completed',{finishedAt:360,steps:[
+    lazyStep('w1',{access:'write'}),lazyStep('w2',{roleId:'reviewer',access:'read'}),
+  ]});
+  const unknownAccess=run('unknown-access','completed',{finishedAt:365,steps:[
+    lazyStep('u1',{access:undefined}),
+  ]});
+  const legacyNoSteps=run('legacy-no-steps','completed',{finishedAt:370});
+  delete legacyNoSteps.steps;
+  const onlySkipped=run('only-skipped','completed',{finishedAt:375,steps:[lazyStep('sk1',{state:'skipped'})]});
+  const failedRun=run('failed-run','failed',{finishedAt:380,steps:[lazyStep('f1')]});
+  const cancelledRun=run('cancelled-run','cancelled',{finishedAt:385,steps:[lazyStep('c1')]});
+  const runningRun=run('running-run','running',{steps:[lazyStep('r1')]});
+  const parallelRun=run('parallel-run','completed',{finishedAt:390,parallel:{state:'unchanged'},steps:[lazyStep('p1')]});
+  const visualRun=run('visual-run','completed',{finishedAt:395,proposalId:'draft-1',steps:[lazyStep('vs1')]});
+  const workflowField=run('workflow-field','completed',{finishedAt:400,workflow:{id:'wf-1',name:'流程'},steps:[lazyStep('wf1')]});
+  const workflowSourceId=run('workflow-source-id','completed',{finishedAt:405,source:{kind:'automation',workflowId:'wf-2'},steps:[lazyStep('wf2')]});
+  const workflowSourceKind=run('workflow-source-kind','completed',{finishedAt:410,source:{kind:'workflow',id:'wf-3'},steps:[lazyStep('wf3')]});
+  const legacyInvalidStepStates=[
+    ['legacy-step-failed','failed'],
+    ['legacy-step-cancelled','cancelled'],
+    ['legacy-step-interrupted','interrupted'],
+    ['legacy-step-running','running'],
+    ['legacy-step-queued','queued'],
+    ['legacy-step-unknown','mystery'],
+    ['legacy-step-missing',undefined],
+  ].map(([id,badState],index)=>run(id,'completed',{finishedAt:415+index,steps:[
+    lazyStep(id+'-ok'),lazyStep(id+'-bad',{roleId:'reviewer',roleName:'审查员',state:badState}),
+  ]}));
+
+  for(const skipped of [mixedWrite,unknownAccess,legacyNoSteps,onlySkipped,failedRun,cancelledRun,runningRun,
+    parallelRun,visualRun,workflowField,workflowSourceId,workflowSourceKind,...legacyInvalidStepStates]) {
+    assert.equal(readOnlyExecutionNote(skipped),'',skipped.id);
+  }
+
+  const boardRows=getTaskBoard([thread('readonly',[
+    singleAnalysis,multiReadOnly,
+    run('verified-board','completed',{
+      finishedAt:335,requiredTest:'npm:test:review',
+      steps:[lazyStep('vb1'),lazyStep('vb2',{roleId:'reviewer',roleName:'审查员'})],
+      verifications:[lazyTest({id:'req-board',finishedAt:332})],
+    }),
+    nonWorkbenchReceipt,mixedWrite,unknownAccess,legacyNoSteps,onlySkipped,
+    parallelRun,visualRun,workflowField,workflowSourceId,workflowSourceKind,
+    ...legacyInvalidStepStates,
+  ],[edit('draft-1','visual-run',{state:'accepted',acceptedAt:396})])],{view:'completed'});
+
+  assert.equal(byRun(boardRows,'single-analysis').detail,baseNote);
+  assert.equal(byRun(boardRows,'multi-readonly').detail,baseNote);
+  assert.equal(byRun(boardRows,'verified-board').detail,testedNote);
+  assert.equal(byRun(boardRows,'non-workbench').detail,baseNote);
+  for(const id of ['mixed-write','unknown-access','legacy-no-steps','only-skipped',
+    'parallel-run','visual-run','workflow-field','workflow-source-id','workflow-source-kind',
+    ...legacyInvalidStepStates.map(item=>item.id)]) {
+    assert.equal(byRun(boardRows,id).detail,undefined,id);
+  }
+
+  const viewSingle=run('view-single','completed',{steps:[{id:'s1',roleId:'developer',access:'read',state:'completed',output:'分析完成'}]});
+  const viewMulti=run('view-multi','completed',{requiredTest:'npm:test',steps:[
+    {id:'d1',roleId:'developer',access:'read',state:'completed',output:'未修改文件'},
+    {id:'r1',roleId:'reviewer',access:'read',state:'completed',verdict:'pass',output:'已核对'},
+  ],verifications:[{kind:'test',required:true,scriptId:'npm:test',workbenchTest:true,state:'passed',exitCode:0}]});
+  const viewWrite=run('view-write','completed',{steps:[{id:'w1',roleId:'developer',access:'write',state:'completed',output:'已修改'}]});
+  const viewLegacyBadStep=run('view-legacy-bad-step','completed',{steps:[
+    {id:'lb1',roleId:'developer',access:'read',state:'completed',output:'分析完成'},
+    {id:'lb2',roleId:'reviewer',access:'read',state:'failed',output:'异常步骤'},
+  ]});
+  assert.equal(finalDeliveryView(viewSingle).readOnlyNote,baseNote);
+  assert.equal(finalDeliveryView(viewMulti).readOnlyNote,testedNote);
+  assert.equal(finalDeliveryView(viewWrite).readOnlyNote,'');
+  assert.equal(finalDeliveryView(viewLegacyBadStep).readOnlyNote,'');
 });

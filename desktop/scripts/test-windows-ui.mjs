@@ -27,6 +27,7 @@ const fingerprintInputs = [
 ];
 const suites = [
   ['smoke-delivery-record-ui.cjs', 'agentdeck-delivery-ui-'],
+  ['smoke-readonly-result-ui.cjs', 'agentdeck-readonly-result-'],
   ['smoke-automation-delivery-record-ui.cjs', 'agentdeck-automation-delivery-ui-'],
   ['smoke-tray-overview.cjs', 'ad-tray-'],
   ['smoke-recovery-pages.cjs', 'agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'],
