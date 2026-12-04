@@ -72,6 +72,7 @@ async function main() {
     await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', '--agentdeck-overview-reopened'));
     await runSmoke('smoke-saved-review-ui.cjs', runElectron('agentdeck-saved-review-', '--agentdeck-saved-review-reopened'));
     await runSmoke('smoke-dispatch-access-ui.cjs', runElectron('agentdeck-dispatch-access-'));
+    await runSmoke('smoke-composer-order-ui.cjs', runElectron('agentdeck-composer-order-'));
     await runSmoke('smoke-project-team-ui.cjs', runElectron('agentdeck-project-team-'));
     await runSmoke('smoke-history-search-ui.cjs', runElectron('agentdeck-search-ui-'));
     await runSmoke('smoke-codex-rate-limits.cjs', runElectron('agentdeck-codex-rate-ui-'));

@@ -1,8 +1,12 @@
 import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {Avatar, Icon, projectName, useProviderName} from './components.jsx';
-import {RoundModels, modelName, roleProfile, useVisibleCatalogs} from './ModelChoices.jsx';
+import {RoundModels, draftContext, modelName, roleProfile, useVisibleCatalogs} from './ModelChoices.jsx';
 import {ChatConditions} from './DeliveryConditions.jsx';
 import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
+
+const developThenReview={id:'develop-then-review',label:'开发后审查'};
+export const developThenReviewLine='分工顺序：开发完成后再审查。';
+export const hasDevelopThenReviewLine=text=>text.split('\n').some(line=>line.trim()===developThenReviewLine);
 
 function mentionAt(text,caret) {
   const slice=text.slice(0, caret);
@@ -14,7 +18,7 @@ function mentionAt(text,caret) {
 }
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer}) {
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer}) {
   const providerName=useProviderName();
   const input=useRef(null);
   const composer=useRef(null);
@@ -32,9 +36,16 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const target=steerSteps.find(item=>item.id===steerTarget) || steerSteps[0];
   const mention=supplementing?null:mentionAt(text,caret);
   const anchor=mention ? mention.start+'|'+mention.query : '';
-  const choices=mention ? roles.filter(role=>role.name.toLocaleLowerCase().includes(mention.query.toLocaleLowerCase())) : [];
+  const query=mention?.query.toLocaleLowerCase();
+  const choices=mention ? roles.filter(role=>role.name.toLocaleLowerCase().includes(query))
+    .map(role=>({id:role.id,label:role.name,role})) : [];
+  const members=['developer','reviewer'].map(id=>roles.find(role=>role.id===id));
+  if(project && mention && developThenReview.label.includes(query) && members.every(role=>
+    role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available))) {
+    choices.push(developThenReview);
+  }
   const showMenu=Boolean(focused && mention && dismissed!==anchor && choices.length);
-  useVisibleCatalogs(catalogs,showMenu?choices.map(r=>roleProfile(r,overrides).provider):[]);
+  useVisibleCatalogs(catalogs,showMenu?choices.filter(choice=>choice.role).map(choice=>roleProfile(choice.role,overrides).provider):[]);
   const index=Math.min(selected,Math.max(0,choices.length-1));
   const disabled=!text.trim() || !project || pending;
 
@@ -79,17 +90,41 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     if(showMenu) document.getElementById('mention-item-'+index)?.scrollIntoView({block:'nearest'});
   },[index,showMenu]);
 
-  function replace(from,to,value) {
-    const next=from+value.length;
+  function edit(value,next,ordered=false) {
     caretAfterEdit.current=next;
-    setText(text.slice(0,from)+value+text.slice(to));
+    setText(value,ordered);
     setCaret(next);
     setSelected(0);
     setDismissed('');
     input.current?.focus();
   }
-  function pick(role) {
-    if (mention) replace(mention.start,caret,'@'+role.name+' ');
+  function replace(from,to,value) {
+    edit(text.slice(0,from)+value+text.slice(to),from+value.length);
+  }
+  function pick(choice) {
+    if(!mention) return;
+    if(choice.role) {
+      replace(mention.start,caret,'@'+choice.role.name+' ');
+      return;
+    }
+    const before=text.slice(0,mention.start), after=text.slice(caret);
+    const {ids}=draftContext(before+after,mentionRoles);
+    const missing=members.filter(role=>!ids.has(role.id));
+    const names=missing.map(role=>'@'+role.name).join(' ');
+    const prefix=names && before && !/\s$/.test(before)?' ':'';
+    const insertion=names?prefix+names+(/^\s/.test(after)?'':' '):'';
+    let value=before+insertion+after;
+    let next=before.length+insertion.length;
+    // A trigger in a code span cannot introduce named roles there.
+    if(names) {
+      const inserted=draftContext(value,mentionRoles).ids;
+      if(missing.some(role=>!inserted.has(role.id))) {
+        value=names+' '+before+after;
+        next=names.length+1+before.length;
+      }
+    }
+    if(!hasDevelopThenReviewLine(value)) value+=(value.endsWith('\n')?'':'\n')+developThenReviewLine;
+    edit(value,next,true);
   }
   function insertMention() {
     const field=input.current;
@@ -125,11 +160,13 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   return <div className="composer-wrap">
     <div className="composer" ref={composer} onFocusCapture={positionPickers} onPointerDownCapture={positionPickers}>
       {showMenu && <div className="mention-picker" id="role-picker" role="listbox" aria-label="选择职位" data-testid="mention-picker">
-        {choices.map((role,i)=>{
-          const profile=roleProfile(role,overrides);
-          const model=modelName(catalogs.entries[profile.provider],profile.model);
-          return <button key={role.id} id={'mention-item-'+i} role="option" type="button" tabIndex={-1} aria-selected={i===index} className={i===index?'picked':''} data-testid={'mention-'+role.id} onMouseDown={e=>e.preventDefault()} onMouseEnter={()=>setSelected(i)} onClick={()=>pick(role)}>
-            <Avatar role={role} small/><strong>{role.name}</strong><span className="mention-model" title={model}>{model}</span><span className="mention-tool">· {providerName(profile.provider)}</span>
+        {choices.map((choice,i)=>{
+          const profile=choice.role && roleProfile(choice.role,overrides);
+          const model=profile && modelName(catalogs.entries[profile.provider],profile.model);
+          return <button key={choice.id} id={'mention-item-'+i} role="option" type="button" tabIndex={-1} aria-selected={i===index} className={i===index?'picked':''} data-testid={'mention-'+choice.id} onMouseDown={e=>e.preventDefault()} onMouseEnter={()=>setSelected(i)} onClick={()=>pick(choice)}>
+            {choice.role?<Avatar role={choice.role} small/>:<Icon name="route" size={16}/>}<strong>{choice.label}</strong>
+            {profile?<><span className="mention-model" title={model}>{model}</span><span className="mention-tool">· {providerName(profile.provider)}</span></>
+              :<span className="mention-model">{members.map(role=>role.name).join(' → ')}</span>}
           </button>;
         })}
       </div>}

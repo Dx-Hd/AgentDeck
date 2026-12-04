@@ -5,7 +5,7 @@ import {filterHistory, historyBlocks, historyTime, pageHistory, visibleHistory} 
 import {WorkspaceHistory} from './workspace-history.mjs';
 import {storageRead,storageWrite} from './preferences.mjs';
 import {projectTeamKey,projectRolesFor} from '../core/project-team.cjs';
-import Composer from './Composer.jsx';
+import Composer, {hasDevelopThenReviewLine} from './Composer.jsx';
 import {Inspector, StarterActions, Transcript} from './Conversation.jsx';
 import {ProjectPanel} from './ProjectPanel.jsx';
 import EnvironmentPanel from './EnvironmentPanel.jsx';
@@ -350,8 +350,14 @@ function App() {
   function updateDraft(update) {
     setDrafts(all=>({...all,[draftKey]:update(all[draftKey] || emptyDraft)}));
   }
-  function changeText(value) {
-    updateDraft(old=>({...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:old.focus && draftContext(old.text,enabledRoles).key===draftContext(value,enabledRoles).key?old.focus:''}));
+  function changeText(value,ordered=false) {
+    updateDraft(old=>{
+      const context=draftContext(value,enabledRoles);
+      const developThenReview=(ordered || old.developThenReview) && hasDevelopThenReviewLine(value) &&
+        context.ids.has('developer') && context.ids.has('reviewer');
+      const keepFocus=ordered || old.focus && draftContext(old.text,enabledRoles).key===context.key;
+      return {...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:keepFocus?old.focus:'',developThenReview:Boolean(developThenReview)};
+    });
   }
   function composePlugin(command) {
     const role=enabledRoles.find(item=>item.id===command.roleId);
@@ -480,7 +486,7 @@ function App() {
       const next=await refresh();
       selectThread('');
       const key=newDraftKey(next.project);
-      setDrafts(all=>({...all,[key]:{...(all[key] || emptyDraft),text:samplePrompt(next.roles),pluginCommands:[],focus:''}}));
+      setDrafts(all=>({...all,[key]:{...(all[key] || emptyDraft),text:samplePrompt(next.roles),pluginCommands:[],focus:'',developThenReview:false}}));
       requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
     });
   }
@@ -490,12 +496,13 @@ function App() {
     const origin=selected;
     await act('send',async()=>{
       const activeOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
-      const result=await api.send({threadId:thread?.id || '',text:prompt,modelOverrides:activeOverrides,pluginCommands:draft.pluginCommands,acceptance:draft.acceptance || null});
+      const result=await api.send({threadId:thread?.id || '',text:prompt,modelOverrides:activeOverrides,pluginCommands:draft.pluginCommands,
+        acceptance:draft.acceptance || null,...(draft.developThenReview?{developThenReview:true}:{})});
       setDrafts(all=>{
         const current=all[draftKey] || emptyDraft;
         const unchanged=current.text===text;
         return {...all,[draftKey]:{...current,text:unchanged?'':current.text,pluginCommands:unchanged?[]:current.pluginCommands,
-          acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,
+          acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,developThenReview:!unchanged && current.developThenReview,
           overrides:current.overrides===overrides?{}:current.overrides,focus:current===draft?'':current.focus}};
       });
       if(selectedRef.current===origin) {
@@ -699,7 +706,7 @@ function App() {
         <Composer text={text} setText={changeText} roles={enabledRoles} project={project} activeRun={active} pending={pending.size>0 || contextBusy} onSend={send} onSupplement={api.addRunSupplement?sendSupplement:undefined} onCancel={cancelRun} onProject={pickProject} resetKey={draftKey} catalogs={catalogs} modelRole={modelRole} overrides={overrides} onModelRole={id=>updateDraft(old=>({...old,focus:id}))} onProfile={selectProfile}
           onQueue={api?.sendQueuedSupplement?()=>sendSupplement('next'):undefined} onSteer={api?.steerRunSupplement?id=>sendSupplement('steer',id):undefined}
           acceptance={draft.acceptance} onAcceptance={acceptance=>updateDraft(old=>({...old,acceptance}))}
-          tools={snapshot.tools} parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
+          tools={snapshot.tools} mentionRoles={snapshot.roles} parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
         {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
         visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}

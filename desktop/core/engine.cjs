@@ -299,7 +299,7 @@ class Engine {
     if(thread?.runs.some(r=>live(r.state) || this.active.has(r.id))) throw new Error('当前对话的上一轮仍在执行。');
     return thread || {id:randomUUID(),title:text.replace(/[\r\n]+/g,' ').slice(0,34),project,createdAt:now(),updatedAt:now(),runs:[]};
   }
-  async send({threadId='',text,modelOverrides,acceptance}={},source=null) {
+  async send({threadId='',text,modelOverrides,acceptance,developThenReview}={},source=null) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
     text=text.trim();
     const thread=await this.prepareThread(threadId,text);
@@ -307,7 +307,8 @@ class Engine {
     const disabled=this.store.projectRoles(thread.project).find(role=>role.enabled===false && named.includes(role.id));
     if(disabled) throw new Error(`职位「${disabled.name}」已停用，请先启用或选择其他职位。`);
     const roles=this.store.rolesForRun(modelOverrides,thread.project);
-    return this.startRun(thread,text,roles,named,null,source,acceptance);
+    const ordered=developThenReview===true && named.includes('developer') && named.includes('reviewer');
+    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered);
   }
   automationReceipt(source) {
     if(source?.kind!=='automation') return null;
@@ -359,13 +360,14 @@ class Engine {
     thread.title=workflow.name.slice(0,100);
     return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,workflow);
   }
-  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null) {
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false) {
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
     if(this.closing || thread.runs.some(r=>live(r.state))) throw new Error('当前对话暂时无法接受新任务。');
     const requested=named.filter(id=>id!=='manager');
     const rework=source?.kind==='diff-review',ciRepair=source?.kind==='ci-repair';
     const run={id:randomUUID(),prompt:text,roles,mentions:requested,reviewOnly:ciRepair?false:P.reviewOnly(rework?source.note:text),noDelegation:ciRepair || rework || P.noDelegation(text),handoffVersion:1,
       createdAt:now(),state:'queued',error:'',steps:[]};
+    if(developThenReview) run.developThenReview=true;
     const team=!edit && !parallel && this.store.projectTeam(thread.project);
     if(team?.requiredTest) run.requiredTest=team.requiredTest;
     if(team?.autoReviewTest && !workflow && !run.reviewOnly && (!source || ['followup','automation'].includes(source.kind))) {
@@ -1153,7 +1155,7 @@ class Engine {
     return undefined;
   }
   addPlan(run,step,result) {
-    const {reply,tasks}=P.validatePlan(P.jsonReply(result),run.roles,run.mentions);
+    const {reply,tasks}=P.validatePlan(P.jsonReply(result),run.roles,run.mentions,run.developThenReview);
     const items=new Map();
     step.output=reply || '已分派 '+tasks.length+' 个步骤。';
     for(const task of tasks) {

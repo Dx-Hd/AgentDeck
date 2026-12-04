@@ -1,0 +1,273 @@
+'use strict';
+
+const {app,BrowserWindow}=require('electron');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {setTimeout:delay}=require('node:timers/promises');
+const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
+if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-composer-order-[a-f\d]{32}$/.test(path.basename(root)) ||
+    path.basename(profile)!=='profile' || fs.existsSync(path.join(profile,'workspace.sqlite')) ||
+    [root,profile].some(dir=>fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink())) {
+  console.error('Composer 分工回归需要新的隔离测试目录。');app.exit(1);return;
+}
+
+const desktop=path.join(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..'),'desktop');
+const project=path.join(fs.realpathSync(root),'project');
+const delivery=path.join(project,'delivery.txt');
+const {Store}=require(path.join(desktop,'core/store.cjs'));
+const team={roleIds:['manager','developer','reviewer'],profiles:{
+  developer:{provider:'codex',model:'project-developer'},
+  reviewer:{provider:'antigravity',model:'project-reviewer'},
+},reviewFallback:{provider:'codex',model:'project-fallback'}};
+fs.mkdirSync(project);
+fs.mkdirSync(profile,{recursive:true});
+const seed=new Store(path.join(profile,'workspace.sqlite'));
+try {
+  seed.set('project',project);
+  seed.setRoleEnabled('reviewer',false);
+} finally {seed.close();}
+
+let reviewConnected=true, useFallback=false;
+const plans=[], calls=[];
+const providers=require(path.join(desktop,'core/providers.cjs'));
+const createProviders=providers.createProviders;
+providers.createProviders=(...args)=>({...createProviders(...args),
+  findBinary:id=>path.join(root,id+'.exe'),
+  async probeTools() {
+    return [
+      {id:'codex',available:true,path:path.join(root,'codex.exe'),access:['read','write']},
+      {id:'antigravity',available:reviewConnected,path:path.join(root,'antigravity.exe'),access:['read']},
+    ];
+  },
+  async listModels({provider}) {
+    const models=provider==='codex'?['project-developer','project-fallback','round-developer']:['project-reviewer'];
+    return {defaultModel:models[0],models:models.map(id=>({id}))};
+  },
+  async runStep({role,schema,project:cwd,prompt}) {
+    assert.equal(cwd,project);
+    if(schema?.properties.tasks) {
+      plans.push(prompt);
+      // Intentionally return the reviewer first, without any dependency.
+      return {text:JSON.stringify({reply:'已分工',tasks:[
+        {key:'check',role:'reviewer',goal:'审查交付',after:[]},
+        {key:'edit',role:'developer',goal:'处理交付',after:[]},
+      ]})};
+    }
+    if(role.id==='manager') return {text:'已汇总'};
+    calls.push([role.id,role.access,role.model,Boolean(schema?.properties.verdict)]);
+    if(role.access==='write') fs.writeFileSync(delivery,'开发已写入\n');
+    else assert.match(prompt,/本次只读，不修改文件/);
+    if(schema?.properties.verdict) {
+      assert.equal(fs.readFileSync(delivery,'utf8'),'开发已写入\n');
+      if(useFallback && role.model==='project-reviewer') return {text:''};
+      return {text:JSON.stringify({verdict:'pass',summary:'已核对交付',checks:[]})};
+    }
+    return {text:'已完成'};
+  },
+});
+require(path.join(desktop,'main.cjs'));
+
+async function wait(label,read) {
+  const end=Date.now()+12000;
+  while(Date.now()<end) {const value=await read();if(value)return value;await delay(30);}
+  throw new Error('等待超时：'+label);
+}
+
+async function verify() {
+  await app.whenReady();
+  const win=await wait('工作台窗口',()=>BrowserWindow.getAllWindows().find(item=>
+    item.webContents.getURL().endsWith('/compiled/index.html')));
+  const web=win.webContents;
+  web.setBackgroundThrottling(false);
+  web.debugger.attach('1.3');
+  const cdp=(method,params)=>web.debugger.sendCommand(method,params);
+  await cdp('Emulation.setFocusEmulationEnabled',{enabled:true});
+  const dom=(fn,...args)=>web.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const id=name=>'[data-testid="'+name+'"]';
+  const read=(name,property)=>dom((selector,key)=>document.querySelector(selector)?.[key],id(name),property);
+  const click=name=>dom(selector=>document.querySelector(selector).click(),id(name));
+  async function mouse(name) {
+    const point=await dom(selector=>{
+      const node=document.querySelector(selector);
+      node.scrollIntoView({block:'nearest'});
+      const box=node.getBoundingClientRect();
+      const x=Math.round(box.x+box.width/2),y=Math.round(box.y+box.height/2);
+      return {x,y,hit:node.contains(document.elementFromPoint(x,y))};
+    },id(name));
+    assert.ok(point.hit,name+' 应能由鼠标点中');
+    const {x,y}=point;
+    await cdp('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
+    for(const type of ['mousePressed','mouseReleased']) {
+      await cdp('Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1});
+    }
+  }
+  async function key(key,windowsVirtualKeyCode) {
+    for(const type of ['rawKeyDown','keyUp']) await cdp('Input.dispatchKeyEvent',{type,key,windowsVirtualKeyCode});
+  }
+  const setField=(name,value,caret=value.length)=>dom((selector,value,caret)=>{
+    const field=document.querySelector(selector);
+    field.focus();
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field),'value').set.call(field,value);
+    if(field.setSelectionRange) field.setSelectionRange(caret,caret);
+    field.dispatchEvent(new Event(field.tagName==='SELECT'?'change':'input',{bubbles:true}));
+  },id(name),value,caret);
+  const draft=(value,caret)=>setField('prompt',value,caret);
+  const text=()=>read('prompt','value');
+  const picker=()=>read('mention-picker','tagName');
+  const combo='mention-develop-then-review';
+  const order='分工顺序：开发完成后再审查。';
+  const named='@开发工程师 @审查员 ';
+  const task='请修复示例入口。\n审查阶段仅查看/只读。';
+  const snapshot=()=>dom(()=>window.agentDeck.snapshot());
+  const waitPicker=()=>wait('职位选择器',picker);
+  const waitCombo=()=>wait('开发后审查快捷项',()=>read(combo,'tagName'));
+  const assertFocus=()=>dom(()=>document.activeElement?.id).then(value=>assert.equal(value,'task-prompt'));
+  const saveTeam=value=>dom((project,team)=>window.agentDeck.saveProjectTeam({project,team}),project,value);
+  await wait('草稿载入',()=>read('prompt','tagName'));
+  await draft('@');
+  await waitPicker();
+  assert.equal(await read(combo,'tagName'),undefined,'默认配置缺少启用审查');
+  assert.equal(await read('mention-reviewer','tagName'),undefined);
+  await click('nav-roles');
+  await click('toggle-role-reviewer');
+  await wait('重新启用审查',async()=>await read('toggle-role-reviewer','textContent')==='停用');
+  await click('nav-chat');
+  await saveTeam({...team,roleIds:['manager','reviewer'],profiles:{reviewer:team.profiles.reviewer}});
+  await draft('');
+  await draft('@');
+  await waitPicker();
+  await wait('项目未纳入开发',async()=>await read('mention-developer','tagName')===undefined);
+  assert.equal(await read(combo,'tagName'),undefined);
+  await saveTeam(team);
+  await waitCombo();
+  reviewConnected=false;
+  await dom(()=>window.agentDeck.refreshTools());
+  await wait('项目审查执行工具断开',async()=>await read(combo,'tagName')===undefined);
+  assert.equal(await read('mention-reviewer','tagName'),'BUTTON','单职位入口仍沿用现有行为');
+  reviewConnected=true;
+  await dom(()=>window.agentDeck.refreshTools());
+  await waitCombo();
+  console.log('PASS 默认职位停用、项目未纳入职位和项目审查执行工具断开时隐藏组合。');
+
+  await draft('@开发');
+  await wait('单职位结果',()=>read('mention-developer','tagName'));
+  await key('Tab',9);
+  assert.equal(await text(),'@开发工程师 ');
+  await assertFocus();
+  await draft(task,0);
+  await mouse('insert-mention');
+  await waitCombo();
+  await mouse(combo);
+  assert.equal(await text(),named+task+'\n'+order);
+  await assertFocus();
+  assert.equal(await read('prompt','selectionStart'),named.length);
+  const typed='补充草稿。';
+  await cdp('Input.insertText',{text:typed});
+  assert.equal(await text(),named+typed+task+'\n'+order);
+  assert.equal((await snapshot()).threads.length,0,'选择职位不派活');
+  console.log('PASS 鼠标点击 @ 和组合，保留多行正文、光标和可编辑性。');
+
+  await cdp('Input.dispatchMouseEvent',{type:'mouseMoved',x:1,y:1});
+  await draft('＠审查员 '+task+'\n@');
+  await waitCombo();
+  await wait('菜单从第一项开始',async()=>await dom(()=>document.querySelector('#role-picker [aria-selected="true"]')?.id)==='mention-item-0');
+  await key('ArrowUp',38);
+  await wait('上键选中组合',async()=>await dom(selector=>document.querySelector(selector).getAttribute('aria-selected'),id(combo))==='true');
+  await cdp('Input.imeSetComposition',{text:'开',selectionStart:1,selectionEnd:1});
+  await key('Enter',13);
+  assert.equal((await snapshot()).threads.length,0,'IME Enter 不应派活');
+  assert.ok(!(await text()).includes(order),'IME Enter 不应选中快捷项');
+  await cdp('Input.imeSetComposition',{text:'',selectionStart:0,selectionEnd:0});
+  // The composer suppresses Enter briefly after composition ends.
+  await delay(80);
+  await draft('＠审查员 '+task+'\n@');
+  await waitCombo();
+  await draft('＠审查员 '+task+'\n@开发后审查');
+  await waitCombo();
+  await key('Tab',9);
+  assert.equal(await text(),'＠审查员 '+task+'\n@开发工程师 \n'+order);
+  const complete=await text();
+  await draft(complete+'\n@开发后');
+  await waitCombo();
+  await key('Enter',13);
+  assert.equal((await text()).trimEnd(),complete);
+  await assertFocus();
+  assert.equal(plans.length,0);
+  console.log('PASS 上键、Tab、Enter、IME 与部分或全部已点名去重。');
+
+  // Set a temporary model and an acceptance condition before selecting the shortcut.
+  await draft(task,0);
+  await click('composer-model');
+  await wait('本轮模型设置',()=>read('round-role','tagName'));
+  await setField('round-role','developer');
+  await wait('项目开发模型',async()=>await read('round-model','value')==='project-developer');
+  await setField('round-model','round-developer');
+  await click('composer-verification');
+  await wait('验收条件',()=>read('composer-verification-reply','tagName'));
+  await setField('composer-verification-reply','已汇总');
+  await click('composer-verification-save');
+  await draft(task,0);
+  await mouse('insert-mention');
+  await waitCombo();
+  await mouse(combo);
+  assert.match(await read('composer-model','textContent'),/round-developer/);
+  assert.equal(await read('composer-verification','textContent'),'已设验收');
+  const orderedText=await text();
+  async function sendAndWait(label) {
+    const previous=new Set((await snapshot()).threads.flatMap(thread=>thread.runs.map(run=>run.id)));
+    await mouse('send');
+    return wait(label,async()=>{
+      const runs=(await snapshot()).threads.flatMap(thread=>thread.runs);
+      return runs.find(run=>!previous.has(run.id) && !['queued','running'].includes(run.state));
+    });
+  }
+  useFallback=true;
+  const ordered=await sendAndWait('快捷项派活完成');
+  assert.equal(ordered.state,'completed',ordered.error);
+  assert.equal(ordered.prompt,orderedText);
+  assert.equal(ordered.reviewOnly,false);
+  assert.equal(ordered.acceptance.replyContains,'已汇总');
+  assert.deepEqual(ordered.steps.map(step=>[step.roleId,step.kind,step.access]),[
+    ['manager','plan','read'],['developer','work','write'],['reviewer','review','read'],['manager','summary','read'],
+  ]);
+  assert.ok(ordered.steps[2].dependsOn.includes(ordered.steps[1].id));
+  assert.match(plans[0],/用户选择了「开发后审查」/);
+  assert.deepEqual(calls.splice(0),[
+    ['developer','write','round-developer',false],
+    ['reviewer','read','project-reviewer',true],
+    ['reviewer','read','project-fallback',true],
+  ]);
+  console.log('PASS 实际发送先开发再审查，保留临时开发模型、验收条件、项目审查及备用模型。');
+
+  useFallback=false;
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft(orderedText);
+  const manual=await sendAndWait('手工输入相同文字派活完成');
+  assert.equal(manual.state,'completed',manual.error);
+  assert.equal(manual.prompt,ordered.prompt);
+  assert.equal(manual.reviewOnly,ordered.reviewOnly);
+  assert.doesNotMatch(plans[1],/用户选择了「开发后审查」/);
+  const manualReview=manual.steps.find(step=>step.roleId==='reviewer');
+  const manualDeveloper=manual.steps.find(step=>step.roleId==='developer');
+  assert.equal(manualReview.kind,'work');
+  assert.ok(!manualReview.dependsOn.includes(manualDeveloper.id));
+  assert.ok(calls.some(call=>call[0]==='developer' && call[2]==='project-developer'));
+
+  await click('new-thread');
+  const readOnly='先提交方案，本轮禁止写入文件。';
+  await draft('@'+readOnly,1);
+  await waitCombo();
+  await key('ArrowUp',38);
+  await key('Enter',13);
+  const analysis=await sendAndWait('只读快捷项派活完成');
+  assert.equal(analysis.state,'completed',analysis.error);
+  assert.equal(analysis.reviewOnly,true);
+  assert.equal(analysis.steps[1].access,'read');
+  assert.equal(analysis.steps[2].access,'read');
+  assert.ok(analysis.steps[2].dependsOn.includes(analysis.steps[1].id));
+  console.log('PASS 相同原文保留既有权限判定和手工点名行为；整轮只读仍按快捷项顺序执行。');
+  app.quit();
+}
+
+verify().catch(error=>{console.error(error);app.exit(1);});

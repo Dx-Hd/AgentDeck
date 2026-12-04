@@ -824,6 +824,38 @@ test('Chinese mentions and actual dependency graphs are checked before execution
   assert.throws(()=>validatePlan(reply,defaults,[]),/等待/);
 });
 
+test('the Composer shortcut orders real review after development without changing ordinary dispatch or read-only access',async t=>{
+  const calls=[];
+  const {engine}=await fixture(t,async({role,schema,prompt})=>{
+    if(schema?.properties.tasks) {
+      calls.push(prompt.includes('用户选择了「开发后审查」'));
+      return {text:JSON.stringify({reply:'分工',tasks:[
+        {key:'review',role:'reviewer',goal:'核对交付文件',after:[]},
+        {key:'edit',role:'developer',goal:'处理交付文件',after:[]},
+      ]})};
+    }
+    if(role.id!=='manager') calls.push([role.id,role.access]);
+    return {text:schema?.properties.verdict?JSON.stringify({verdict:'pass',summary:'核对通过',checks:[]}):'已完成'};
+  });
+  const text='@开发工程师 @审查员 请修复入口。审查阶段仅查看/只读。\n分工顺序：开发完成后再审查。';
+  for(const [ordered,readOnly] of [[true,false],[false,false],[true,true]]) {
+    const prompt=readOnly?text+'\n本轮禁止写入文件。':text;
+    const ids=await engine.send({text:prompt,developThenReview:ordered});
+    const {run}=engine.resolve(ids);
+    await until(()=>!['queued','running'].includes(run.state));
+    assert.equal(run.state,'completed',run.error);
+    assert.equal(run.prompt,prompt);
+    assert.equal(run.reviewOnly,readOnly);
+    const developer=run.steps.find(step=>step.roleId==='developer');
+    const reviewer=run.steps.find(step=>step.roleId==='reviewer');
+    assert.equal(reviewer.dependsOn.includes(developer.id),ordered);
+    assert.equal(reviewer.kind,ordered && !readOnly?'review':'work');
+    const development=['developer',readOnly?'read':'write'];
+    const review=['reviewer','read'];
+    assert.deepEqual(calls.splice(0),ordered?[true,development,review]:[false,review,development]);
+  }
+});
+
 test('project-specific teams apply to normal dispatch with isolated defaults and respect round overrides',async t=>{
   const calls=[];
   const {dir,engine}=await fixture(t,async call=>{calls.push(call);return {text:'已检查'};});

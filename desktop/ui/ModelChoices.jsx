@@ -67,7 +67,7 @@ export function draftContext(text,roles) {
     const role=byLength.find(r=>match[1].startsWith(r.name));
     if(role) ids.add(role.id);
   }
-  return {key:Array.from(ids).sort().join('|'),roleId:ids.size===1?[...ids][0]:roles.find(r=>r.id==='manager')?.id || roles[0]?.id};
+  return {ids,key:Array.from(ids).sort().join('|'),roleId:ids.size===1?[...ids][0]:roles.find(r=>r.id==='manager')?.id || roles[0]?.id};
 }
 
 export function roleProfile(role,overrides) {

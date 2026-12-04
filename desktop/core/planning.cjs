@@ -84,7 +84,7 @@ function jsonReply(text) {
   catch { throw new Error('工具返回的结构化结果无法读取，可以重试此步骤。'); }
 }
 
-function validatePlan(value,roles,requested) {
+function validatePlan(value,roles,requested,developThenReview=false) {
   if (!value || typeof value.reply!=='string' || !Array.isArray(value.tasks) || value.tasks.length>8) throw new Error('项目经理需要返回答复和最多 8 个子任务。');
   const allowed=new Set(roles.filter(r=>r.id!=='manager' && r.enabled!==false).map(r=>r.id));
   const tasks=value.tasks.map(raw=>({
@@ -94,6 +94,10 @@ function validatePlan(value,roles,requested) {
   const keys=new Set(tasks.map(t=>t.key));
   if (keys.size!==tasks.length || tasks.some(t=>!t.key || !allowed.has(t.role) || !t.goal || !t.after || t.after.some(k=>!keys.has(k)))) throw new Error('项目经理返回了无效的职位或任务依赖。');
   if (requested.length && (requested.some(id=>!tasks.some(t=>t.role===id)) || tasks.some(t=>!requested.includes(t.role)))) throw new Error('项目经理的分工和你点名的职位不一致。');
+  if(developThenReview) {
+    const development=tasks.filter(task=>task.role==='developer').map(task=>task.key);
+    for(const task of tasks) if(task.role==='reviewer') task.after=[...new Set([...task.after,...development])];
+  }
   const ordered=[], done=new Set();
   while(ordered.length<tasks.length) {
     const next=tasks.find(t=>!done.has(t.key) && t.after.every(k=>done.has(k)));
@@ -212,6 +216,7 @@ function plannerPrompt(thread,run,step,supplements=[]) {
     '你是这段项目对话的项目经理。用简体中文。你的职责是回答或分派工作，始终只读。'+run.roles.find(r=>r.id==='manager').prompt,
     '你能委派的职位如下。role 字段必须用等号左边的 ID。\n'+roles,
     run.mentions.length ? '用户明确点名这些职位：'+run.mentions.join(', ')+'。每个都要有对应任务，仅派给这些职位。' : '简单问题可直接给出最终答复并返回空 tasks。需要专业分工或写文件的工作应生成真实子任务，读写权限由调度器执行。',
+    run.developThenReview?'用户选择了「开发后审查」。每个 reviewer 步骤的 after 都应包含所有 developer 步骤的 key，开发步骤不等待审查。':'',
     run.reviewOnly?'用户本轮只要评审、分析或方案，每个职位只能读取和提出建议。':'按用户明确的实施范围分工。',
     '输出一个 JSON 对象 {"reply":"直接答复或一句具体的安排","tasks":[{"key":"s1","role":"designer","goal":"该职位要交付什么及验收条件","after":[]}]}。每项用唯一 key。独立只读任务可以没有相互依赖，依赖前一人的产物或先后指示时把前项 key 写进 after。审查修改应依赖开发步骤。最多 8 项。',
     recentHistory(thread,run), '用户本轮的原话：\n'+run.prompt,supplementPrompt(supplements),retryContext(step,run),
