@@ -170,13 +170,13 @@ function History({rule,onOpenThread,overview,api}) {
 }
 
 export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,onOpenOverviewTask,initialOverview,api,
-  startupPreference,onStartupChange,focusRuleId,workflowTemplates=[],plugins=[],initialWorkflow,onConsumeWorkflow,onOpenWorkflow,onOpenPack,tools=[],checks={},catalogs}) {
+  showOverview,startupPreference,onStartupChange,focusRuleId,workflowTemplates=[],plugins=[],initialWorkflow,onConsumeWorkflow,onOpenWorkflow,onOpenPack,tools=[],checks={},catalogs}) {
   const rules=automations?.rules || [];
   const overview=automations?.overview?.entries || [];
   const attentionCount=automations?.overview?.counts?.attention ?? overview.filter(entry=>entry.category==='attention').length;
   const [area,setArea]=useState(()=>{
     if(focusRuleId || initialCommand || initialWorkflow) return 'rules';
-    return initialOverview?'overview':readAutomationArea();
+    return initialOverview || showOverview?'overview':readAutomationArea();
   });
   const [attentionOnly,setAttentionOnly]=useState(initialOverview?.attentionOnly ?? false);
   const [restore,setRestore]=useState(initialOverview);

@@ -74,7 +74,7 @@ api.subscribe=callback=>{
 };
 api.subscribeNavigation=callback=>{
   if(typeof callback!=='function') return ()=>{};
-  const listener=(_event,page)=>{if(page==='automations') callback(page);};
+  const listener=(_event,page)=>{if(page==='automations' || page==='automation-overview') callback(page);};
   ipcRenderer.on('deck:navigate',listener);
   return ()=>ipcRenderer.removeListener('deck:navigate',listener);
 };

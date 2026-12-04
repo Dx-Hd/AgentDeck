@@ -72,6 +72,7 @@ async function main() {
     };
     await runSmoke('smoke-delivery-record-ui.cjs', runElectron('agentdeck-delivery-ui-'));
     await runSmoke('smoke-automation-delivery-record-ui.cjs', runElectron('agentdeck-automation-delivery-ui-'));
+    await runSmoke('smoke-tray-overview.cjs', runElectron('ad-tray-'));
     await runSmoke('smoke-recovery-pages.cjs', runElectron('agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'));
     await runSmoke('smoke-saved-review-ui.cjs', runElectron('agentdeck-saved-review-', '--agentdeck-saved-review-reopened'));
     await runSmoke('smoke-dispatch-access-ui.cjs', runElectron('agentdeck-dispatch-access-'));

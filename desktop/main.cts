@@ -96,11 +96,11 @@ function appearanceChanged() {
   broadcastSettings(()=>({appearance:appearance()}));
 }
 
-function showWorkbench(page?:string) {
+function showWorkbench(page?:'automations'|'automation-overview') {
   if(!window || window.isDestroyed()) return;
   if(window.isMinimized()) window.restore();
   window.show(); window.focus();
-  if(page==='automations') window.webContents.send('deck:navigate',page);
+  if(page) window.webContents.send('deck:navigate',page);
 }
 
 function ensureTray() {
@@ -111,6 +111,7 @@ function ensureTray() {
     tray.setContextMenu(Menu.buildFromTemplate([
       {label:'打开工作台',click:()=>showWorkbench()},
       {label:'查看自动化',click:()=>showWorkbench('automations')},
+      {label:'运行总览',click:()=>showWorkbench('automation-overview')},
       {type:'separator'},
       {label:'退出 AgentDeck',click:()=>app.quit()},
     ]));

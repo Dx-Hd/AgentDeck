@@ -191,6 +191,7 @@ function App() {
   const [page,setPage]=useState('chat');
   const [overviewNavigation,setOverviewNavigation]=useState(null);
   const [automationVisit,setAutomationVisit]=useState(0);
+  const [showAutomationOverview,setShowAutomationOverview]=useState(false);
   const [boardRecent,setBoardRecent]=useState(false);
   const [boardRecentProject,setBoardRecentProject]=useState('');
   const [searchFilters,setSearchFilters]=useState(emptySearch),[searchFocus,setSearchFocus]=useState(null),[searchRequest,setSearchRequest]=useState(0);
@@ -247,7 +248,10 @@ function App() {
     return ()=>clearTimeout(timer);
   },[notice]);
   function navigate(dest) {
+    const openOverview=dest==='automation-overview';
+    if(openOverview) dest='automations';
     setOverviewNavigation(null);
+    setShowAutomationOverview(openOverview);
     setSearchFocus(null);
     if(dest==='search')setSearchRequest(n=>n+1);
     if(dest==='automations')setAutomationVisit(n=>n+1);
@@ -730,7 +734,7 @@ function App() {
         {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
         visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
-        onOpenOverviewTask={openOverviewExecution} initialOverview={overviewNavigation?.view}
+        onOpenOverviewTask={openOverviewExecution} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
