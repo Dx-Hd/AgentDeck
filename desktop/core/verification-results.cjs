@@ -15,6 +15,17 @@ const originalReviewLabels={
   recovered:'原审查自动续审通过',
 };
 
+function originalReviewTarget(step) {
+  const record=step?.originalReviewContinuation;
+  const history=step?.attemptHistory;
+  if(step?.kind!=='review' || step.access!=='read' || typeof step.id!=='string' || !step.id ||
+      !Number.isSafeInteger(record?.originalAttempt) || record.originalAttempt<1 ||
+      !Number.isSafeInteger(record.attempt) || record.attempt!==record.originalAttempt+1 || !Array.isArray(history) ||
+      !history.some(item=>item?.attempt===record.originalAttempt) ||
+      (step.attempt!==record.attempt && !history.some(item=>item?.attempt===record.attempt))) return;
+  return {stepId:step.id,attempt:record.attempt};
+}
+
 const verificationFailed=record=>record?.state==='failed' || record?.state==='interrupted';
 const verificationKind=record=>record.kind==='browser'?'浏览器验证':
   record.preReview?'审查前测试':record.automaticReview?'自动补测':record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
@@ -71,4 +82,4 @@ function verificationLabel(record) {
 }
 
 module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications,completedVerificationFailure,
-  preReviewTestLabels,originalReviewLabels,legacyNpmScriptId};
+  preReviewTestLabels,originalReviewLabels,originalReviewTarget,legacyNpmScriptId};

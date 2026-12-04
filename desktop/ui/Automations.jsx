@@ -147,7 +147,7 @@ function RuleEditor({initial,project,roles,workflowTemplates,plugins,tools,check
   </dialog>;
 }
 
-function History({rule,onOpenThread,overview,api}) {
+function History({rule,onOpenThread,onOpenOriginalReview,overview,api}) {
   return <section className="automation-history" aria-label="运行记录" data-testid={'automation-history-'+rule.id}>
     <h4>运行记录</h4>
     {rule.history.length===0?<p className="automation-muted">首次运行后，可以在这里查看结果和任务对话。</p>:
@@ -162,7 +162,8 @@ function History({rule,onOpenThread,overview,api}) {
           {entry.deliveryPreview && <p className="automation-delivery-preview" data-testid={'automation-history-delivery-preview-'+entry.runId}>{entry.deliveryPreview}</p>}
           <AutomaticReviewStatus review={entry.autoReview} testId={'automation-history-auto-review-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
-          <OriginalReviewStatus review={entry.originalReview} testId={'automation-history-original-review-'+entry.runId}/>
+          <OriginalReviewStatus review={entry.originalReview} testId={'automation-history-original-review-'+entry.runId}
+            onOpen={entry.threadId && entry.runId?target=>onOpenOriginalReview(entry.threadId,entry.runId,target):undefined}/>
           <PreReviewTestStatus test={entry.preReviewTest} testId={'automation-history-pre-review-test-'+entry.runId}
             onOpenLog={recordId=>onOpenThread(entry.threadId,entry.runId,recordId)}/>
           <DeliveryRecordStatus record={entry.deliveryRecord} canRetry={entry.canRetryDelivery} threadId={entry.threadId} runId={entry.runId}
@@ -173,7 +174,7 @@ function History({rule,onOpenThread,overview,api}) {
   </section>;
 }
 
-export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,onOpenOverviewTask,initialOverview,api,
+export default function Automations({automations,roles=[],project='',initialCommand,onConsumeCommand,onOpenThread,onOpenOverviewTask,onOpenOriginalReview,initialOverview,api,
   showOverview,startupPreference,onStartupChange,focusRuleId,workflowTemplates=[],plugins=[],initialWorkflow,onConsumeWorkflow,onOpenWorkflow,onOpenPack,tools=[],checks={},catalogs}) {
   const rules=automations?.rules || [];
   const overview=automations?.overview?.entries || [];
@@ -296,7 +297,7 @@ export default function Automations({automations,roles=[],project='',initialComm
         {confirm===current.id && <div className="automation-confirm"><p>删除「{current.name}」及此处的运行记录？已创建的任务仍可从左侧项目打开。</p>
           <div><button type="button" className="subtle" onClick={()=>setConfirm('')}>取消</button>
             <button type="button" className="subtle" disabled={Boolean(busy)} onClick={()=>act('remove',async()=>{await api.removeAutomation(current.id);setConfirm('');})} data-testid="automation-confirm-remove">删除规则</button></div></div>}
-        <History rule={current} onOpenThread={onOpenThread} overview={overview} api={api}/>
+        <History rule={current} onOpenThread={onOpenThread} onOpenOriginalReview={onOpenOriginalReview} overview={overview} api={api}/>
       </article>}
     </div>}
     <section className="automation-background" aria-label="后台运行"><div><Icon name="screen" size={16}/><strong>后台运行</strong></div>

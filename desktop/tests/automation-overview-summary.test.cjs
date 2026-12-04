@@ -209,3 +209,81 @@ test('pre-review summaries follow the current write, preserve original attempt b
   check();
   assert.deepEqual(automations.snapshot().rules[0].history[0].autoReview,{state:'unverified',recordId:latest.id});
 });
+
+test('original review projections preserve actual send, outcome and recovery boundaries in both automation views',()=>{
+  const current=run('original-review',now-1000,'running');
+  const first={attempt:1,state:'failed',output:'',sessionId:'same-session',finishedAt:now-800};
+  const record={originalAttempt:1,attempt:2,sessionId:first.sessionId,verificationId:'receipt',state:'connecting'};
+  const review={id:'original',kind:'review',access:'read',state:'running',attempt:2,attemptHistory:[first],
+    sessionId:first.sessionId,originalReviewContinuation:record};
+  current.steps=[review];
+  const own={id:'own',project,runs:[current]};
+  const rule={id:current.source.id,project,history:[{occurrence:current.source.occurrence,at:current.createdAt,threadId:own.id,runId:current.id}]};
+  const store={settings:new Map([['automations.v1',[rule]]]),threads:new Map([[own.id,own]])};
+  const automations=new Automations({store,now:()=>now});
+  const target={stepId:'original',attempt:2};
+  function check(category,state,progress,expectedTarget=target) {
+    const {overview,rules}=automations.snapshot();
+    const entry=overview.entries[0];
+    assert.deepEqual([entry.category,entry.originalReview?.state,entry.progress,entry.originalReview?.target],
+      [category,state,progress,expectedTarget ?? undefined]);
+    assert.deepEqual(rules[0].history[0].originalReview,entry.originalReview);
+    return overview.revision;
+  }
+  check('running','connecting','正在连接原审查会话');
+  Object.assign(record,{state:'running',dispatchAt:now-700});
+  check('running','connecting','正在连接原审查会话');
+  record.submittedAt=now-690;
+  check('running','running','正在继续原审查（已发送）');
+  current.state=review.state=record.state='failed';
+  check('attention','failed');
+  for(const verdict of ['fail','unverified']) {
+    record.verdict=verdict;
+    check('attention',verdict);
+  }
+  delete record.verdict;
+  delete record.submittedAt;
+  check('attention','unsent');
+  Object.assign(record,{state:'completed',verdict:'pass',submittedAt:now-690,finishedAt:now-600});
+  Object.assign(review,{state:'completed',verdict:'pass'});
+  check('attention');
+  current.state='completed';
+  const recoveredRevision=check('recovered','recovered');
+  record.finishedAt=now-700;
+  check('delivered');
+  record.finishedAt=now-600;
+  review.sessionId='different-session';
+  check('delivered');
+  review.sessionId=record.sessionId;
+  record.manualContinuationAt=now-500;
+  check('delivered');
+  delete record.manualContinuationAt;
+  current.verifications=[{id:'manual',kind:'test',required:true,manualRecheck:true,state:'passed',finishedAt:now-500}];
+  check('delivered');
+  delete current.verifications;
+  current.deliveryCheckPending=true;
+  check('delivered');
+  delete current.deliveryCheckPending;
+  assert.equal(check('recovered','recovered'),recoveredRevision);
+
+  review.attemptHistory.push({attempt:2,state:'failed',finishedAt:now-600,sessionId:record.sessionId});
+  review.attempt=3;
+  current.recovery={scope:'project-review',used:1,events:[{stepId:review.id,attempt:3,at:now-550,status:'completed'}]};
+  check('recovered');
+  current.state=review.state='running';
+  current.recovery.events[0].status='running';
+  current.recovery.events[0].startedAt=now-500;
+  check('running',undefined,'正在审查（备用）');
+  current.state=review.state='completed';
+  current.recovery.events[0].status='completed';
+  current.recovery.manualContinuationAt=now-450;
+  const historicalRevision=check('delivered');
+  review.attemptHistory.pop();
+  assert.notEqual(check('delivered',undefined,undefined,null),historicalRevision);
+  delete review.originalReviewContinuation;
+  assert.equal(automations.snapshot().overview.entries[0].originalReview,undefined);
+  store.threads.delete(own.id);
+  const stale=automations.snapshot().rules[0].history[0];
+  assert.equal(stale.originalReview,undefined);
+  assert.equal(stale.state,'interrupted');
+});

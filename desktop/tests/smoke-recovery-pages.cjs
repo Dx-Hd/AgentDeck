@@ -24,6 +24,8 @@ const {reviewWriteVersion}=require(path.join(bundle,'desktop/core/project-verifi
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
 const logId='second-page-test',logText='第二页自动补测回执';
 const preLogId='second-page-pre-review-current',preLogText='第二页返工后的审查前测试回执';
+const originalReviewLink='overview-original-review-recent-66-open';
+const originalReviewDetail='detail-original-review-continuation-s-recent-66';
 const preview='本轮已完成第二页交付。',replyTail='完整原回复中保留的第二段。',foreignPreview='其他项目最终回复。';
 const singleFailure='项目测试（npm:test）失败',singleReply='单职位原交付正文。',singleLog='单职位项目测试的失败日志';
 let deliveryFile,saveChoice;
@@ -69,6 +71,13 @@ if(!reopened) {
       {id:'unbound-test',kind:'test',scriptId:'node:test',state:'passed',exitCode:0,workbenchTest:true,
         preReview:currentVersion,startedAt:at-65,finishedAt:at-64,log:'未绑定审查尝试的回执'},
     ];
+    // A subsequent manual action keeps the round in 已交付 while preserving the original continuation evidence.
+    const sessionId='original-session';
+    review.attemptHistory.push({attempt:2,state:'failed',provider:'antigravity',model:'review-model',sessionId,
+      startedAt:at-70,finishedAt:at-68,output:'',error:'观察到权限拒绝，未返回最终答复。',preReviewVerificationId:preLogId});
+    Object.assign(review,{attempt:3,provider:'antigravity',model:'review-model',sessionId,startedAt:at-67,
+      originalReviewContinuation:{state:'completed',verdict:'pass',originalAttempt:2,attempt:3,sessionId,
+        model:'review-model',verificationId:preLogId,submittedAt:at-66,finishedAt:at-65,manualContinuationAt:at-64}});
     const history=[reviewed,recent[65],recent[63]].map(entry=>{
       Object.assign(entry.source,{id:'review-rule',name:'审查测试历史'});
       return {occurrence:entry.source.occurrence,at:entry.createdAt,state:entry.state,trigger:'manual',threadId:'recent',runId:entry.id};
@@ -317,6 +326,27 @@ async function verify() {
   showTest({...progressTest,state:'failed',finishedAt:Date.now(),exitCode:1,log:'测试退出'});
   await wait('第二页保留已结束的测试结果',async()=>/^审查前测试失败/.test(await read(testStatus)));
   assert.equal(await read(page),'61–120 / 145');
+  const activeReview={...reviewStep,attempt:2,attemptHistory:[{attempt:1,state:'failed',output:''}]};
+  const continuation={state:'running',attempt:2,originalAttempt:1,dispatchAt:Date.now(),verificationId:progressTest.id};
+  const showOriginalReview=record=>updateProgress('running',[finishedWrite,{...activeReview,originalReviewContinuation:record}]);
+  showOriginalReview(continuation);
+  await wait('尚未确认发送时显示连接状态',async()=>(await read(row))==='正在连接原审查会话');
+  showOriginalReview({...continuation,submittedAt:Date.now()});
+  await wait('确认发送后显示原审查续审入口',async()=>(await read(row))==='正在继续原审查（已发送）' &&
+    (await read('overview-original-review-recent-70-open'))==='查看原审查记录');
+  await click('overview-original-review-recent-70-open');
+  await wait('运行中打开仍在执行的原审查步骤',async()=>/已发送/.test(await read('detail-original-review-continuation-active-review')));
+  await click('return-automation-overview');
+  await wait('运行中返回第二页并恢复入口焦点',async()=>(await read(page))==='61–120 / 145' &&
+    (await focused())==='overview-original-review-recent-70-open');
+  updateProgress('failed',[finishedWrite,{...activeReview,state:'failed',
+    originalReviewContinuation:{...continuation,state:'failed',submittedAt:Date.now()}}]);
+  await wait('失败后保留已发送的原审查记录入口',async()=>/^原审查续审失败/.test(await read('overview-original-review-recent-70')));
+  await click('overview-original-review-recent-70-open');
+  await wait('失败时仍打开产生续审记录的步骤',async()=>/继续后未完成审查/.test(await read('detail-original-review-continuation-active-review')));
+  await click('return-automation-overview');
+  await wait('失败时返回第二页并恢复入口焦点',async()=>(await read(page))==='61–120 / 145' &&
+    (await focused())==='overview-original-review-recent-70-open');
   liveEngine.save(originalThread);
   await wait('第二页恢复真实档案的原记录',async()=>(await read(row))==='已交付');
   console.log('PASS · 分页总览在第二页收到等待、并行和完成状态推送，页码保持不变。');
@@ -404,6 +434,26 @@ async function verify() {
     assert.equal(await read(back),undefined);
     await checkDeliveredFilters();
   }
+  async function checkOriginalReview(entry) {
+    await click(entry);
+    await wait('展开并定位到同轮的原审查步骤',async()=>(await read('step-s-recent-66','ariaExpanded'))==='true' &&
+      (await read('panel-tab-run','ariaSelected'))==='true' && (await focused())===originalReviewDetail);
+    assert.equal(await read('step-s-recent-144'),undefined);
+    assert.equal(await read('detail-attempt-history-s-recent-66','open'),true);
+    assert.match(await read('detail-attempt-history-s-recent-66'),/观察到权限拒绝，未返回最终答复/);
+    const detail=await read(originalReviewDetail);
+    assert.match(detail,/第 2 次观察到权限拒绝并以空正文结束/);
+    assert.match(detail,/第 3 次.*已发送/);
+    assert.ok(await dom(id=>{
+      const button=document.querySelector('.project-panel [data-testid="'+id+'"]');
+      if(!button) return false;
+      const box=button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+    },entry===originalReviewLink?back:'panel-close'));
+    await dom(id=>document.querySelector('[data-testid="'+id+'"] button').click(),originalReviewDetail);
+    await wait('原步骤打开直接绑定的回执日志',async()=>(await read('verification-log-'+preLogId))===preLogText);
+    assert.equal(await read('verification-log-unbound-test'),undefined);
+  }
   await click(task);
   await wait('窄窗打开第二页任务并保留完整原文',async()=>String(await read('run-recent-64')).includes(replyTail));
   await wait('任务返回入口获得焦点',async()=>(await focused())===back);
@@ -426,6 +476,22 @@ async function verify() {
   assert.equal(await read('verification-log-before-rework'),undefined);
   assert.equal(await read('verification-log-unbound-test'),undefined);
   await checkSecondPageReturn(preLog);
+
+  assert.equal(await read('overview-original-review-recent-63-open'),undefined);
+  await checkOriginalReview(originalReviewLink);
+  await checkSecondPageReturn(originalReviewLink);
+  const intactThread=liveStore.threads.get('recent');
+  liveStore.save({...intactThread,runs:intactThread.runs.map(item=>item.id!=='recent-66'?item:{
+    ...item,steps:item.steps.map(step=>({...step,originalReviewContinuation:undefined})),
+  })});
+  await click(originalReviewLink);
+  await wait('失效的步骤定位只显示已不可用提示',()=>read('original-review-unavailable'));
+  assert.equal(await read('step-s-recent-66','ariaExpanded'),'false');
+  assert.equal(await read(originalReviewDetail),undefined);
+  liveEngine.save(liveStore.threads.get('recent'));
+  await checkSecondPageReturn('automation-entry-task-recent-66');
+  liveEngine.save(intactThread);
+  await wait('恢复原审查记录后入口重新可用',()=>read(originalReviewLink));
 
   await click(log);
   await wait('再打开第二页测试日志',async()=>(await read('verification-log-'+logId))===logText);
@@ -540,6 +606,11 @@ async function verify() {
   await click('automation-history-pre-review-test-recent-66-log');
   await wait('规则历史打开同一份审查前测试回执',async()=>(await read('verification-log-'+preLogId))===preLogText);
   assert.equal(await read(back),undefined);
+  await enterAutomations('rules');
+  await wait('规则历史提供同一个续审定位',()=>read('automation-history-original-review-recent-66-open'));
+  assert.equal(await read('automation-history-original-review-recent-63-open'),undefined);
+  await checkOriginalReview('automation-history-original-review-recent-66-open');
+  assert.equal(await read(back),undefined);
 
   await click('nav-automations');
   await wait('普通主导航返回规则页',async()=>(await read('automation-rules-tab','ariaSelected'))==='true');
@@ -556,6 +627,10 @@ async function verify() {
   await wait('非分页总览初始显示 40 条',async()=>(await visibleCount())===40);
   await click('automation-overview-more');
   await wait('展开到 80 条',async()=>(await visibleCount())===80);
+  await checkOriginalReview(originalReviewLink);
+  await click(back);
+  await wait('打开原审查记录后恢复展开条数与入口焦点',async()=>(await visibleCount())===80 &&
+    (await focused())===originalReviewLink);
   await click(ruleLink);
   await wait('从展开列表查看规则',()=>read(back));
   await click(back);
@@ -608,6 +683,27 @@ async function verify() {
   await click('automation-overview-attention');
   await checkSavedFilters();
   liveStore.save(recentThread);
+  await dom(()=>window.agentDeck.toggleAutomation({id:'review-rule',enabled:false}));
+  await click('automation-overview-delivered');
+  await wait('恢复分页后可读取第二页',async()=>(await read('automation-overview-page'))==='1–60 / 144');
+  await click('automation-overview-more');
+  await wait('删除任务前保留第二页入口',()=>read(originalReviewLink));
+  liveStore.threads.delete('recent');
+  try {
+    await click(originalReviewLink);
+    await wait('任务被删除时显示找不到原对话',async()=>/找不到这条对话/.test(await read('chat-history-loading')));
+    assert.equal(await read(originalReviewDetail),undefined);
+    await click(back);
+    await wait('任务删除后可回到有效总览并聚焦总览标签',async()=>(await focused())==='automation-overview-tab' &&
+      (await dom(()=>document.querySelector('.overview-empty [role=status]')?.textContent))==='当前范围内没有「已交付」的运行。');
+    assert.equal(await read(originalReviewLink),undefined);
+  } finally {
+    liveEngine.save(recentThread);
+    await dom(()=>window.agentDeck.toggleAutomation({id:'review-rule',enabled:true}));
+  }
+  await click('automation-overview-attention');
+  await checkSavedFilters();
+  console.log('PASS · 双入口定位至同一轮的实际原审查步骤与回执，窄窗可返回，分页和展开状态及入口焦点恢复，失效步骤和被删任务安全回退。');
   console.log('PASS · 加载中、读取失败和无运行历史均沿用原提示，三个状态下不显示快捷入口。');
   console.log('PASS · 从待处理入口恢复全部运行、打开原任务并返回，主导航仍恢复用户偏好的规则页签。');
   console.log('PASS · 普通规则可编辑、暂停、启用和打开历史日志，通过主导航返回规则页。非分页总览从规则返回仍显示展开的 80 条，焦点回到原按钮。');

@@ -414,9 +414,15 @@ function App() {
       }
     }
   }
-  function openOverviewExecution(threadId,runId,verificationId,view) {
+  function openOriginalReview(threadId,runId,target) {
+    openExecution(threadId,runId);
+    setInspected({run:runId,step:null,panel:'run',originalReview:target});
+    setRailOpen(true);
+  }
+  function openOverviewExecution(threadId,runId,verificationId,view,originalReview) {
     if(!threadId || !runId) return;
-    openExecution(threadId,runId,verificationId);
+    if(originalReview) openOriginalReview(threadId,runId,originalReview);
+    else openExecution(threadId,runId,verificationId);
     setOverviewNavigation({threadId,view});
   }
   function returnToOverview() {
@@ -734,7 +740,7 @@ function App() {
         {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={setSearchFilters} onOpen={openSearchHit}
         visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
-        onOpenOverviewTask={openOverviewExecution} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
+        onOpenOverviewTask={openOverviewExecution} onOpenOriginalReview={openOriginalReview} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
@@ -760,7 +766,8 @@ function App() {
         onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence} overviewBack={overviewBackInPanel && overviewBack}
         environment={<EnvironmentPanel project={project} thread={thread} runId={inspected.run} stepId={inspected.step} plannedRole={plannedRole} plannedProfile={plannedProfile}
           tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
-        <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} onVerification={showVerification} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
+        <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} originalReview={inspected.originalReview}
+          onInspect={inspect} onOpenProject={id=>act('open',()=>api.openProject(id))} onArtifact={openArtifact} onRetry={retry} onVerification={showVerification} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
       </ProjectPanel></>}
     {retryRequest && <RetryModelDialog request={retryRequest} tools={snapshot.tools} checks={snapshot.connectionChecks}
       catalogs={catalogs} onSubmit={submitRetryModel} onClose={()=>setRetryRequest(null)}/>}

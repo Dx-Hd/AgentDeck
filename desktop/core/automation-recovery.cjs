@@ -8,7 +8,7 @@ const {overviewRanges,overviewTimeBounds}=require('./overview-time.cjs');
 const {reviewWriteVersion}=require('./project-verification.cjs');
 const {eventFor,isProjectReviewStep}=require('./run-recovery.cjs');
 const {isRequiredTestId}=require('./project-team.cjs');
-const {preReviewTestLabels,originalReviewLabels,verificationFailed}=require('./verification-results.cjs');
+const {preReviewTestLabels,originalReviewLabels,originalReviewTarget,verificationFailed}=require('./verification-results.cjs');
 const retiredKey = 'automationRetiredHistory.v1';
 const projectKey=value=>String(value || '').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 
@@ -84,6 +84,13 @@ function preReviewTestStatus(run) {
 
 function originalReviewStatus(run,delivery={}) {
   const step=run.steps?.find(item=>item.kind==='review' && isProjectReviewStep(item) && item.originalReviewContinuation);
+  // Later manual or backup attempts can change the run's outcome while the original record remains available.
+  const target=originalReviewTarget(step);
+  const status=originalReviewOutcome(run,step,delivery);
+  if(target || status) return {...status,target};
+}
+
+function originalReviewOutcome(run,step,delivery) {
   const record=step?.originalReviewContinuation;
   if(!record || !Number.isInteger(record.attempt) || step.attempt!==record.attempt) return;
   const submitted=Number.isFinite(record.submittedAt) && record.submittedAt>0;
@@ -203,7 +210,7 @@ function overview(store,rules,now) {
       record.category,record.error,record.runId,record.roleName,record.progress,record.waitingForProject,record.recovery.used,event?.at,event?.status,event?.finishedAt,
       record.recovery.lastStop?.at,record.recovery.manualContinuationAt,record.deliveryRecord?.state,
       record.deliveryRecord?.filename,record.deliveryRecord?.error,record.deliveryRecord?.retryError,record.deliveryRecord?.originalError,
-      record.autoReview?.state,record.autoReview?.recordId,record.originalReview?.state,record.preReviewTest?.state,record.preReviewTest?.recordId,
+      record.autoReview?.state,record.autoReview?.recordId,JSON.stringify(record.originalReview),record.preReviewTest?.state,record.preReviewTest?.recordId,
       record.preReviewTest?.hasLog,record.preReviewTest?.scriptId,record.preReviewTest?.reason,
       record.deliveryAttention,record.deliveryAttentionRecordId,record.deliveryPreview].join('\0')+'\n');
   }

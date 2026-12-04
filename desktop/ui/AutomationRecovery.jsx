@@ -101,8 +101,15 @@ export function PreReviewTestStatus({test,onOpenLog,testId,logOnly=false}) {
   </p>;
 }
 
-export function OriginalReviewStatus({review,testId}) {
-  return review && !review.stepId?<p data-testid={testId}>{originalReviewLabels[review.state]}</p>:null;
+export function OriginalReviewStatus({review,testId,onOpen}) {
+  const label=review?.stepId?undefined:originalReviewLabels[review?.state];
+  const canOpen=review?.target && onOpen;
+  if(!label && !canOpen) return null;
+  return <p data-testid={testId} className="original-review-status">
+    {label && <span>{label}</span>}
+    {canOpen && <button type="button" className="automation-link" data-testid={testId+'-open'}
+      onClick={()=>onOpen(review.target)}>查看原审查记录</button>}
+  </p>;
 }
 
 export function RecoveryLog({recovery,policy,steps=[],testId}) {
@@ -274,6 +281,7 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
         const taskId='automation-entry-task-'+id, reviewId='overview-auto-review-'+item.runId;
         const ruleId='automation-entry-rule-'+id;
         const testId='overview-pre-review-test-'+item.runId;
+        const originalReviewId='overview-original-review-'+id;
         const testAttention=item.preReviewTest && item.preReviewTest.recordId===item.deliveryAttentionRecordId;
         const openTask=(verificationId,focusId)=>onOpenTask(item.threadId,item.runId,verificationId,overviewPosition(index,focusId,taskId));
         return <li key={item.key || id} data-testid={'automation-entry-'+id}>
@@ -287,7 +295,9 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
             {item.deliveryPreview && <p className="automation-delivery-preview" data-testid={'overview-delivery-preview-'+id}>{item.deliveryPreview}</p>}
             <AutomaticReviewStatus review={item.autoReview} testId={reviewId}
               onOpenLog={recordId=>openTask(recordId,reviewId+'-log')}/>
-            <OriginalReviewStatus review={item.originalReview} testId={'overview-original-review-'+id}/>
+            <OriginalReviewStatus review={item.originalReview} testId={originalReviewId}
+              onOpen={item.threadId && item.runId?target=>onOpenTask(item.threadId,item.runId,undefined,
+                overviewPosition(index,originalReviewId+'-open',taskId),target):undefined}/>
             <PreReviewTestStatus test={item.preReviewTest} testId={testId}
               logOnly={Boolean(active && item.progress && item.preReviewTest?.state==='running')}
               onOpenLog={recordId=>openTask(recordId,testId+'-log')}/>

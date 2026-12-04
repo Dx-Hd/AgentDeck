@@ -9,7 +9,7 @@ import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
 import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
-import {completedVerificationFailure,verificationLabel} from '../core/verification-results.cjs';
+import {completedVerificationFailure,originalReviewTarget,verificationLabel} from '../core/verification-results.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -62,31 +62,38 @@ function ReviewSessionRecovery({record,state,error,testId}) {
   </div>;
 }
 
-function OriginalReviewContinuation({step,run,onInspect,onVerification,details=false}) {
+function OriginalReviewContinuation({step,run,onInspect,onVerification,details=false,reveal=false}) {
   const record=step.originalReviewContinuation;
+  const section=useRef(null);
+  useLayoutEffect(()=>{
+    if(!reveal || !section.current) return;
+    section.current.scrollIntoView({block:'start'});
+    section.current.focus({preventScroll:true});
+  },[reveal]);
   if(!record) return null;
+  const hasReceipt=record.verificationId && run.verifications?.some(item=>item?.id===record.verificationId && item.kind==='test');
   const outcomes={connecting:'正在连接原会话',running:'正在继续',completed:'继续后已完成审查',
     failed:'继续后未完成审查',cancelled:'继续已停止',interrupted:'继续已中断'};
   const outcome=record.verdict && record.verdict!=='pass'?'继续后审查'+(record.verdict==='fail'?'未通过':'仍待验证'):outcomes[record.state];
-  return <div className="detail-section" data-testid={(details?'detail-':'')+'original-review-continuation-'+step.id}>
+  return <div ref={section} tabIndex={reveal?-1:undefined} className="detail-section" data-testid={(details?'detail-':'')+'original-review-continuation-'+step.id}>
     <label>自动继续原审查</label>
     <p>{outcome} · 第 {record.originalAttempt} 次观察到权限拒绝并以空正文结束</p>
     <p>第 {record.attempt} 次 · {record.model} · 只读 · {record.submittedAt?'已发送 '+timeText(record.submittedAt):
       record.dispatchAt?'请求送达未确认':'未发送继续请求'}</p>
     {record.error && record.error!==step.error && <p>{record.error}</p>}
-    <button className="link-btn" type="button" title={'回执 '+record.verificationId}
-      onClick={()=>onVerification(run.id,record.verificationId)}>查看本次审查前测试回执</button>
+    {hasReceipt?<button className="link-btn" type="button" title={'回执 '+record.verificationId}
+      onClick={()=>onVerification(run.id,record.verificationId)}>查看本次审查前测试回执</button>:<p>本次审查前测试回执已不可用。</p>}
     {!details && <button className="link-btn" type="button" onClick={()=>onInspect(run.id,step.id)}>查看尝试记录</button>}
     {details && <details className="text-fold session"><summary>继续使用的会话编号</summary><code>{record.sessionId}</code></details>}
   </div>;
 }
 
-function AttemptHistory({step,scope='',runId=''}) {
+function AttemptHistory({step,scope='',runId='',reveal=false}) {
   const providerName=useProviderName();
   const selected=useHistoryHit('attempt',runId,step.id);
   const hit=scope==='detail-'?selected:null;
   if(!step.attemptHistory?.length) return null;
-  return <details className="text-fold attempt-history" data-testid={scope+'attempt-history-'+step.id} open={hit?true:undefined}>
+  return <details className="text-fold attempt-history" data-testid={scope+'attempt-history-'+step.id} open={hit || reveal?true:undefined}>
     <summary>尝试记录 · 第 {step.attempt} 次{step.state==='completed'?'已完成':''}</summary>
     <ol>{step.attemptHistory.map((item,index)=>{const number=item.attempt || index+1,target=hit?.attempt===number?hit:null,key=sourcePath(target,'attempt')?.[0];
     const error=item.failure?.recoverableKind==='reply-timeout'?recoveryReasons['reply-timeout']:item.error;
@@ -420,7 +427,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
   </div>;
 }
 
-function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification,pending}) {
+function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification,pending,revealOriginalReview}) {
   const providerName=useProviderName();
   const hit=useHistoryHit('step',run.id,step.id);
   const [key,position]=sourcePath(hit,'step') || [];
@@ -453,19 +460,21 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
     {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
     <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
-    <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details/>
+    <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details reveal={revealOriginalReview}/>
     {hit && !['output','goal','detail','rawOutput','files','diff','error'].includes(key) && origin}
-    <AttemptHistory step={step} scope="detail-" runId={run.id}/>
+    <AttemptHistory step={step} scope="detail-" runId={run.id} reveal={revealOriginalReview}/>
     {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending} details/>}
   </div>;
 }
 
-export function Inspector({project,thread,runId,stepId,onInspect,onOpenProject,onArtifact,onRetry,onVerification,onClose,pending}) {
+export function Inspector({project,thread,runId,stepId,originalReview,onInspect,onOpenProject,onArtifact,onRetry,onVerification,onClose,pending}) {
   const runs=thread?.runs || [];
-  const run=runs.find(r=>r.id===runId) || runs.at(-1);
+  const run=runs.find(r=>r.id===runId) || (originalReview?undefined:runs.at(-1));
   const steps=run?.steps || [];
   const done=steps.filter(s=>s.state==='completed').length;
-  const expanded=stepId;
+  const originalStep=originalReview?.stepId && Number.isSafeInteger(originalReview.attempt) && steps.find(step=>step.id===originalReview.stepId &&
+    originalReviewTarget(step)?.attempt===originalReview.attempt);
+  const expanded=originalReview?originalStep?.id:stepId;
   function toggle(step) {
     onInspect(run.id,expanded===step.id?null:step.id);
   }
@@ -475,16 +484,17 @@ export function Inspector({project,thread,runId,stepId,onInspect,onOpenProject,o
       <div className="project-info"><div className="section-kicker">当前项目</div><div className="project-heading"><Icon name="folder" size={17}/><strong>{projectName(project)}</strong>{project && <button className="icon-btn" title="打开项目文件夹" aria-label="打开项目文件夹" onClick={()=>onOpenProject(thread?.id || '')} data-testid="open-project"><Icon name="open" size={13}/></button>}</div>{project && <p className="project-path" title={project}>{project}</p>}</div>
       <div className="rail-rule"/>
       <div className="progress-heading"><h3>执行进度</h3>{steps.length>0 && <span>{done} / {steps.length}</span>}</div>
-      {!steps.length?<EmptyNote icon="clock" title={run?'正在准备任务':'等待任务'}>{run?'任务产生的步骤会显示在这里。':'发送任务后，可以在这里查看职位分工和交付文件。'}</EmptyNote>:
+      {originalReview && !originalStep && <p role="status" data-testid="original-review-unavailable">原审查记录已不可用。</p>}
+      {!steps.length?(originalReview && !run?null:<EmptyNote icon="clock" title={run?'正在准备任务':'等待任务'}>{run?'任务产生的步骤会显示在这里。':'发送任务后，可以在这里查看职位分工和交付文件。'}</EmptyNote>):
         <ol className="timeline">{steps.map(step=>{
-          const open=expanded===step.id;
+          const open=Boolean(expanded) && expanded===step.id;
           return <li key={step.id} className={'timeline-item '+(open?'expanded ':'')+'timeline-'+step.state}>
             <button type="button" className="timeline-toggle" data-testid={'step-'+step.id} aria-expanded={open} onClick={()=>toggle(step)}>
               <span className="timeline-node"/><span className="timeline-content"><strong>{step.roleName}</strong>
                 {(step.handoff || step.relation) && <small>{step.handoff ? (step.handoff.kind==='review'?'请人验收':'委托给')+' · '+step.handoff.targetRoleName : relationLabel(step,steps)}</small>}
                 <StateLabel state={step.state}/></span><Icon name={open?'down':'chevron'} size={13}/>
             </button>
-            {open && <StepDetail step={step} run={run} thread={thread} onInspect={onInspect} onArtifact={onArtifact} onRetry={onRetry} onVerification={onVerification} pending={pending}/>}
+            {open && <StepDetail step={step} run={run} thread={thread} onInspect={onInspect} onArtifact={onArtifact} onRetry={onRetry} onVerification={onVerification} pending={pending} revealOriginalReview={step===originalStep}/>}
           </li>;
         })}</ol>}
     </div>

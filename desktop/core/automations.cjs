@@ -141,7 +141,7 @@ class Automations {
   actual(entry,rule) {
     if (!entry.runId) return entry;
     const run=this.getRun(entry.threadId,entry.runId);
-    if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。'};
+    if (!run) return {...entry,state:'interrupted',error:'关联的任务记录已不可用。',originalReview:undefined};
     const stepError=['failed','interrupted','cancelled'].includes(run.state)?run.steps?.find(step=>step.error)?.error:'';
     const delivery=automationDeliveryStatus({id:entry.threadId},run);
     const thread=this.store.threads?.get(entry.threadId);
