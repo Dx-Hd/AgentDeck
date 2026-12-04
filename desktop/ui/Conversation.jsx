@@ -9,6 +9,7 @@ import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
 import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
+import {verificationLabel} from '../core/verification-results.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -258,11 +259,17 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           {gitInHeading?gitDeliveryLabel(run.gitDelivery):run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>;
       const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId
         ?{stepId:verificationReview.id,expectedAttempt:verificationReview.attempt || 1}:undefined;
-      const verificationLink=(record,recordId,label='项目验证',suffix='',continuation)=><button type="button" className="workflow-capture" key={suffix}
+      const verificationLink=(record,recordId,label='项目验证',suffix='',continuation)=><button type="button" className="workflow-capture" key={recordId ?? suffix}
         data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId,continuation)}><Icon name="verify" size={13}/>
         {label}{verificationStatus[record?.state] || ''}</button>;
       const archiveId=record=>receiptId(record,run.verifications.lastIndexOf(record));
       const archivedVerification=record=>verificationLink(record,archiveId(record),verificationKind(record),record.kind?'-'+record.kind:'');
+      const failedVerification=record=>{
+        const id=archiveId(record);
+        return verificationLink(record,id,verificationLabel(record),'-'+id);
+      };
+      const passedChecks=attentionChecks && [browser,test].filter(record=>record?.state==='passed' &&
+        !attentionChecks.some(failure=>failure.kind===record.kind) && record!==reviewVerification);
       const saveDelivery=onSaveDelivery && saveableReply?.id && <button type="button" className="workflow-capture" disabled={pending}
         data-testid={'save-delivery-'+run.id}
         onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
@@ -271,7 +278,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           <Avatar role={step} small/>
           <div className="response-content">
             <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
-              {!result && step===saveableReply && saveDelivery}
+              {!result && !issues && step===saveableReply && saveDelivery}
             </div>
             <Delivery step={step} run={run} onInspect={onInspect}/>
             <VisibleReply step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
@@ -304,7 +311,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           </details>:prompt}</div>
         </div>
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
-        {(!collaboration || running) && <div className="responses">{(running || replies).map(reply)}</div>}
+        {!collaboration && <div className="responses">{replies.map(reply)}</div>}
         {result && <div className="run-priority" data-run-priority="" data-final-delivery="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
             <h3>最终交付</h3>
@@ -317,11 +324,14 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         </div>}
         {issues && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
           <h3>{run.state==='cancelled'?'任务已取消':'需要处理'}</h3>
+          {attentionChecks?.map(failedVerification)}
+          {passedChecks?.map(archivedVerification)}
           {runError}
           {issues.map(reply)}
           {failedDelivery && receipt}
-          {attentionChecks?.filter(record=>verificationStatus[record?.state] && record!==reviewVerification).map(archivedVerification)}
+          {saveDelivery}
         </div>}
+        {running && <div className="responses">{running.map(reply)}</div>}
         {run.supplements?.length>0 && <RunSupplements thread={thread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
           onRevise={onReviseSupplement} onSendNext={onSendQueuedSupplement} pending={pending}/>}
         {!issues && runError}

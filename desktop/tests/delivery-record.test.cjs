@@ -7,6 +7,7 @@ const path=require('node:path');
 const {test}=require('node:test');
 const {Store}=require('../core/store.cjs');
 const {saveDeliveryRecord}=require('../core/delivery-record.cjs');
+const {finalDeliveryView}=require('../core/final-delivery-view.cjs');
 
 const oldReply='  原话 🧭\r\n\r\n- 中文 Markdown  \r\n\r\n网页预览尚未实测\r\n';
 const completedAt=Date.UTC(2026,11,3,9);
@@ -64,6 +65,10 @@ async function fixture(t) {
 
 test('按所选过去轮次写入 UTF-8 原话和可核对的交付凭据',async t=>{
   const {root,archive}=await fixture(t);
+  const view=finalDeliveryView(archive.readArchivedThread(ref.threadId).runs[0]);
+  assert.deepEqual(view.collaboration.attentionChecks.map(record=>record.id),['legacy-failed','failed']);
+  assert.equal(view.collaboration.result,undefined);
+  assert.equal(view.saveableReply.output,oldReply);
   const output=path.join(root,'交付.md');
   await fs.writeFile(output,'待覆盖');
   const saved=await saveDeliveryRecord(archive,{...ref,filePath:path.join(root,'无效.md'),body:'替换原话'},async options=>{
@@ -140,7 +145,11 @@ test('只接受可见最终步骤，取消后保持归档和文件不变',async 
     await assert.rejects(saveDeliveryRecord(archive,{...ref,...invalid},never),/不可保存/);
   }
   const shelved=structuredClone(thread);
-  for(const changes of [{state:'running'},{parallel:{state:'ready'}},{proposalId:'draft'}]) {
+  for(const changes of [
+    {state:'running'},{parallel:{state:'ready'}},{proposalId:'draft'},
+    {deliveryChecks:[{state:'failed'}]},
+    {steps:first.steps.map(step=>step.id==='work'?{...step,state:'failed'}:step)},
+  ]) {
     archive.save({...shelved,runs:[{...first,...changes}]});
     await assert.rejects(saveDeliveryRecord(archive,ref,never),/不可保存/);
   }

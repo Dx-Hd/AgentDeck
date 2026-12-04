@@ -12,8 +12,24 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-search-ui-[a-f
   fs.existsSync(path.join(profile,'workspace.sqlite')) || fs.existsSync(path.join(root,'project'))) {console.error('需要未使用的隔离临时目录。');app.exit(1);return;}
 const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..')),project=path.join(root,'project');
 const secondProject=path.join(root,'other-project');
+const scriptsProject=path.join(root,'scripts-project'),scriptsRun='team-script-retests';
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 fs.mkdirSync(profile,{recursive:true});fs.mkdirSync(project);fs.mkdirSync(secondProject);
+fs.mkdirSync(scriptsProject);
+fs.writeFileSync(path.join(scriptsProject,'package.json'),JSON.stringify({scripts:{
+  'test:search':'node verify.cjs search','test:format':'node verify.cjs format',
+}}));
+fs.writeFileSync(path.join(scriptsProject,'verify.cjs'),`
+const {existsSync}=require('node:fs');
+const {setTimeout}=require('node:timers/promises');
+const script=process.argv[2];
+(async()=>{
+  while(existsSync(script+'.wait')) await setTimeout(50);
+  const failed=existsSync(script+'.fail');
+  console.log(script+' fixture '+(failed?'failed':'passed'));
+  process.exitCode=failed?1:0;
+})();
+`);
 const testMarker='stock fixture passes on disk';
 fs.writeFileSync(path.join(project,'stock.txt'),'stock = 3\n');
 fs.writeFileSync(path.join(project,'stock.test.cjs'),`
@@ -83,6 +99,7 @@ try {
   }
   const gitRun=(id,properties={})=>({id,prompt:id,state:'completed',createdAt:now-30,finishedAt:now-20,
     steps:[member(id+'-work','开发工程师','完成修改'),member(id+'-close','项目经理','交付',{kind:'summary'})],...properties});
+  store.save({id:scriptsRun,title:scriptsRun,project:scriptsProject,createdAt:now,updatedAt:now,runs:[gitRun(scriptsRun)]});
   store.save({id:gitThread,title:'Git 交付回放',project,createdAt:now-30,updatedAt:now-2,runs:[
     ...gitCases.map(([id,gitDelivery])=>gitRun(id,{gitDelivery})),
     gitRun('git-no-receipt',{taskChanges:['search.js']}),
@@ -130,14 +147,16 @@ try {
   ]);
   for(const kind of ['browser','test']) {
     const id='team-legacy-'+kind,other=kind==='browser'?'test':'browser';
+    const legacyTest=kind==='test'?{id:'',command:'npm run test:search',log:'归档搜索脚本失败日志'}:{};
     saveRun(id,[
       member(id+'-work','开发工程师','完成归档项目改动'),
       member(id+'-close','项目经理','归档项目原话',{kind:'summary'}),
     ],{verifications:[
       {id:id+'-old-pass',kind,state:'passed',startedAt:now-6},
       null,
-      {kind,...(kind==='test'?{id:''}:{}),state:'failed',error:id+'-failure',startedAt:now-5},
+      {kind,...legacyTest,state:'failed',error:id+'-failure',startedAt:now-5},
       {id:id+'-other-pass',kind:other,state:'passed',startedAt:now-4},
+      ...(kind==='test'?[{kind,command:'npm run test:format',state:'passed',exitCode:0,startedAt:now-3}]:[]),
       {},
     ]});
   }
@@ -250,9 +269,23 @@ async function verify() {
   await app.whenReady();
   const win=await wait('发布窗口',()=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/compiled/index.html')));
   win.setContentSize(1160,760);const web=win.webContents;web.setBackgroundThrottling(false);
-  const dom=(fn,...args)=>web.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const dom=async(fn,...args)=>{
+    const result=await web.executeJavaScript(`(async()=>{
+      try {return {value:await (${fn.toString()})(...${JSON.stringify(args)})};}
+      catch(error) {return {error:error.stack || String(error)};}
+    })()`,true);
+    assert.ok(!result.error,`界面操作 ${fn}: ${result.error}`);
+    return result.value;
+  };
   const read=(id,key='textContent')=>dom((id,key)=>document.querySelector('[data-testid="'+id+'"]')?.[key],id,key);
-  const click=id=>dom(id=>document.querySelector('[data-testid="'+id+'"]').click(),id);
+  const click=async id=>{
+    assert.equal(await dom(id=>{
+      const element=document.querySelector('[data-testid="'+id+'"]');
+      if(!element) return false;
+      element.click();
+      return true;
+    },id),true,'可点击 '+id);
+  };
   const present=id=>wait(id,()=>read(id,'tagName'));
   const type=(id,value)=>dom((id,value)=>{const el=document.querySelector('[data-testid="'+id+'"]');
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,value);el.dispatchEvent(new Event(el.tagName==='SELECT'?'change':'input',{bubbles:true}));},id,value);
@@ -321,7 +354,7 @@ async function verify() {
   assert.match(await read('run-attention-team-cancelled'),/任务已取消.*已停止审查/s);
   assert.ok(await read('retry-cancelled-review','tagName'));
   await switchTo('team-verification');
-  assert.match(await read('run-attention-team-verification'),/必跑测试失败/);
+  assert.match(await read('run-attention-team-verification'),/必跑测试（node:test）失败/);
   await switchTo('team-visual');
   assert.match(await read('view-proposal-team-visual'),/待你采纳/);
   assert.equal(await read('final-result-team-visual','tagName'),undefined);
@@ -395,6 +428,7 @@ async function verify() {
       assert.deepEqual(await dom(()=>Array.from(document.querySelectorAll('.verify-disclosure[aria-expanded="true"]'),
         button=>button.dataset.testid)),['verification-details-'+record.id]);
     };
+    const failureLink=(runId,recordId)=>'open-verification-'+runId+'-'+recordId;
     const runTest=async(count,runId,button='verification-test-run')=>{
       await wait('可运行项目测试',async()=>(await read(button,'disabled'))===false);
       await click(button);
@@ -445,13 +479,14 @@ async function verify() {
     await type('verification-step-selector-0','#stock');
     await type('verification-step-value-0','库存 4 件');
     const failedBrowser=await runBrowser('failed-stock-check',4,'failed');
-    await wait('最新浏览器失败进入待处理区',async()=>(await read(browserLink))==='浏览器验证失败');
+    const failedBrowserLink=failureLink(browserRun,failedBrowser.id);
+    await wait('最新浏览器失败进入待处理区',async()=>/浏览器验证（.*failed-stock-check · 步骤 1 #stock）失败/.test(await read(failedBrowserLink)));
     const laterTest=await runTest(5);
     await wait('待处理区保留不同种类的状态',async()=>
-      /浏览器验证失败.*项目测试通过/s.test(await read('run-attention-'+browserRun)));
+      /浏览器验证（.*）失败.*项目测试通过/s.test(await read('run-attention-'+browserRun)));
     assert.equal(await read('final-result-'+browserRun,'tagName'),undefined);
     await openRecord(testLink,laterTest);
-    await openRecord(browserLink,failedBrowser);
+    await openRecord(failedBrowserLink,failedBrowser);
     assert.equal(await read('verification-status-'+failedBrowser.id),'失败');
     assert.match(await read('verification-record-'+failedBrowser.id),/failed-stock-check/);
     await shortcut();await present(input);await query('failed-stock-check','verification');await click(result);await present(match);
@@ -466,16 +501,17 @@ async function verify() {
       await click(row);
       await wait('看板单击打开 '+tab,async()=>(await read('panel-tab-'+tab,'ariaSelected'))==='true');
     }
-    const requiredRun='team-verification',requiredLink='open-verification-'+requiredRun+'-test';
+    const requiredRun='team-verification',requiredLink='open-verification-'+requiredRun+'-test',
+      requiredFailureLink=failureLink(requiredRun,'verify-result');
     await clickBoardRow(requiredRun,'打开验收','verification');
     await present('verification-record-verify-result');
     assert.equal(await read('verification-run','value'),requiredRun);
     assert.equal(await read('verification-continue-review','tagName'),undefined);
     await switchTo(requiredRun);
-    await openRecord(requiredLink,{id:'verify-result'},requiredRun);
+    await openRecord(requiredFailureLink,{id:'verify-result'},requiredRun);
     await runTest(2,requiredRun);
-    assert.equal(await read(requiredLink),'必跑测试失败');
-    await openRecord(requiredLink,{id:'verify-result'},requiredRun);
+    assert.equal(await read(requiredFailureLink),'必跑测试（node:test）失败');
+    await openRecord(requiredFailureLink,{id:'verify-result'},requiredRun);
     const required=await runTest(3,requiredRun,'verification-rerun-verify-result');
     assert.equal(required.required,true);
     await wait('最终交付包含真实必跑测试回执',async()=>(await read(requiredLink))==='必跑测试通过');
@@ -483,18 +519,96 @@ async function verify() {
     await openRecord(requiredLink,required,requiredRun);
 
     for(const [kind,label,other] of [['browser','浏览器验证','项目测试'],['test','项目测试','浏览器验证']]) {
-      const legacyRun='team-legacy-'+kind,link='open-verification-'+legacyRun+'-'+kind;
+      const legacyRun='team-legacy-'+kind,link=failureLink(legacyRun,'index:2');
+      const failureLabel=label+(kind==='test'?'（npm run test:search）':'')+'失败';
       await switchTo(legacyRun);
-      assert.match(await read('run-attention-'+legacyRun),new RegExp(label+'失败'));
+      assert.ok((await read('run-attention-'+legacyRun)).includes(failureLabel));
       assert.match(await read('run-attention-'+legacyRun),new RegExp(other+'通过'));
-      assert.equal(await read(link),label+'失败');
+      assert.equal(await read(link),failureLabel);
       assert.equal(await read('final-result-'+legacyRun,'tagName'),undefined);
       await openRecord(link,{id:'index:2'},legacyRun);
       assert.match(await read('verification-record-index:2'),new RegExp(legacyRun+'-failure'));
+      if(kind==='test') {
+        assert.equal(await read('verification-log-index:2'),'归档搜索脚本失败日志');
+        await clickBoardRow(legacyRun,'打开验收','verification');
+        await wait('历史看板直达原搜索日志',async()=>(await read('verification-log-index:2'))==='归档搜索脚本失败日志');
+      }
       await shortcut();await present(input);await query(legacyRun+'-failure');await click(result);await present(match);
       assert.equal(await dom(()=>document.querySelector('[data-testid="history-search-match"]').closest('.verify-record')?.dataset.testid),
         'verification-record-index:2');
     }
+
+    const boardRow='task-board-row-'+scriptsRun,attention='run-attention-'+scriptsRun;
+    const search='npm:test:search',format='npm:test:format';
+    const marker=name=>path.join(scriptsProject,name);
+    const selectScript=async id=>{
+      await wait('已加载 '+id,()=>dom(id=>Array.from(document.querySelector('[data-testid="verification-test-script"]')?.options || [])
+        .some(option=>option.value===id),id));
+      await type('verification-test-script',id);
+    };
+    const scriptResult=async(count,id,state)=>{
+      const record=await settled(id,count,scriptsRun);
+      assert.deepEqual([record.scriptId,record.state,record.exitCode],[id,state,state==='passed'?0:1]);
+      return record;
+    };
+    const startScript=async id=>{
+      await selectScript(id);
+      await wait('可运行 '+id,async()=>(await read('verification-test-run','disabled'))===false);
+      await click('verification-test-run');
+    };
+    const openBoardFailure=async record=>{
+      await click('nav-board');
+      await wait('看板指向相同回执 '+record.id,()=>dom((id,recordId)=>
+        document.querySelector('[data-testid="'+id+'"]')?.dataset.recordId===recordId,boardRow,record.id));
+      assert.match(await read(boardRow),new RegExp(record.scriptId));
+      await openRecord(boardRow,record,scriptsRun);
+    };
+    await switchTo(scriptsRun);
+    if(!await read('panel-tab-verification','tagName')) await click('toggle-inspector');
+    await click('panel-tab-verification');
+    fs.writeFileSync(marker('search.fail'),'');
+    await startScript(search);
+    const failedSearch=await scriptResult(1,search,'failed');
+    await startScript(format);
+    await scriptResult(2,format,'passed');
+    await switchTo('team-summary');
+    await switchTo(scriptsRun);
+    assert.match(await read(attention),/需要处理.*项目测试（npm:test:search）失败/s);
+    assert.equal(await read('final-result-'+scriptsRun),undefined);
+    assert.equal(await dom((attention,runId)=>document.querySelector('[data-testid="'+attention+'"]').lastElementChild?.dataset.testid,
+      attention,scriptsRun),'save-delivery-'+scriptsRun);
+    await openBoardFailure(failedSearch);
+    assert.match(await read('verification-log-'+failedSearch.id),/search fixture failed/);
+
+    fs.writeFileSync(marker('format.fail'),'');
+    await startScript(format);
+    const failedFormat=await scriptResult(3,format,'failed');
+    for(const [record,log] of [[failedSearch,/search fixture failed/],[failedFormat,/format fixture failed/]]) {
+      await openRecord(failureLink(scriptsRun,record.id),record,scriptsRun);
+      assert.match(await read('verification-log-'+record.id),log);
+    }
+
+    fs.unlinkSync(marker('search.fail'));
+    fs.writeFileSync(marker('search.wait'),'');
+    try {
+      await openRecord(failureLink(scriptsRun,failedSearch.id),failedSearch,scriptsRun);
+      await click('verification-rerun-'+failedSearch.id);
+      await wait('search 复测进行中',async()=>(await records(scriptsRun)).at(-1)?.state==='running');
+      assert.match(await read(attention),/npm:test:search）失败/);
+      await openBoardFailure(failedFormat);
+    } finally {fs.unlinkSync(marker('search.wait'));}
+    await scriptResult(4,search,'passed');
+    await wait('search 复测通过仅移除自己的失败',async()=>!(await read(failureLink(scriptsRun,failedSearch.id),'tagName')));
+    assert.match(await read(attention),/npm:test:format）失败/);
+    await openBoardFailure(failedFormat);
+    fs.unlinkSync(marker('format.fail'));
+    await click('verification-rerun-'+failedFormat.id);
+    await scriptResult(5,format,'passed');
+    await present('final-result-'+scriptsRun);
+    assert.equal(await read(attention),undefined);
+    await click('nav-board');
+    await wait('两条失败都解决后退出看板',async()=>!(await dom(()=>window.agentDeck.taskBoard())).some(row=>row.runId===scriptsRun));
+    console.log('PASS 真实 npm 项目验证：不同脚本通过保留失败，每条失败打开对应日志，复测运行时保留失败，同脚本通过只清除对应失败。');
 
     await clickBoardRow('team-rejected','打开验收','run');
     assert.equal(await read('verification-pane','tagName'),undefined);

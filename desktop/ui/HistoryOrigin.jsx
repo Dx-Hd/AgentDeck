@@ -1,7 +1,8 @@
 import React,{createContext,useContext,useLayoutEffect,useRef} from 'react';
+import {receiptId} from '../core/history-search-content.cjs';
 
 export const HistoryHitContext=createContext(null);
-export const receiptId=(item,index)=>String((item?.id || item?.checkedAt) ?? 'index:'+index);
+export {receiptId};
 const findRecord=(records,id)=>records?.find((item,index)=>item && receiptId(item,index)===String(id));
 function matchInSource(hit,value) {
   if(typeof value!=='string' || typeof hit.snippet!=='string')return -1;

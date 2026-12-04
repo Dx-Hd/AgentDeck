@@ -3,6 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {getTaskBoard}=require('../core/task-board.cjs');
+const {finalDeliveryView}=require('../core/final-delivery-view.cjs');
 
 const run=(id,state='completed',extra={})=>({id,state,createdAt:100,steps:[],...extra});
 const thread=(id,runs,visualEdits=[])=>({id,title:id,project:`C:/projects/${id}`,runs,visualEdits});
@@ -113,6 +114,82 @@ test('a required test opens its validation record while running or after it fail
   required.verifications.push({id:'manual',scriptId:'lint',kind:'test',state:'passed',finishedAt:180});
   assert.equal(getTaskBoard(records)[0].status,'review');
   assert.equal(getTaskBoard(records)[0].recordId,'gate1');
+});
+
+test('ordinary collaboration and the board keep failures by script type, browser page and browser steps',()=>{
+  const test={kind:'test',scriptId:'npm:test:search'};
+  const browser={kind:'browser',url:'http://localhost/',steps:[{action:'assertText',selector:'#ready',value:'ready'}]};
+  const history=[
+    {...test,state:'failed',id:'manual'},
+    {...test,required:true,state:'failed',id:'required'},
+    {...browser,state:'failed',id:'browser'},
+    {...test,state:'passed',scriptId:'npm:test:format'},
+    {...browser,state:'passed',url:'http://localhost/other'},
+    {...browser,state:'passed',steps:[{...browser.steps[0],value:'done'}]},
+    {...test,state:'running',id:'in-flight'},
+  ];
+  const steps=['developer','reviewer'].map(roleId=>({id:roleId,roleId,state:'completed',output:'done'}));
+  const task=run('collaboration','completed',{steps,verifications:history});
+  const failures=()=>finalDeliveryView(task).collaboration.attentionChecks?.map(record=>record.id);
+  const row=()=>getTaskBoard([thread('project',[task])])[0];
+  assert.deepEqual(failures(),['browser','required','manual']);
+  assert.equal(row().recordId,'browser');
+  assert.match(row().detail,/步骤 1 #ready/);
+  history.at(-1).state='passed';
+  history.push({...browser,state:'passed'});
+  assert.deepEqual(failures(),['required']);
+  assert.equal(row().recordId,'required');
+  history.push({...test,required:true,state:'passed'});
+  assert.equal(row(),undefined);
+  assert.equal(finalDeliveryView(task).collaboration.result.id,'reviewer');
+});
+
+test('ordinary collaboration reopens legacy failures by command until that command passes',()=>{
+  const command='npm run test:search';
+  const failure={kind:'test',command,state:'failed',exitCode:1,log:'search failed'};
+  const retest={kind:'test',scriptId:'npm:test:search',command,state:'running'};
+  const history=[failure,{kind:'test',command:'npm run test:format',state:'passed',exitCode:0}];
+  const steps=['developer','reviewer'].map(roleId=>({id:roleId,roleId,state:'completed',output:'done'}));
+  const task=run('legacy-commands','completed',{steps,verifications:history});
+  const view=()=>finalDeliveryView(task).collaboration;
+  const row=()=>getTaskBoard([thread('project',[task])])[0];
+  assert.deepEqual(view().attentionChecks,[failure]);
+  assert.equal(row().recordId,'index:0');
+  assert.match(row().detail,/npm run test:search/);
+
+  history.push(retest);
+  assert.deepEqual(view().attentionChecks,[failure]);
+  assert.equal(row().recordId,'index:0');
+
+  Object.assign(retest,{state:'passed',exitCode:0});
+  assert.equal(view().result.id,'reviewer');
+  assert.equal(row(),undefined);
+});
+
+test('legacy npm aliases match script receipts while argument lists and unnamed failures stay distinct',()=>{
+  const steps=['developer','reviewer'].map(roleId=>({id:roleId,roleId,state:'completed',output:'done'}));
+  const commandFailure=command=>({kind:'test',command,state:'failed'});
+  const npmTestPassed={kind:'test',scriptId:'npm:test',state:'passed'};
+  const plain=commandFailure('npm test');
+  const alias=commandFailure('npm run test');
+  const withArgs=commandFailure('npm run test -- --watch');
+  const unnamed=commandFailure();
+  const history=[unnamed,withArgs,plain,alias,{kind:'test',state:'passed'}];
+  const task=run('legacy-aliases','completed',{steps,verifications:history});
+  const failures=()=>finalDeliveryView(task).collaboration.attentionChecks;
+  const row=()=>getTaskBoard([thread('project',[task])])[0];
+  assert.deepEqual(failures(),[alias,withArgs,unnamed]);
+  assert.equal(row().recordId,'index:3');
+
+  history.push({...npmTestPassed,required:true});
+  assert.deepEqual(failures(),[alias,withArgs,unnamed]);
+  history.push(npmTestPassed);
+  assert.deepEqual(failures(),[withArgs,unnamed]);
+  assert.equal(row().recordId,'index:1');
+
+  history.push({...withArgs,state:'passed'});
+  assert.deepEqual(failures(),[unnamed]);
+  assert.equal(row().recordId,'index:0');
 });
 
 test('only the latest eligible ordinary review offers project verification with the original attempt',()=>{

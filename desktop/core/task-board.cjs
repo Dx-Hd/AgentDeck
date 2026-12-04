@@ -2,7 +2,9 @@
 
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {requiredTestError,reviewContinuationError}=require('./project-verification.cjs');
-const {taskTitle}=require('./final-delivery-view.cjs');
+const {ordinaryCollaboration,taskTitle}=require('./final-delivery-view.cjs');
+const {unresolvedVerifications,verificationFailed,verificationKey,verificationLabel}=require('./verification-results.cjs');
+const {receiptId}=require('./history-search-content.cjs');
 
 const recentLimit=40;
 const projectKey=path=>path.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
@@ -27,23 +29,11 @@ function latestReview(parallel) {
   return {kind:'parallel',status:'review',detail:check?.state==='failed'?'合并验证未通过':'需要验证合并结果',recordId:check?.id,at:check?.finishedAt};
 }
 
-function verificationKey(item) {
-  return item.kind==='browser'?JSON.stringify([item.kind,item.url,item.steps]):JSON.stringify([item.kind,item.scriptId,Boolean(item.required)]);
-}
-
-const verificationFailed=item=>item.state==='failed' || item.state==='interrupted';
-
-function unresolvedVerification(history=[]) {
-  const checked=new Set();
-  for(let index=history.length-1;index>=0;index--) {
-    const item=history[index];
-    if(!item) continue;
-    const key=verificationKey(item);
-    if(checked.has(key)) continue;
-    checked.add(key);
-    if(verificationFailed(item)) return item;
-  }
-  return null;
+function verificationReview(run,record,label='需要复核项目验证') {
+  const collaboration=record && ordinaryCollaboration(run);
+  const detail=collaboration?label+' · '+verificationLabel(record):label;
+  const recordId=collaboration?receiptId(record,run.verifications.lastIndexOf(record)):record?.id;
+  return {kind:'run',status:'review',panel:'verification',detail,recordId,at:record?.finishedAt};
 }
 
 function verificationResolvedAt(history=[]) {
@@ -51,8 +41,10 @@ function verificationResolvedAt(history=[]) {
   let resolvedAt=0;
   for(const item of history) {
     if(!item || item.required) continue;
-    if(verificationFailed(item)) failed.add(verificationKey(item));
-    else if(item.state==='passed' && failed.size && failed.delete(verificationKey(item)) && Number.isFinite(item.finishedAt)) {
+    const key=verificationKey(item);
+    if(!key) continue;
+    if(verificationFailed(item)) failed.add(key);
+    else if(item.state==='passed' && failed.delete(key) && Number.isFinite(item.finishedAt)) {
       resolvedAt=Math.max(resolvedAt,item.finishedAt);
     }
   }
@@ -61,6 +53,9 @@ function verificationResolvedAt(history=[]) {
 
 function runEntry(run,edit,isLatest) {
   const verification=run.verifications?.at(-1);
+  const pendingFailure=verification?.state==='running' && isLatest && ordinaryCollaboration(run) &&
+    unresolvedVerifications(run.verifications)[0];
+  if(pendingFailure) return verificationReview(run,pendingFailure);
   if(run.state==='queued' || run.state==='running') {
     const step=run.steps?.find(item=>item.state===run.state);
     if(!step && verification?.state==='running') {
@@ -99,7 +94,7 @@ function runEntry(run,edit,isLatest) {
   if(run.requiredTest && run.steps?.length && run.steps.every(step=>step.state==='completed')) {
     const required=run.verifications?.findLast(item=>item?.required && item.scriptId===run.requiredTest);
     if(required?.state!=='passed') {
-      return {kind:'run',status:'review',panel:'verification',detail:'需要复测本轮必跑测试',recordId:required?.id,at:required?.finishedAt};
+      return verificationReview(run,required,'需要复测本轮必跑测试');
     }
   }
   if(edit?.state==='failed' && (run.state==='failed' || run.state==='interrupted' || run.state==='completed')) {
@@ -116,8 +111,8 @@ function runEntry(run,edit,isLatest) {
   }
   if(parallel?.state==='failed') return {kind:'parallel',status:'attention',detail:'需要检查合并预览',at:run.finishedAt};
 
-  const remaining=unresolvedVerification(run.verifications);
-  if(remaining) return {kind:'run',status:'review',panel:'verification',detail:'需要复核项目验证',recordId:remaining.id,at:remaining.finishedAt};
+  const [remaining]=unresolvedVerifications(run.verifications);
+  if(remaining) return verificationReview(run,remaining);
   return null;
 }
 

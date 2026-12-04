@@ -6,9 +6,9 @@ const net=require('node:net');
 const {spawn,execFile}=require('node:child_process');
 const {stripVTControlCharacters}=require('node:util');
 const {directory,within}=require('./workspace.cjs');
+const {testName,isProjectTestScriptId}=require('./project-test-script.cjs');
 
 const windows=process.platform==='win32';
-const testName=/^(?:test|check|lint|typecheck|type-check|verify|validate)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
 const serverName=/^(?:dev|start|preview|serve)(?::[\p{L}\p{N}_][\p{L}\p{N}_.-]*)*$/u;
 const nodeTest=/\.test\.(?:cjs|mjs|js)$/i;
 const maxLog=64*1024;
@@ -17,11 +17,6 @@ const view=({id,label,command})=>({id,label,command});
 // Only results returned by the project process can certify a saved test receipt.
 const testProcessResults=new WeakSet();
 const isTestProcessResult=result=>testProcessResults.has(result);
-
-function isProjectTestScriptId(id) {
-  return id==='node:test' || (typeof id==='string' && id.length<=124 &&
-    id.startsWith('npm:') && testName.test(id.slice(4)) && !/\s/u.test(id));
-}
 
 async function scriptList(root) {
   const manifest=path.join(root,'package.json');

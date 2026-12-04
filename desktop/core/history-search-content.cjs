@@ -1,7 +1,7 @@
 'use strict';
 
 const array=value=>Array.isArray(value)?value:[];
-const recordId=(record,index)=>String((record.id || record.checkedAt) ?? 'index:'+index);
+const receiptId=(record,index)=>String((record?.id || record?.checkedAt) ?? 'index:'+index);
 
 // The source is a conversation archive, not a document to stringify. Only
 // index fields that have a user-visible surface; keep the exact navigation
@@ -39,7 +39,7 @@ function searchContent(thread) {
     else requirement(receipt,run.source?.acceptance,[...r,'source','acceptance']);
     evidence(receipt,run.deliveryBaseline,[...r,'deliveryBaseline']);
     for(const [i,check] of array(run.deliveryChecks).entries()) {
-      if(check) evidence({...receipt,recordId:recordId(check,i)},check,[...r,'deliveryChecks',i]);
+      if(check) evidence({...receipt,recordId:receiptId(check,i)},check,[...r,'deliveryChecks',i]);
     }
     for(const [si,step] of array(run.steps).entries()) {
       if(!step) continue;
@@ -66,12 +66,12 @@ function searchContent(thread) {
       requirement(branch,step.branchAcceptance,[...s,'branchAcceptance']);
       evidence(branch,step.branchBaseline,[...s,'branchBaseline']);
       for(const [j,check] of array(step.branchChecks).entries()) {
-        if(check) evidence({...branch,attempt:check.attempt || 1,recordId:recordId(check,j)},check,[...s,'branchChecks',j]);
+        if(check) evidence({...branch,attempt:check.attempt || 1,recordId:receiptId(check,j)},check,[...s,'branchChecks',j]);
       }
     }
     for(const [i,record] of array(run.verifications).entries()) {
       if(!record) continue;
-      const b=[...r,'verifications',i],loc={...runLocation,scope:'verification',recordId:recordId(record,i)};
+      const b=[...r,'verifications',i],loc={...runLocation,scope:'verification',recordId:receiptId(record,i)};
       fields('verification',loc,record,b,'command','url','log');
       if(record.hasImage) fields('verification',loc,record,b,'imageSHA256');
       if(record.finalUrl!==record.url) fields('verification',loc,record,b,'finalUrl');
@@ -100,7 +100,7 @@ function searchContent(thread) {
     }
     for(const [i,check] of array(parallel.checks).entries()) {
       if(!check) continue;
-      const b=[...p,'checks',i],loc={...runLocation,scope:'parallel-check',recordId:recordId(check,i)};
+      const b=[...p,'checks',i],loc={...runLocation,scope:'parallel-check',recordId:receiptId(check,i)};
       fields('verification',loc,check,b,'command','log');
       if(!check.command) fields('verification',loc,check,b,'scriptId');
       fields('error',loc,check,b,'error');
@@ -112,4 +112,4 @@ function searchContent(thread) {
   return entries;
 }
 
-module.exports={searchContent};
+module.exports={searchContent,receiptId};

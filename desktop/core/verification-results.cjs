@@ -1,0 +1,55 @@
+'use strict';
+
+const {isProjectTestScriptId}=require('./project-test-script.cjs');
+
+const verificationFailed=record=>record?.state==='failed' || record?.state==='interrupted';
+const verificationKind=record=>record.kind==='browser'?'浏览器验证':
+  record.automaticReview?'自动补测':record.required?'必跑测试':record.kind==='test'?'项目测试':'项目验证';
+
+function verificationKey(record) {
+  if(record.kind==='browser') return JSON.stringify([record.kind,record.url,record.steps]);
+  const command=typeof record.command==='string' && record.command.trim()?record.command:undefined;
+  const scriptId=record.scriptId || (record.kind==='test' && legacyNpmScriptId(command));
+  if(!scriptId && !command) return undefined;
+  const identity=scriptId?['script',scriptId]:['command',command];
+  return JSON.stringify([record.kind,identity,Boolean(record.required)]);
+}
+
+function legacyNpmScriptId(command) {
+  if(command==='npm test') return 'npm:test';
+  const name=/^npm run (\S+)$/u.exec(command)?.[1];
+  const id='npm:'+name;
+  return name && isProjectTestScriptId(id)?id:undefined;
+}
+
+function unresolvedVerifications(history=[]) {
+  const checked=new Set();
+  const failures=[];
+  for(let index=history.length-1;index>=0;index--) {
+    const record=history[index];
+    if(!record || record.state!=='passed' && !verificationFailed(record)) continue;
+    const key=verificationKey(record);
+    if(key) {
+      if(checked.has(key)) continue;
+      checked.add(key);
+    }
+    if(verificationFailed(record)) failures.push(record);
+  }
+  return failures;
+}
+
+function verificationLabel(record) {
+  const kind=verificationKind(record);
+  if(record.kind!=='browser') {
+    const script=record.scriptId || record.command;
+    return script?kind+'（'+script+'）':kind;
+  }
+  const index=record.results?.findIndex(verificationFailed) ?? -1;
+  const step=index>=0?(record.steps?.[index] || record.results[index]):record.steps?.[0];
+  const page=record.url;
+  const target=step?.selector && '步骤 '+(index>=0?index+1:1)+' '+step.selector;
+  const detail=[page,target].filter(Boolean).join(' · ');
+  return detail?kind+'（'+detail+'）':kind;
+}
+
+module.exports={verificationFailed,verificationKind,verificationKey,verificationLabel,unresolvedVerifications};
