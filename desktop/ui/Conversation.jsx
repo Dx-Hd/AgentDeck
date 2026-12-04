@@ -214,7 +214,29 @@ function FinalChanges({run,project,onOpen}) {
   </div>;
 }
 
-export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onSaveDelivery,pending,visible=true}) {
+function CopyDelivery({runId,text,onCopy}) {
+  const [copying,setCopying]=useState(false);
+  const [feedback,setFeedback]=useState('');
+  async function copy() {
+    setCopying(true);
+    setFeedback('');
+    try {
+      await onCopy(text);
+      setFeedback('已复制');
+    } catch {
+      setFeedback('复制失败');
+    } finally {
+      setCopying(false);
+    }
+  }
+  return <>
+    <button type="button" className="workflow-capture" disabled={copying} onClick={copy}
+      data-testid={'copy-delivery-'+runId}>复制交付</button>
+    <span className="copy-delivery-feedback" role="status" data-testid={'copy-delivery-status-'+runId}>{feedback}</span>
+  </>;
+}
+
+export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
@@ -246,8 +268,9 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       const promptHit=runHit?.valuePath?.at(-1)==='prompt';
       const prompt=promptHit?<Origin hit={runHit} record={run} anchor="run"/>:run.prompt;
       const {running,result,issues,failedDelivery,attentionChecks}=collaboration || {};
-      const singleAutomationFailure=!run.parallel && !run.proposalId && !collaboration && run.source?.kind==='automation'
+      const singleVerificationFailure=!run.parallel && !run.proposalId && !collaboration
         ?completedVerificationFailure(run):undefined;
+      const singleAutomationFailure=run.source?.kind==='automation'?singleVerificationFailure:undefined;
       const verificationReview=run===thread.runs.at(-1) && run.state!=='cancelled' &&
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
@@ -283,6 +306,8 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       };
       const passedChecks=attentionChecks && [browser,test].filter(record=>record?.state==='passed' &&
         !attentionChecks.some(failure=>failure.kind===record.kind) && record!==reviewVerification);
+      const copyDelivery=onCopyDelivery && saveableReply && !issues && !singleVerificationFailure &&
+        <CopyDelivery key={saveableReply.id+'-'+(saveableReply.attempt || 1)} runId={run.id} text={saveableReply.output} onCopy={onCopyDelivery}/>;
       const saveDelivery=onSaveDelivery && saveableReply?.id && <button type="button" className="workflow-capture" disabled={pending}
         data-testid={'save-delivery-'+run.id}
         onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
@@ -291,6 +316,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           <Avatar role={step} small/>
           <div className="response-content">
             <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
+              {!result && step===saveableReply && copyDelivery}
               {!result && !issues && step===saveableReply && saveDelivery}
             </div>
             <Delivery step={step} run={run} onInspect={onInspect}/>
@@ -335,6 +361,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             <h3>最终交付</h3>
             {gitInHeading && gitEntry}
             {finalChecks.map(archivedVerification)}
+            {copyDelivery}
             {saveDelivery}
           </div>
           <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>

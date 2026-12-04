@@ -12,7 +12,7 @@ type Acceptance = {path?: string; contains?: string; replyContains?: string; fre
 type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean};
 type AppearancePatch = {mode?:'system'|'light'|'dark'; accent?:'graphite'|'blue'|'teal'|'violet'; fontSize?:'small'|'standard'|'large'};
 
-const {app,BrowserWindow,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
+const {app,BrowserWindow,clipboard,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -221,6 +221,10 @@ function registerHandlers() {
     adoptionUndoApply:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>;reviewKey:string})=>engine.adoptionUndoApply(ref),
     reviewDiff:(ref:RunRef & {stepId?:string;proposalId?:string;selection:unknown})=>engine.reviewDiff(ref),
     gitDeliveryPreview:(ref:RunRef & {files?:string[]})=>engine.gitDeliveryPreview(ref),
+    copyDelivery:(text:string)=>{
+      if(typeof text!=='string' || !text.trim()) throw new Error('没有可复制的交付正文。');
+      clipboard.writeText(text);
+    },
     saveDeliveryRecord:(ref:RunRef & {stepId:string;attempt:number})=>
       saveDeliveryRecord(store,ref,options=>dialog.showSaveDialog(window,options)),
     openAutomationDeliveryRecord:(ref:RunRef)=>openAutomationDeliveryRecord(store,ref,file=>shell.openPath(file)),
