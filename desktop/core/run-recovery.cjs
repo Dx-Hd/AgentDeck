@@ -2,6 +2,9 @@
 
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {resumedReviewVerification}=require('./project-verification.cjs');
+const {checkCodexQuota}=require('./codex-provider.cjs');
+
+const profileOnly=choice=>choice?{provider:choice.provider,model:choice.model || '',effort:choice.effort || ''}:null;
 
 function initialRecovery(source) {
   const limit=source?.recoveryPolicy?.maxRetries;
@@ -15,6 +18,41 @@ function recoverableFailure(error,kind) {
   if(/permission.denied|access.denied|not permitted|not authori[sz]ed|权限|\b403\b/i.test(message)) return '';
   if(['network','login','quota','model','verification'].includes(kind)) return kind;
   return /(?:\b(?:408|502|503|504|EPIPE|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|connection reset|服务暂时不可用)/i.test(message)?'network':'';
+}
+
+function eventScope(run,event) {
+  if(event?.kind) return event.kind;
+  return run?.recovery?.scope || 'automation';
+}
+
+function isProjectScope(scope) {
+  return scope==='project-review' || scope==='project-quota';
+}
+
+function isReliableAntigravityQuotaFailure(error) {
+  if(!error) return false;
+  if(error.name==='AbortError' || error.code==='ABORT_ERR' ||
+      error.code==='LOCAL_REPLY_TIMEOUT' || error.code==='LOCAL_SESSION_RESUME_TIMEOUT' ||
+      error.constructor?.name==='AntigravityEmptyAfterDenial') return false;
+  const message=String(error?.message || error || '').trim();
+  if(!message) return false;
+  if(recoverableFailure(error,'quota')!=='quota') return false;
+  if(/Antigravity 要求完成账号验证|Verification Required/i.test(message)) return false;
+  if(/user location|detected location|location.{0,60}(?:eligible|supported)|地区(?:不支持|资格)|地域限制/i.test(message)) return false;
+  if(/(?:\b401\b|UNAUTHENTICATED|not logged in|login required|authentication required|token.{0,25}(?:expired|invalid)|请先登录|未登录)/i.test(message)) return false;
+  if(/(?:model|模型).{0,70}(?:not found|unsupported|unavailable|unknown|不存在|不可用|不支持)|unknown model|invalid model|当前账户没有模型/i.test(message)) return false;
+  if(/(?:\b(?:408|500|502|503|504)\b|CONNECTION_CHECK_TIMEOUT|timed?\s*out|timeout|超时|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|ENETUNREACH|EHOSTUNREACH|fetch failed|socket hang up|connection reset|TLS|certificate|network|网络连接|bad gateway|gateway timeout|service(?: temporarily)? unavailable|endpoint unavailable)/i.test(message)) return false;
+  if(/找不到.*CLI|未找到.*CLI|CLI 路径|ENOENT|无法启动 CLI|CLI 的协议连接已关闭|无效的 JSON 协议消息|缺少结果|提前退出/i.test(message)) return false;
+  if(/^Antigravity (?:第三方模型额度已达上限|个人额度已达上限)/.test(message)) return true;
+  if(/^Antigravity 服务返回 429（/.test(message)) return true;
+  if(/\bRESOURCE_EXHAUSTED\b/.test(message)) return true;
+  if(/(?:\bHTTP\s*429\b|\bstatus(?:\s*code)?\s*[:=]?\s*429\b|\bcode\s*[:=]?\s*429\b|\b429\s+(?:Too\s+Many\s+Requests|RESOURCE_EXHAUSTED|RATE_LIMIT|quota\s+(?:exceeded|exhausted|reached)|rate[\s-]*limit))/i.test(message)) return true;
+  if(/(?:\b(?:individual|third-party)\s+quota\s+reached\b|\bquota\s+(?:exceeded|exhausted|reached|limit\s+(?:exceeded|reached))\b|\bexceeded\s+(?:your\s+)?(?:current\s+)?quota\b|\binsufficient\s+quota\b|\brate[\s-]*limit(?:ed|\s+(?:exceeded|reached))?\b|\btoo\s+many\s+requests\b)/i.test(message)) return true;
+  return false;
+}
+
+function isAntigravityQuotaStep(step) {
+  return step?.state==='failed' && step.failure?.recoverableKind==='quota' && requestedProfile(step).provider==='antigravity';
 }
 
 function eventFor(run,step) {
@@ -81,8 +119,11 @@ async function reserveRetry(engine,thread,run,step,signal) {
   const reason=step.failure?.recoverableKind;
   if(signal.aborted || engine.closing || !reason || step.state!=='failed') return false;
   const budget=run.recovery;
-  if(!budget) return reserveProjectReview(engine,thread,run,step,reason,signal);
-  if(budget.scope==='project-review' || reason==='empty') return false;
+  if(!budget || isProjectScope(budget.scope)) {
+    if(isAntigravityQuotaStep(step)) return reserveAntigravityQuota(engine,thread,run,step,reason,signal);
+    return reserveProjectReview(engine,thread,run,step,reason,signal);
+  }
+  if(reason==='empty') return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
   if(!rolePermitted(engine,step)) return note(run,step,'permission','原职位已停用、移除或不再具有本步骤的权限。');
   if(Math.max(budget.used,budget.events.length)>=budget.maxRetries) return note(run,step,'budget','本轮自动重试次数已用完。');
@@ -121,14 +162,89 @@ function projectReviewChoice(engine,thread,step) {
   return team?.roleIds.includes(step.roleId) && rolePermitted(engine,step)?team.reviewFallback:null;
 }
 
+function antigravityQuotaChoice(engine,thread,step) {
+  const team=engine.store.projectTeam(thread.project);
+  if(!team?.antigravityQuotaFallback || !team.roleIds.includes(step.roleId)) return null;
+  return team.antigravityQuotaFallback;
+}
+
+function antigravityQuotaPermitted(engine,thread,step,choice) {
+  const current=profileOnly(antigravityQuotaChoice(engine,thread,step));
+  return Boolean(current && sameProfile(current,profileOnly(choice)) && rolePermitted(engine,step) && toolPermitted(engine,choice.provider,step.access));
+}
+
+function effectiveCodexReserve(engine,thread,run,step) {
+  const projectReserve=antigravityQuotaChoice(engine,thread,step)?.codexReservePercent;
+  const automationReserve=run.source?.kind==='automation'?run.source.codexReservePercent:undefined;
+  const values=[projectReserve,automationReserve].filter(value=>typeof value==='number' && Number.isFinite(value) && value>=0 && value<=100);
+  return values.length?Math.max(...values):null;
+}
+
+async function checkCodexQuotaForHandoff(engine,thread,run,step,signal) {
+  const reserve=effectiveCodexReserve(engine,thread,run,step);
+  if(reserve===null) return null;
+  const reader=engine.readAutomationQuota
+    ?(sig,pct)=>engine.readAutomationQuota(sig,pct)
+    :(engine.adapters?.readCodexRateLimits && engine.readAutomationCodexQuota
+      ?(sig,pct)=>engine.readAutomationCodexQuota(thread.project,sig,pct)
+      :null);
+  return checkCodexQuota(reader,signal,reserve);
+}
+
+function recordProjectStop(engine,thread,run,step,reason,detail) {
+  if(!run.recovery) run.recovery={scope:'project-quota',used:0,events:[]};
+  note(run,step,reason,detail);
+  engine.save(thread);
+  return false;
+}
+
+async function reserveAntigravityQuota(engine,thread,run,step,reason,signal) {
+  if(reason!=='quota' || requestedProfile(step).provider!=='antigravity' || run.parallel || paused(engine,run)) return false;
+  const input=antigravityQuotaChoice(engine,thread,step);
+  if(!input) return false;
+  if(run.recovery?.events.some(event=>event.stepId===step.id && eventScope(run,event)==='project-quota')) return false;
+  if(!rolePermitted(engine,step)) {
+    return recordProjectStop(engine,thread,run,step,'permission','原职位已停用、移除或不再具有本步骤的权限，未自动切换 Codex。');
+  }
+  if(step.handoffUnsafe) {
+    return recordProjectStop(engine,thread,run,step,'unsafe-handoff','写入步骤在额度受限前存在未完整采集的文件改动，无法确认安全交接，已保守停止。请核对项目改动后再手动继续。');
+  }
+  if(!toolPermitted(engine,input.provider,step.access)) {
+    return recordProjectStop(engine,thread,run,step,'no-fallback','Codex CLI 当前不可用或不支持本步骤的文件权限，未自动切换。');
+  }
+  const replacement=await fallbackFor(engine,thread,step,profileOnly(input),signal);
+  if(signal.aborted || engine.closing) return false;
+  if(paused(engine,run)) return recordProjectStop(engine,thread,run,step,'paused','自动化已暂停或删除，已停止自动切换。');
+  if(!replacement) {
+    return recordProjectStop(engine,thread,run,step,'no-fallback','所选 Codex 接续模型当前不可用或思考强度不受支持，未自动切换。');
+  }
+  const quotaBlock=await checkCodexQuotaForHandoff(engine,thread,run,step,signal);
+  if(signal.aborted || engine.closing) return false;
+  if(paused(engine,run)) return recordProjectStop(engine,thread,run,step,'paused','自动化已暂停或删除，已停止自动切换。');
+  if(quotaBlock) {
+    return recordProjectStop(engine,thread,run,step,'codex-quota',quotaBlock.error);
+  }
+  if(!antigravityQuotaPermitted(engine,thread,step,replacement)) {
+    return recordProjectStop(engine,thread,run,step,'permission','项目 Codex 接续设置、职位权限或 CLI 可用性已变化，未自动切换。');
+  }
+  if(!run.recovery) run.recovery={scope:'project-quota',used:0,events:[]};
+  return reserve(engine,thread,run,step,replacement,reason,'project-quota');
+}
+
+function projectReviewUsed(run) {
+  return Boolean(run.recovery?.events.some(event=>eventScope(run,event)==='project-review'));
+}
+
 async function reserveProjectReview(engine,thread,run,step,reason,signal) {
   if(!isProjectReviewFailure(reason) || run.parallel || paused(engine,run)) return false;
+  if(run.recovery && (!isProjectScope(run.recovery.scope) || projectReviewUsed(run))) return false;
   const input=projectReviewChoice(engine,thread,step);
   const replacement=await fallbackFor(engine,thread,step,input,signal);
-  if(!replacement || signal.aborted || engine.closing || paused(engine,run) || run.recovery ||
+  if(!replacement || signal.aborted || engine.closing || paused(engine,run) ||
+      (run.recovery && (!isProjectScope(run.recovery.scope) || projectReviewUsed(run))) ||
       !projectReviewPermitted(engine,thread,step,replacement)) return false;
-  run.recovery={scope:'project-review',maxRetries:1,used:0,events:[]};
-  return reserve(engine,thread,run,step,replacement,reason);
+  if(!run.recovery) run.recovery={scope:'project-review',maxRetries:1,used:0,events:[]};
+  return reserve(engine,thread,run,step,replacement,reason,'project-review');
 }
 
 function projectReviewPermitted(engine,thread,step,choice) {
@@ -136,12 +252,14 @@ function projectReviewPermitted(engine,thread,step,choice) {
   return current && sameProfile(current,choice) && toolPermitted(engine,choice.provider,step.access);
 }
 
-function reserve(engine,thread,run,step,replacement,reason) {
+function reserve(engine,thread,run,step,replacement,reason,kind) {
   const budget=run.recovery,from=observedProfile(step);
-  const trigger=budget.scope==='project-review'?resumedReviewVerification(run,step,step.attempt):null;
+  const scope=kind || budget.scope || 'automation';
+  const trigger=scope==='project-review' || scope==='project-quota'?resumedReviewVerification(run,step,step.attempt):null;
   requeueStep(step,replacement);
   if(trigger) step.reviewVerificationId=trigger.record.id;
-  const event={at:Date.now(),stepId:step.id,roleName:step.roleName,attempt:step.attempt,from,to:requestedProfile(step),reason,status:'reserved'};
+  const event={at:Date.now(),stepId:step.id,roleName:step.roleName,attempt:step.attempt,from,to:requestedProfile(step),reason,status:'reserved',
+    ...(kind && (kind==='project-quota' || budget.scope!==kind)?{kind}:{})};
   budget.events.push(event);budget.used=budget.events.length;delete budget.lastStop;
   // The attempt snapshot, its new number and the debit are persisted in one thread row before dispatch.
   engine.save(thread);
@@ -150,22 +268,52 @@ function reserve(engine,thread,run,step,replacement,reason) {
 
 async function recheckReservedModel(engine,thread,run,step,signal) {
   const event=eventFor(run,step);
-  if(signal.aborted || engine.closing || paused(engine,run) ||
-      !projectReviewPermitted(engine,thread,step,event.to)) return false;
+  const scope=eventScope(run,event);
+  if(signal.aborted || engine.closing || paused(engine,run)) return false;
+  if(scope==='project-review' && !projectReviewPermitted(engine,thread,step,event.to)) return false;
+  if(scope==='project-quota' && !antigravityQuotaPermitted(engine,thread,step,event.to)) return false;
   try {return Boolean(await availableModel(engine,thread,event.to,signal));}
   catch {return false;}
 }
 
-function startReserved(engine,thread,run,step,signal,modelAvailable=true) {
+async function recheckReserved(engine,thread,run,step,signal) {
+  const event=eventFor(run,step);
+  if(!event || event.status!=='reserved') return {ok:true};
+  const scope=eventScope(run,event);
+  if(event.resumedAt) {
+    const modelAvailable=await recheckReservedModel(engine,thread,run,step,signal);
+    if(!modelAvailable) return {ok:false};
+  }
+  if(scope==='project-quota' && event.resumedAt) {
+    const quotaBlock=await checkCodexQuotaForHandoff(engine,thread,run,step,signal);
+    if(quotaBlock) return {ok:false,reason:'codex-quota',detail:quotaBlock.error};
+  }
+  return {ok:true};
+}
+
+function startReserved(engine,thread,run,step,signal,check=true) {
   const event=eventFor(run,step);
   if(!event || event.status!=='reserved') return;
-  const projectReview=run.recovery.scope==='project-review';
+  const scope=eventScope(run,event);
+  const projectReview=scope==='project-review';
+  const projectQuota=scope==='project-quota';
   if(signal.aborted || engine.closing) throw new Error('自动重试已停止。');
+  const result=typeof check==='object' && check!==null?check:{ok:Boolean(check)};
+  if(result.ok===false && result.reason==='codex-quota') {
+    const detail=result.detail || '未达到 Codex 最低剩余额度保留要求，未发出这次请求。';
+    note(run,step,'codex-quota',detail);
+    event.status='cancelled';event.finishedAt=Date.now();
+    throw new Error(detail);
+  }
+  const modelAvailable=result.ok!==false;
   if(paused(engine,run) || !rolePermitted(engine,step) || !toolPermitted(engine,step.provider,step.access) ||
-      (projectReview && (!modelAvailable || !projectReviewPermitted(engine,thread,step,event.to)))) {
+      (projectReview && (!modelAvailable || !projectReviewPermitted(engine,thread,step,event.to))) ||
+      (projectQuota && (!modelAvailable || !antigravityQuotaPermitted(engine,thread,step,event.to)))) {
     const stopped=paused(engine,run);
-    const detail=stopped?'自动化已暂停或删除，未发出这次请求。':projectReview?
-      '备用审查设置、模型可用性或职位权限已变化，未发出这次请求。':'职位或 CLI 的可用权限已变化，未发出这次请求。';
+    const detail=stopped?'自动化已暂停或删除，未发出这次请求。'
+      :projectReview?'备用审查设置、模型可用性或职位权限已变化，未发出这次请求。'
+      :projectQuota?'项目 Codex 接续设置、模型可用性或职位权限已变化，未发出这次请求。'
+      :'职位或 CLI 的可用权限已变化，未发出这次请求。';
     note(run,step,stopped?'paused':'permission',detail);
     event.status='cancelled';event.finishedAt=Date.now();
     throw new Error(detail);
@@ -186,21 +334,24 @@ function finishEvent(run,step) {
 function recoverReservations(engine) {
   let enqueued=0;
   for(const thread of engine.store.threads.values()) for(const run of thread.runs) {
-    const projectReview=run.recovery?.scope==='project-review';
-    if(!run.recovery || (!projectReview && run.source?.kind!=='automation') || engine.active.has(run.id) || engine.pending.some(item=>item.run.id===run.id)) continue;
+    const projectScoped=isProjectScope(run.recovery?.scope);
+    if(!run.recovery || (!projectScoped && run.source?.kind!=='automation') || engine.active.has(run.id) || engine.pending.some(item=>item.run.id===run.id)) continue;
     let changed=false,resume=false;
     for(const event of run.recovery.events) {
       if(!['reserved','running'].includes(event.status)) continue;
+      const scope=eventScope(run,event);
+      const projectReview=scope==='project-review',projectQuota=scope==='project-quota';
       const step=run.steps.find(item=>item.id===event.stepId && item.attempt===event.attempt);
       changed=true;
       if(step && ['completed','failed','cancelled'].includes(step.state)) {finishEvent(run,step);continue;}
+      const depsDone=step && step.dependsOn.every(id=>run.steps.some(other=>other.id===id && other.state==='completed'));
       const safe=step && event.status==='reserved' && !event.startedAt && ['queued','interrupted','running'].includes(step.state) &&
         ['queued','interrupted','running'].includes(run.state) && thread.runs.at(-1)===run && !engine.closing && !paused(engine,run) &&
         rolePermitted(engine,step) && toolPermitted(engine,step.provider,step.access) &&
-        (!projectReview || (projectReviewPermitted(engine,thread,step,event.to) &&
-          step.dependsOn.every(id=>run.steps.some(other=>other.id===id && other.state==='completed'))));
+        (!projectReview || (projectReviewPermitted(engine,thread,step,event.to) && depsDone)) &&
+        (!projectQuota || (antigravityQuotaPermitted(engine,thread,step,event.to) && depsDone));
       if(safe) {
-        if(projectReview) event.resumedAt=Date.now();
+        if(projectReview || projectQuota) event.resumedAt=Date.now();
         Object.assign(step,{state:'queued',startedAt:undefined,finishedAt:undefined,error:'',detail:'继续上次已预留的重试'});
         resume=true;continue;
       }
@@ -217,4 +368,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,isProjectReviewFailure,isProjectReviewStep,originalReviewPermitted,summaryRecoveryPermitted,reserveRetry,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor};
+module.exports={initialRecovery,recoverableFailure,isReliableAntigravityQuotaFailure,isProjectReviewFailure,isProjectReviewStep,isAntigravityQuotaStep,originalReviewPermitted,summaryRecoveryPermitted,reserveRetry,recheckReserved,recheckReservedModel,startReserved,finishEvent,recoverReservations,eventFor,eventScope};

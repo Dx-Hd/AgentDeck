@@ -241,6 +241,22 @@ class Store {
     if (!profile.model) throw new Error('请选择明确的备用审查模型。');
     return profile;
   }
+  checkedAntigravityQuotaFallback(choice) {
+    if (!plainRecord(choice) || Object.keys(choice).some(key=>!['provider','model','effort','codexReservePercent'].includes(key))) {
+      throw new Error('Antigravity 额度不足接续配置只接受 Codex 模型、思考强度和最低剩余额度保留百分比。');
+    }
+    if (choice.provider!=='codex') throw new Error('Antigravity 额度不足自动接续仅支持选择 Codex。');
+    const profile=modelSettings({provider:'codex',model:'',effort:''},choice,id=>this.hasProvider(id));
+    this.assertProviderAccess(profile.provider,'read');
+    const reserve=choice.codexReservePercent;
+    if (reserve!==undefined && reserve!==null) {
+      if (typeof reserve!=='number' || !Number.isFinite(reserve) || reserve<0 || reserve>100) {
+        throw new Error('请输入 0 至 100 之间的 Codex 最低剩余额度保留百分比。');
+      }
+      return {...profile,codexReservePercent:reserve};
+    }
+    return profile;
+  }
   readProjectTeam(saved) {
     if (!plainRecord(saved) || !Array.isArray(saved.roleIds)) return null;
     const members=new Set(['manager',...saved.roleIds]);
@@ -259,6 +275,10 @@ class Store {
     if (saved.reviewFallback) {
       try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
       catch { /* A removed provider or one without read access cannot serve as a fallback. */ }
+    }
+    if (saved.antigravityQuotaFallback) {
+      try {team.antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(saved.antigravityQuotaFallback);}
+      catch { /* An invalid quota fallback setting stays disabled. */ }
     }
     return team;
   }
@@ -302,7 +322,13 @@ class Store {
       try { reviewFallback=this.checkedReviewFallback(saved.reviewFallback); }
       catch { skipped.push('备用审查模型设置已失效'); }
     }
-    return {roleIds,profiles:Object.fromEntries(profiles),reviewFallback,skipped};
+    let antigravityQuotaFallback=null;
+    if (saved.antigravityQuotaFallback!=null) {
+      try { antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(saved.antigravityQuotaFallback); }
+      catch { skipped.push('Antigravity 额度不足 Codex 接续设置已失效'); }
+    }
+    return {roleIds,profiles:Object.fromEntries(profiles),reviewFallback,
+      ...(antigravityQuotaFallback?{antigravityQuotaFallback}:{}),skipped};
   }
   projectRoles(project) {
     return projectRolesFor(this.roles,this.projectTeam(project));
@@ -321,7 +347,7 @@ class Store {
       this.set(projectTeamsKey,records);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -346,6 +372,7 @@ class Store {
       throw new Error('请选择是否自动继续原审查。');
     if(input.continueOriginalReview) team.continueOriginalReview=true;
     if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
+    if (input.antigravityQuotaFallback!=null) team.antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(input.antigravityQuotaFallback);
     this.set(projectTeamsKey,{...records,[key]:team});
     return structuredClone(team);
   }

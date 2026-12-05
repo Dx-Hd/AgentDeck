@@ -11,13 +11,31 @@ const {extractRoleMentions}=require('./mention-text.cjs');
 
 const mentions=(text,roles)=>extractRoleMentions(text,roles,{strict:true});
 
+const continuationLead='(?:^|[。！？；;\\n]|[，,](?=\\s*请))\\s*(?:请\\s*)?(?:(?:(?:请|让|由)\\s*)?(?:[@＠][\\p{L}\\p{N}_-]+[\\s、，,]+|(?:开发|设计|前端|后端|全栈|架构|工程|测试|项目)(?:工程师|设计师|人员|经理)[\\s、，,]*))*(?:请\\s*)?(?:(?:(?:先|直接|实际)\\s*){0,2}(?:继续|接着|接续)\\s*(?:(?:先|直接|实际)\\s*){0,2}(?:在(?:当前)?[^。！？；;，,\\r\\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\\s*(?:(?:先|直接|实际)\\s*){0,2})?|(?:在(?:当前)?[^。！？；;，,\\r\\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\\s*)(?:(?:先|直接|实际)\\s*){0,2}(?:继续|接着|接续)\\s*(?:(?:先|直接|实际)\\s*){0,2})';
+const continuationCodeTarget='(?:代码|源码|文件|脚本|配置|样式|接口|函数|方法|模块|组件|逻辑|实现|功能|特性|入口|路径|路由|页面|界面|弹窗|按钮|菜单|表单|列表|文案|标题|副标题|提示(?:语|文案|文字|内容|信息)?|标签|占位符|文档|注释|测试|单测|用例|日志|构建|依赖|补丁|问题|错误|报错|故障|异常|缺陷|漏洞|(?<![a-z])bug|[a-z0-9_.-]+\\.(?:cjs|mjs|js|ts|tsx|jsx|json|md|html|css|scss|less|py|yml|yaml|txt))';
+const continuationExecutionTarget='(?:修复|修改|改动|变更|调整|重构|实现|开发|优化|更新)';
+const continuationClauseEnd='\\s*(?:(?=[。！；;\\r\\n]|$)|(?=[，,][^。！？；;\\r\\n？?]*?(?:[。！；;\\r\\n]|$)))';
+// Closed positive matcher for continuation edits: only allow unambiguous
+// bare edit verbs or bounded software-engineering targets so open-ended
+// analytical/ambiguous phrasing falls back to the 2.5.84 conservative path.
+const continuationEditPattern=new RegExp(
+  `${continuationLead}(?:`+
+    `(?:修复|实施|实现|修改|写入|写到|写进|编辑|新增|创建|更新|添加)${continuationClauseEnd}|`+
+    `(?:修复|实施|实现|修改|写入|写到|写进|编辑|新增|创建|更新|添加)(?!\\s*的)[^。！？；;，,\\r\\n？?]{0,40}?${continuationCodeTarget}${continuationClauseEnd}|`+
+    `实施(?!\\s*的)[^。！？；;，,\\r\\n？?]{0,40}?${continuationExecutionTarget}${continuationClauseEnd}|`+
+    `(?:修改|编辑|更新)(?!\\s*的)[^。！？；;，,\\r\\n？?的]{0,20}?方案(?:的)?\\s*分析${continuationClauseEnd}|`+
+    `给(?:[^。！？；;，,\\r\\n？?]{1,40}?(?:添加|新增)(?!\\s*的)[^。！？；;，,\\r\\n？?]{0,30}?${continuationCodeTarget}|[^。！？；;\\r\\n？?]{1,160}?补(?:上)?(?:一个|个)?\\s*入口)${continuationClauseEnd}`+
+  `)`,
+  'iu',
+);
+
 function explicitlyRequestsEdit(text) {
   const instruction=text.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"\r\n]*"|\x60[^\x60\r\n]*\x60/gu,' ');
   if (/(?:^|[。！？；;\n]|[，,](?=\s*请))\s*(?:请\s*)?(?:(?:(?:请|让|由)\s*)?(?:[@＠][\p{L}\p{N}_-]+[\s、，,]+|(?:开发|设计|前端|后端|全栈|架构|工程|测试|项目)(?:工程师|设计师|人员|经理)[\s、，,]*))*(?:请\s*)?(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*)?(?:(?:先|直接|实际)\s*)*(?:修复|实施|实现|修改|写入|写到|写进|编辑|新增|创建|更新|添加|给(?:[^。！？；;，,\r\n]{1,40}?(?:添加|新增)|[^。！？；;\r\n]{1,160}?补(?:上)?(?:一个|个)?\s*入口))/u.test(instruction)
     || /请[^。！？；;，,\r\n]{1,60}?并(?:写入|写到|写进|落盘)/u.test(instruction)) {
     return true;
   }
-  return /(?:^|[。！？；;\n]|[，,](?=\s*请))\s*(?:请\s*)?(?:(?:(?:请|让|由)\s*)?(?:[@＠][\p{L}\p{N}_-]+[\s、，,]+|(?:开发|设计|前端|后端|全栈|架构|工程|测试|项目)(?:工程师|设计师|人员|经理)[\s、，,]*))*(?:请\s*)?(?:(?:(?:先|直接|实际)\s*){0,2}(?:继续|接着|接续)\s*(?:(?:先|直接|实际)\s*){0,2}(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*(?:(?:先|直接|实际)\s*){0,2})?|(?:在(?:当前)?[^。！？；;，,\r\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\s*)(?:(?:先|直接|实际)\s*){0,2}(?:继续|接着|接续)\s*(?:(?:先|直接|实际)\s*){0,2})(?:(?:修复|实施|实现)(?![^。！？；;，,\r\n]*?(?:的\s*(?:(?:方案|计划|思路|建议|策略|方向)\s*(?:的\s*)?)?|(?:方案|计划|思路|建议|策略|方向)\s*(?:的\s*)?)(?:分析|讨论|研究|说明|评审|评估|审查|查看|检查|排查|调研|梳理|总结|对比|复核|核对)\s*(?=[。！？；;，,\r\n]|$))|(?:修改|写入|写到|写进|编辑|新增|创建|更新|添加|给(?:[^。！？；;，,\r\n]{1,40}?(?:添加|新增)|[^。！？；;\r\n]{1,160}?补(?:上)?(?:一个|个)?\s*入口))(?!\s*的\s*(?:(?:方案|计划|思路|建议|策略|方向)\s*(?:的\s*)?)?(?:分析|讨论|研究|说明|评审|评估|审查|查看|检查|排查|调研|梳理|总结|对比|复核|核对))(?![^。！？；;，,\r\n]*?(?:的\s*(?:(?:方案|计划|思路|建议|策略|方向)\s*(?:的\s*)?)?|(?:方案|计划|思路|建议|策略|方向)\s*(?:的\s*)?)(?:讨论|研究|评审|评估|审查|查看|检查|排查|调研|梳理|总结|对比|复核|核对)\s*(?=[。！？；;，,\r\n]|$)))(?![^。！？；;，,\r\n]*[？?])/u.test(instruction);
+  return continuationEditPattern.test(instruction);
 }
 
 const quotedText=/「[^」\r\n]*」|『[^』\r\n]*』|“[^”\r\n]*”|"[^"\r\n]*"|\x60[^\x60\r\n]*\x60/gu;
@@ -481,11 +499,15 @@ function retryContext(step,run) {
   const reviewRetry=step.kind==='review' && !transferred;
   const parts=[];
   const recoveryEvent=run?.recovery?.events.find(event=>event.stepId===step.id && event.attempt===step.attempt);
-  const projectFallback=recoveryEvent && run.recovery.scope==='project-review';
+  const eventKind=recoveryEvent?.kind || run?.recovery?.scope;
+  const projectFallback=recoveryEvent && eventKind==='project-review';
+  const quotaFallback=recoveryEvent && eventKind==='project-quota';
   if(recoveryEvent) {
-    const reason=projectFallback
-      ? (recoveryEvent.reason==='reply-timeout'?'原审查等待答复超时且未收到正文，本次由项目的备用模型接手。':'本次由项目的备用模型接手续做审查。')
-      : '这是自动化的限次重试。';
+    const reason=quotaFallback
+      ? '原步骤使用 Antigravity 时因真实额度受限未完成，本次由项目配置的 Codex 模型新建会话接续。'
+      : projectFallback
+        ? (recoveryEvent.reason==='reply-timeout'?'原审查等待答复超时且未收到正文，本次由项目的备用模型接手。':'本次由项目的备用模型接手续做审查。')
+        : '这是自动化的限次重试。';
     parts.push(reason+'上次 CLI 的错误或输出仅供诊断。仅按原任务与原文件权限继续，不发起 CLI 登录、账号授权、额度兑换或重置。');
   }
   if(previous) {
@@ -494,7 +516,8 @@ function retryContext(step,run) {
   }
   if(step.lastError) parts.push('上次未完成的原因：'+bounded(step.lastError,900));
   if(step.access==='write') parts.push('请先检查磁盘上已有的改动，从中断处继续，只补齐剩余工作。');
-  if(step.files?.length) parts.push('本步骤已记录的文件：'+step.files.join('、'));
+  const recordedFiles=step.files?.length?step.files:previous?.files;
+  if(recordedFiles?.length) parts.push('本步骤已记录的文件：'+recordedFiles.join('、'));
   const partial=previous?.output || previous?.rawOutput;
   if(partial) {
     const label=reviewRetry?'上次审查回复，供复核时参考：':'上次尝试的未完成回复，仅供核对进度：';
@@ -502,7 +525,7 @@ function retryContext(step,run) {
   }
   if(previous?.diff && step.access==='write') parts.push('中断前记录的改动节选，请以当前文件为准：\n'+bounded(previous.diff,4000));
   if(reviewRetry) {
-    const trigger=resumedReviewVerification(run,step,projectFallback?step.attempt-1:step.attempt);
+    const trigger=resumedReviewVerification(run,step,(projectFallback || quotaFallback)?step.attempt-1:step.attempt);
     const evidence=reviewVerificationContext(run,trigger?.original || previous,trigger?.record);
     if(evidence) parts.push(evidence);
   }

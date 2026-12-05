@@ -118,8 +118,11 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
   const used=recovery?.used ?? events.length;
   const max=recovery?.maxRetries || policy?.maxRetries;
   if(!used && !events.length && !max && !recovery?.lastStop) return null;
+  const hasQuota=recovery?.scope==='project-quota' || events.some(event=>event.kind==='project-quota');
+  const hasReview=recovery?.scope==='project-review' || events.some(event=>event.kind==='project-review');
+  const title=hasQuota && hasReview?'项目自动接续与备用审查':hasReview?'备用审查':hasQuota?'Antigravity 额度不足 · Codex 自动接续':'自动恢复';
   return <details className="automation-recovery-log" data-testid={testId}><summary><Icon name="retry" size={12}/>
-    {recovery?.scope==='project-review'?'备用审查':'自动恢复'} {used}{max?' / '+max:''} 次</summary>
+    {title} {used}{max?' / '+max:''} 次</summary>
     {recovery?.lastStop?.detail && <p>{recovery.lastStop.detail}</p>}
     {recovery?.manualContinuationAt && <p>随后已手动继续 · {stamp(recovery.manualContinuationAt)}</p>}
     {!events.length?(!recovery?.lastStop?.detail && <p>本轮没有自动重试记录。</p>):<ol>{events.map((event,index)=>{

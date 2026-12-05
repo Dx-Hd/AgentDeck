@@ -49,6 +49,14 @@ function createStep(role,kind,goal,dependsOn=[],readOnly=false) {
     kind,goal,access,dependsOn,state:'queued',detail:'',output:'',error:'',sessionId:'',files:[],diff:'',attempt:1};
 }
 
+function roleForDerivedStep(run,step) {
+  const event=recovery.eventFor(run,step);
+  if(event && recovery.eventScope(run,event)==='project-quota') {
+    return run.roles?.find(r=>r.id===step.roleId) || step.role;
+  }
+  return step.role;
+}
+
 class Engine {
   constructor(store, adapters, onChange=()=>{}, proposals=null, observeVisual=null) {
     this.store=store; this.adapters=adapters; this.onChange=onChange;
@@ -1148,7 +1156,7 @@ class Engine {
           await this.continueOriginalReview(thread,run,group[index],signal,project,preReviewReceipt,originalReviewTeam,denial);
         }
       }
-      if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind)))) {
+      if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind) || recovery.isAntigravityQuotaStep(step)))) {
         // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
@@ -1226,7 +1234,7 @@ class Engine {
       items.set(task.key,work);run.steps.push(work);
     }
     if(tasks.length) {
-      run.steps.push(createStep(step.role,'summary','汇总各职位实际完成的工作、产物和验证结果',Array.from(items.values(),s=>s.id),true));
+      run.steps.push(createStep(roleForDerivedStep(run,step),'summary','汇总各职位实际完成的工作、产物和验证结果',Array.from(items.values(),s=>s.id),true));
     }
   }
   applyReview(run,step,text,allowRepair=true) {
@@ -1241,8 +1249,8 @@ class Engine {
     if(allowRepair && review.verdict==='fail' && !run.workflow && !run.reviewOnly && writer && !step.repairOfStepId && !step.repairStepId && (owner || !run.repairIssued)) {
       if(!owner) run.repairIssued=true;
       step.detail='发现问题，已交回'+writer.roleName;
-      const fix=createStep(writer.role,'work','修正审查员已指出的问题，然后重新验证。',[step.id]);
-      const check=createStep(step.role,'review','重新独立核对上次失败项和原始验收条件。',[fix.id],true);
+      const fix=createStep(roleForDerivedStep(run,writer),'work','修正审查员已指出的问题，然后重新验证。',[step.id]);
+      const check=createStep(roleForDerivedStep(run,step),'review','重新独立核对上次失败项和原始验收条件。',[fix.id],true);
       Object.assign(fix,{repairOfStepId:step.id,noDelegation:true});
       check.repairOfStepId=step.id;
       if(owner) {fix.parentStepId=step.id;check.parentStepId=owner.id;check.relation='review';}
@@ -1367,8 +1375,8 @@ class Engine {
       };
       const reserved=recovery.eventFor(run,step);
       if(reserved?.status==='reserved') {
-        const modelAvailable=!reserved.resumedAt || await recovery.recheckReservedModel(this,thread,run,step,signal);
-        recovery.startReserved(this,thread,run,step,signal,modelAvailable);
+        const check=await recovery.recheckReserved(this,thread,run,step,signal);
+        recovery.startReserved(this,thread,run,step,signal,check);
       }
       signal.throwIfAborted();
       inProviderCall=true;
@@ -1461,9 +1469,11 @@ class Engine {
           if(!sessionRecovery && !summaryRecovery) step.failure.recoverableKind='empty';
           step.rawOutput ||= control.partialText || '';
         } else if(inProviderCall && !sessionRecovery && !summaryRecovery) {
-          if(run.recovery && run.recovery.scope!=='project-review') {
-            const kind=recovery.recoverableFailure(err,step.failure.kind);
+          const kind=recovery.recoverableFailure(err,step.failure.kind);
+          if(run.recovery && !run.recovery.scope) {
             if(kind) step.failure.recoverableKind=kind;
+          } else if(requestedProfile(step).provider==='antigravity' && recovery.isReliableAntigravityQuotaFailure(err)) {
+            step.failure.recoverableKind='quota';
           } else if(err instanceof LocalReplyTimeout && !control.sawReplyText && recovery.isProjectReviewStep(step)) {
             step.failure.recoverableKind='reply-timeout';
           }
@@ -1491,6 +1501,12 @@ class Engine {
       if(changed?.diff) step.diff=changed.diff;
       else if(!ordinaryWrite && changed && !step.diff) step.diff=previousDiff;
       if(ordinaryWrite || changed) step.files=Array.from(new Set([...previousFiles,...step.files,...(changed?.files || [])])).slice(0,160);
+      if(step.access==='write' && step.state==='failed') {
+        const checked=Boolean(baseline && changed);
+        const hasChanges=Boolean(step.files?.length || step.diff || changed?.files?.length || changed?.diff);
+        if(!checked || (hasChanges && !captureComplete)) step.handoffUnsafe=true;
+        else delete step.handoffUnsafe;
+      } else delete step.handoffUnsafe;
       if(ordinaryWrite && completed) step.state='completed';
       if(sessionRecovery) sessionRecovery.state=step.state;
       step.finishedAt=now();recovery.finishEvent(run,step);

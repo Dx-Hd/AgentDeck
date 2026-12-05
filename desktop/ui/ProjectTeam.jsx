@@ -1,7 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import PluginDialog from './PluginDialog.jsx';
 import {Icon,projectName,providerOptions,useProviderName} from './components.jsx';
-import {EffortField,ModelField,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
+import {EffortField,ModelField,effortName,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
 import {effortDefaults} from './model-defaults.mjs';
 import './project-team.css';
 
@@ -15,6 +15,9 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
   const [autoReviewTiming,setAutoReviewTiming]=useState(()=>team?.autoReviewTiming || 'after-unverified');
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
+  const [antigravityQuotaFallback,setAntigravityQuotaFallback]=useState(()=>team?.antigravityQuotaFallback || null);
+  const [quotaReserveEnabled,setQuotaReserveEnabled]=useState(()=>team?.antigravityQuotaFallback?.codexReservePercent!=null);
+  const [quotaReservePercent,setQuotaReservePercent]=useState(()=>team?.antigravityQuotaFallback?.codexReservePercent!=null?String(team.antigravityQuotaFallback.codexReservePercent):'30');
   const [continueOriginalReview,setContinueOriginalReview]=useState(()=>team?.continueOriginalReview===true);
   const [verification,setVerification]=useState(null);
   const [catalogRevision,setCatalogRevision]=useState(0);
@@ -27,7 +30,11 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   const fallbackProvider=reviewFallback?.provider || '';
   const fallbackTool=fallbackTools.find(tool=>tool.id===fallbackProvider);
   const fallbackCatalog=catalogs.entries[fallbackProvider];
-  useVisibleCatalogs(catalogs,[...selected.map(id=>profiles[id]?.provider),fallbackTool?.id].filter(Boolean));
+  const quotaCodexTool=catalogs.providers.find(tool=>tool.id==='codex' && tool.available && (!tool.access || tool.access.includes('read')));
+  const quotaCodexCatalog=catalogs.entries.codex;
+  const quotaWriteMismatch=Boolean(quotaCodexTool?.access && !quotaCodexTool.access.includes('write') &&
+    roles.some(role=>role.enabled!==false && selected.includes(role.id) && role.access==='write'));
+  useVisibleCatalogs(catalogs,[...selected.map(id=>profiles[id]?.provider),fallbackTool?.id,antigravityQuotaFallback && quotaCodexTool?'codex':''].filter(Boolean));
 
   useEffect(()=>{
     mounted.current=true;
@@ -68,7 +75,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       const draft=await fetchTeamDraft(project,source);
       if(!mounted.current) return;
       const profiles=Object.entries(draft.profiles);
-      const choices=[...profiles.map(([,choice])=>choice),draft.reviewFallback].filter(Boolean);
+      const choices=[...profiles.map(([,choice])=>choice),draft.reviewFallback,draft.antigravityQuotaFallback].filter(Boolean);
       const available=new Set(catalogs.providers.filter(tool=>tool.available).map(tool=>tool.id));
       const providers=[...new Set(choices.filter(choice=>(choice.model || choice.effort) &&
         available.has(choice.provider)).map(choice=>choice.provider))];
@@ -89,9 +96,13 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       }
       const nextProfiles=profiles.filter(([id,choice])=>usable(choice,'「'+(roles.find(role=>role.id===id)?.name || id)+'」的项目模型'));
       const fallback=draft.reviewFallback && usable(draft.reviewFallback,'备用审查模型')?draft.reviewFallback:null;
+      const quotaFallback=draft.antigravityQuotaFallback && usable(draft.antigravityQuotaFallback,'Antigravity 额度不足 Codex 接续模型')?draft.antigravityQuotaFallback:null;
       setSelected(draft.roleIds);
       setProfiles(Object.fromEntries(nextProfiles));
       setReviewFallback(fallback);
+      setAntigravityQuotaFallback(quotaFallback);
+      setQuotaReserveEnabled(quotaFallback?.codexReservePercent!=null);
+      if(quotaFallback?.codexReservePercent!=null) setQuotaReservePercent(String(quotaFallback.codexReservePercent));
       setInherited({source,skipped});
     } catch(err) {if(mounted.current) setError(readableError(err));}
     finally {if(mounted.current) setActivity('');}
@@ -107,11 +118,33 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
           throw new Error('请从已连接的工具中选择可用的备用审查模型。');
         }
       }
+      let nextQuotaFallback=null;
+      if(!reset && antigravityQuotaFallback) {
+        nextQuotaFallback={provider:'codex',model:antigravityQuotaFallback.model || '',effort:antigravityQuotaFallback.effort || ''};
+        const prevQuota=team?.antigravityQuotaFallback;
+        const modelChanged=!prevQuota || prevQuota.provider!==nextQuotaFallback.provider || (prevQuota.model || '')!==nextQuotaFallback.model || (prevQuota.effort || '')!==nextQuotaFallback.effort;
+        if(modelChanged) {
+          const model=quotaCodexCatalog?.models.find(item=>item.id===(nextQuotaFallback.model || quotaCodexCatalog.defaultModel));
+          const efforts=effortDefaults(quotaCodexCatalog,nextQuotaFallback.model).efforts;
+          if(!quotaCodexTool || quotaCodexCatalog?.status!=='ready' || !model || (nextQuotaFallback.effort && !efforts.includes(nextQuotaFallback.effort))) {
+            throw new Error('请先连接 Codex CLI 并选择可用的 Codex 接续模型和思考强度。');
+          }
+        }
+        if(quotaReserveEnabled) {
+          const raw=String(quotaReservePercent ?? '').trim();
+          const percent=raw===''?NaN:Number(raw);
+          if(!Number.isFinite(percent) || percent<0 || percent>100) {
+            throw new Error('请输入 0 至 100 之间的 Codex 最低剩余额度保留百分比。');
+          }
+          nextQuotaFallback.codexReservePercent=percent;
+        }
+      }
       const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
       const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
         ...(autoReviewTest?{autoReviewTest}:{}),
         ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{}),
+        ...(nextQuotaFallback?{antigravityQuotaFallback:nextQuotaFallback}:{}),
         ...(continueOriginalReview?{continueOriginalReview:true}:{})};
       if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
@@ -120,7 +153,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={saving} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback || team.antigravityQuotaFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={saving} onClick={onClose} data-testid="project-team-cancel">取消</button>
     <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
@@ -192,6 +225,35 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
           onChange={effort=>setReviewFallback({...reviewFallback,effort})} testId="project-team-review-fallback-effort"/>
       </div>}
       <p>只读审查始终没有正文，且工具已结束或本机确认等待答复超时时，备用模型在原步骤接手，每轮最多一次。</p>
+    </section>
+    <section className="team-test" inert={busy}>
+      <label><input type="checkbox" checked={Boolean(antigravityQuotaFallback)} disabled={busy}
+        data-testid="project-team-antigravity-quota-fallback"
+        onChange={event=>{
+          if(event.target.checked) setAntigravityQuotaFallback({provider:'codex',model:'',effort:''});
+          else {setAntigravityQuotaFallback(null);setQuotaReserveEnabled(false);}
+        }}/> Antigravity 额度不足时用 Codex 接续</label>
+      {antigravityQuotaFallback && <>
+        {quotaCodexTool?<div className="team-role-model">
+          <ModelField entry={quotaCodexCatalog} current={antigravityQuotaFallback.model} label="Codex 接续模型"
+            onChange={model=>setAntigravityQuotaFallback({...antigravityQuotaFallback,model,effort:''})}
+            onRetry={()=>catalogs.load('codex',true)} testId="project-team-antigravity-quota-fallback-model"/>
+          <EffortField entry={quotaCodexCatalog} model={antigravityQuotaFallback.model} value={antigravityQuotaFallback.effort}
+            onChange={effort=>setAntigravityQuotaFallback({...antigravityQuotaFallback,effort})}
+            testId="project-team-antigravity-quota-fallback-effort"/>
+        </div>:<p className="inline-error">Codex CLI 当前不可用，请先在「工具连接」中确认已连接后再启用。</p>}
+        {quotaWriteMismatch && <p className="inline-error">当前 Codex 仅声明只读权限，可写步骤遇到额度不足时将不会自动切换。</p>}
+        <label><input type="checkbox" checked={quotaReserveEnabled} disabled={busy}
+          data-testid="project-team-antigravity-quota-reserve-toggle"
+          onChange={event=>setQuotaReserveEnabled(event.target.checked)}/> 保留 Codex 最低剩余额度</label>
+        {quotaReserveEnabled && <label className="field">最低剩余额度保留百分比（%）
+          <input type="number" min="0" max="100" step="any" disabled={busy}
+            value={quotaReservePercent} onChange={event=>setQuotaReservePercent(event.target.value)}
+            data-testid="project-team-antigravity-quota-reserve-percent"/>
+        </label>}
+        <p data-testid="project-team-antigravity-quota-fallback-summary">已选模型：Codex · {antigravityQuotaFallback.model?modelName(quotaCodexCatalog,antigravityQuotaFallback.model):'CLI 默认'+(quotaCodexCatalog?.defaultModel?'（'+modelName(quotaCodexCatalog,'')+'）':'')}{antigravityQuotaFallback.effort?' · '+effortName(antigravityQuotaFallback.effort):''}{quotaReserveEnabled && String(quotaReservePercent).trim()!==''?' · 最低保留 '+String(quotaReservePercent).trim()+'% 剩余额度':''}</p>
+      </>}
+      <p>仅在 Antigravity 真实调用因额度受限（quota）失败时，按原步骤的 read/write 文件权限用所选 Codex 模型新建会话接续，每个失败步骤最多自动切换一次；原职位主模型、项目角色及备用审查设置不变。若设置了最低剩余额度保留百分比，每次自动切换派发前和重启恢复预留前会读取真实 Codex 配额，达到阈值或无法确认时保守停止、不发送请求；与自动化保留设置同时存在时取更严格阈值。正文提及额度、登录/网络/模型不支持/权限拒绝或用户取消不会触发。</p>
     </section>
     {fetchVerification && <section className="team-test" inert={busy}>
       {[

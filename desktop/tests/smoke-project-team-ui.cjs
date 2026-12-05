@@ -243,8 +243,43 @@ async function verify() {
   assert.deepEqual(savedTeams()[targetKey],saved);
   await openTeam();
   assert.equal(await read(continuationSwitch,'checked'),false);
-  await close();
-  console.log('PASS 工作台可开关自动继续，实际发送、两次尝试和同一条审查前测试回执可核对。');
+  const quotaSwitch=field('antigravity-quota-fallback');
+  assert.equal(await read(quotaSwitch,'checked'),false);
+  assert.match(await dom(selector=>document.querySelector(selector).closest('section').textContent,id(quotaSwitch)),/仅在 Antigravity 真实调用因额度受限/);
+  await choose(quotaSwitch);
+  await wait('Codex 接续模型列表就绪',()=>dom(selector=>Boolean(document.querySelector(selector+' option[value="source-developer"]')),id(field('antigravity-quota-fallback-model'))));
+  assert.match(await read(field('antigravity-quota-fallback-summary'),'textContent'),/CLI 默认/);
+  await dom(selector=>{
+    const el=document.querySelector(selector);
+    el.value='source-developer';
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  },id(field('antigravity-quota-fallback-model')));
+  await dom(selector=>{
+    const el=document.querySelector(selector);
+    el.value='high';
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  },id(field('antigravity-quota-fallback-effort')));
+  assert.match(await read(field('antigravity-quota-fallback-summary'),'textContent'),/source-developer.*高/);
+  const quotaReserveToggle=field('antigravity-quota-reserve-toggle');
+  const quotaReserveInput=field('antigravity-quota-reserve-percent');
+  assert.equal(await read(quotaReserveToggle,'checked'),false);
+  await choose(quotaReserveToggle);
+  await wait('保留百分比输入框可见',async()=>await value('antigravity-quota-reserve-percent')==='30');
+  assert.match(await read(field('antigravity-quota-fallback-summary'),'textContent'),/最低保留 30% 剩余额度/);
+  await saveTeam();
+  assert.deepEqual(savedTeams()[targetKey].antigravityQuotaFallback,{provider:'codex',model:'source-developer',effort:'high',codexReservePercent:30});
+  assert.deepEqual(savedTeams()[targetKey].reviewFallback,saved.reviewFallback);
+  await openTeam();
+  assert.equal(await read(quotaSwitch,'checked'),true);
+  assert.equal(await value('antigravity-quota-fallback-model'),'source-developer');
+  assert.equal(await value('antigravity-quota-fallback-effort'),'high');
+  assert.equal(await read(quotaReserveToggle,'checked'),true);
+  assert.equal(await read(quotaReserveInput,'value'),'30');
+  await choose(quotaSwitch);
+  await saveTeam();
+  assert.equal(savedTeams()[targetKey].antigravityQuotaFallback,undefined);
+  assert.deepEqual(savedTeams()[targetKey],saved);
+  console.log('PASS 工作台可开关自动继续与 Antigravity 额度不足 Codex 接续，原设置保持不变。');
 
   await choose(threadButton);
   const projectControl='select-project';

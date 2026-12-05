@@ -108,8 +108,9 @@ function reviewUsedVerification(step,record) {
   }));
 }
 
-function isManualReviewRetry(step,record) {
+function isManualReviewRetry(step,record,run) {
   if(!step || step.reviewVerificationId) return false;
+  if(run?.recovery?.events?.some(event=>event.stepId===step.id && event.attempt===step.attempt && event.status==='reserved')) return false;
   return Boolean(record?.id && (step.preReviewRetryOf===record.id || reviewUsedVerification(step,record)));
 }
 
@@ -321,7 +322,7 @@ class ProjectVerification {
             const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
             return queued?.length?queued:(run.steps?.filter(isProjectReviewStep) || []);
           })();
-        if(!reviews.some(step=>isManualReviewRetry(step,existing))) return existing;
+        if(!reviews.some(step=>isManualReviewRetry(step,existing,run))) return existing;
       }
     }
     const inFlight=this.projectJobs(projectTeamKey(thread.project));

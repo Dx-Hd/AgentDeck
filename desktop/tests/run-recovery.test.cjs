@@ -1645,3 +1645,421 @@ test('antigravity summary recovers once with a fresh session only on a local ses
   }
   autoEngine.engine.onChange=()=>{};
 });
+
+test('project-level Antigravity quota fallback switches failed steps once to Codex with preserved permissions, partial edits, pre-review receipt and crash safety',async t=>{
+  const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+  assert.match(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'),/个人额度已达上限/);
+  assert.match(antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.'),/第三方模型额度已达上限/);
+  assert.equal(antigravityFailure('正文引用：⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'),'');
+
+  const codexCatalog={defaultModel:'gpt-5.4',models:[{id:'gpt-5.4',efforts:['low','medium','high']},{id:'gpt-5.4-mini',efforts:['low']}]};
+  const calls=[];
+  let devCalls=0,revCalls=0,planCalls=0,summaryCalls=0;
+  let behavior='quota-all';
+  const f=await fixture(t,async call=>{
+    calls.push({roleId:call.role.id,provider:call.role.provider,model:call.role.model,effort:call.role.effort,access:call.role.access,sessionId:call.sessionId,prompt:call.prompt});
+    if(call.schema?.properties.tasks) {
+      planCalls++;
+      if(call.role.provider==='antigravity' && behavior==='quota-all') {
+        call.onUpdate({sessionId:'agy-plan-1',model:'gemini-4-neon'});
+        throw Object.assign(new Error(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.')),
+          {providerOutput:'⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.'});
+      }
+      return {sessionId:'codex-plan-1',model:call.role.model || 'gpt-5.4',effort:call.role.effort || '',text:JSON.stringify({reply:'分工实施与只读审查',tasks:[
+        {key:'dev',role:'developer',goal:'更新 app.txt',after:[]},
+        {key:'rev',role:'reviewer',goal:'结合回执只读核对',after:['dev']},
+      ]})};
+    }
+    if(call.role.id==='developer') {
+      devCalls++;
+      const target=path.join(call.project,'app.txt');
+      if(call.role.provider==='antigravity' && ['quota-all','quota-codex-fail','quota-unsafe'].includes(behavior)) {
+        await fs.writeFile(target,'partial-from-agy\n');
+        call.onUpdate({sessionId:'agy-dev-1',model:'gemini-4-neon',files:['app.txt']});
+        if(behavior==='quota-unsafe') {
+          // Exceed workspace text capture threshold (>150 KiB) so after.omitted is non-empty and captureComplete becomes false.
+          await fs.writeFile(path.join(call.project,'huge.txt'),'x'.repeat(200*1024));
+        }
+        throw new Error('Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded');
+      }
+      if(behavior==='quota-codex-fail' && call.role.provider==='codex') {
+        throw new Error('HTTP 429 Codex quota exhausted');
+      }
+      if(call.role.provider==='codex' && behavior==='quota-all') {
+        assert.equal(call.sessionId,undefined);
+        assert.equal(call.role.access,'write');
+        assert.equal(await fs.readFile(target,'utf8'),'partial-from-agy\n');
+        assert.match(call.prompt,/Antigravity.*额度受限/);
+        assert.match(call.prompt,/app\.txt/);
+        assert.match(call.prompt,/从中断处继续/);
+      }
+      await fs.writeFile(target,'completed-by-codex\n');
+      return {sessionId:'codex-dev-1',model:call.role.model || 'gpt-5.4',effort:call.role.effort || '',text:'已完成 app.txt 更新'};
+    }
+    if(call.schema?.properties.verdict) {
+      revCalls++;
+      if(call.role.provider==='antigravity' && behavior==='quota-all') {
+        call.onUpdate({sessionId:'agy-rev-1',model:'gemini-4-neon'});
+        throw Object.assign(new Error(antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.')),
+          {providerOutput:'⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.'});
+      }
+      if(call.role.provider==='codex' && behavior==='quota-all') {
+        assert.equal(call.sessionId,undefined);
+        assert.equal(call.role.access,'read');
+        assert.match(call.prompt,/工作台审查前测试 · npm:test · 通过 · 退出码 0/);
+      }
+      return {sessionId:'codex-rev-1',model:call.role.model || 'gpt-5.4',effort:call.role.effort || '',text:JSON.stringify({verdict:'pass',summary:'结合回执核对通过',checks:['npm:test 通过']})};
+    }
+    if(call.role.id==='manager') {
+      summaryCalls++;
+      if(call.role.provider==='antigravity' && behavior==='quota-all') {
+        throw new Error('429 RESOURCE_EXHAUSTED');
+      }
+      return {sessionId:'codex-sum-1',model:call.role.model || 'gpt-5.4',text:'最终汇总完成'};
+    }
+    return {text:'完成'};
+  },{
+    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    findBinary:()=>process.execPath,
+  });
+
+  await fs.writeFile(path.join(f.first,'package.json'),JSON.stringify({scripts:{test:'node check.cjs'}}));
+  await fs.writeFile(path.join(f.first,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(f.first,'check.cjs'),"require('node:fs').appendFileSync('test-runs.txt','1');\n");
+  const verification=new ProjectVerification({engine:f.engine,commands:new ProjectCommands({testTimeoutMs:25000}),browser:{close(){}},dataDir:f.root});
+  f.engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  t.after(()=>verification.close());
+
+  for(const id of ['manager','developer','reviewer']) f.store.updateRole({id,provider:'antigravity',model:'gemini-4-neon',effort:''});
+  const savedRolesBefore=structuredClone(f.store.roles);
+
+  // 1. 旧项目默认关闭：不开启时不触发切换且不生成 run.recovery
+  const offIds=await f.engine.send({text:'@开发工程师 请更新 app.txt。'});
+  const offRun=await settle(f.engine,offIds);
+  assert.equal(offRun.state,'failed');
+  assert.equal(offRun.recovery,undefined);
+  assert.equal(devCalls,1);
+
+  // 2. 配置校验：拒绝非 codex，允许明确模型或 CLI 默认，保留原角色与 reviewFallback
+  await assert.rejects(()=>f.engine.saveProjectTeam(f.first,{roleIds:['developer','reviewer'],antigravityQuotaFallback:{provider:'antigravity',model:'gemini-4-neon',effort:''}}),/仅支持选择 Codex/);
+  await f.engine.saveProjectTeam(f.first,{
+    roleIds:['developer','reviewer'],
+    autoReviewTest:'npm:test',
+    autoReviewTiming:'before-review',
+    reviewFallback:{provider:'codex',model:'gpt-5.4-mini',effort:'low'},
+    antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'medium'},
+  });
+  const team=f.store.projectTeam(f.first);
+  assert.deepEqual(team.antigravityQuotaFallback,{provider:'codex',model:'gpt-5.4',effort:'medium'});
+  assert.deepEqual(team.reviewFallback,{provider:'codex',model:'gpt-5.4-mini',effort:'low'});
+  assert.deepEqual(f.store.projectTeamDraft(f.next,f.store.projectTeam(f.first)?require('../core/project-team.cjs').projectTeamKey(f.first):'').antigravityQuotaFallback,{provider:'codex',model:'gpt-5.4',effort:'medium'});
+
+  // 3. 覆盖 manager(plan/summary) + developer(write含部分改动) + reviewer(read含工作台审查前测试回执)，不重跑已完成开发与测试，不改全局职位
+  calls.splice(0);planCalls=0;devCalls=0;revCalls=0;summaryCalls=0;
+  const fullIds=await f.engine.send({text:'@开发工程师 @审查员 请修改当前项目，审查员保持只读。'});
+  const fullRun=await settle(f.engine,fullIds);
+  assert.equal(fullRun.state,'completed',fullRun.error);
+  assert.equal(planCalls,2);assert.equal(devCalls,2);assert.equal(revCalls,2);assert.equal(summaryCalls,2);
+  assert.equal(fullRun.recovery.scope,'project-quota');
+  assert.equal(fullRun.recovery.used,4);
+  assert.equal(fullRun.recovery.events.every(e=>e.status==='completed' && e.reason==='quota' && e.to.provider==='codex' && e.to.model==='gpt-5.4' && e.to.effort==='medium'),true);
+  const devStep=fullRun.steps.find(s=>s.roleId==='developer');
+  const revStep=fullRun.steps.find(s=>s.roleId==='reviewer');
+  assert.equal(devStep.access,'write');
+  assert.equal(revStep.access,'read');
+  assert.equal(revStep.kind,'review');
+  assert.equal(revStep.verdict,'pass');
+  assert.equal(devStep.attemptHistory.length,1);
+  assert.equal(devStep.attemptHistory[0].provider,'antigravity');
+  assert.deepEqual(devStep.attemptHistory[0].files,['app.txt']);
+  assert.equal(revStep.attemptHistory.length,1);
+  assert.equal(revStep.attemptHistory[0].provider,'antigravity');
+  assert.equal(fullRun.verifications.length,1);
+  assert.equal((await fs.readFile(path.join(f.first,'test-runs.txt'),'utf8')).length,1);
+  assert.deepEqual(f.store.roles,savedRolesBefore);
+
+  // 4. 防循环：Codex 接续后再次额度用尽，每步最多切换一次，如实停止
+  behavior='quota-codex-fail';devCalls=0;
+  const loopIds=await f.engine.send({text:'@开发工程师 请更新 app.txt。'});
+  const loopRun=await settle(f.engine,loopIds);
+  assert.equal(loopRun.state,'failed');
+  assert.equal(devCalls,2);
+  assert.equal(loopRun.recovery.used,1);
+  assert.equal(loopRun.recovery.events[0].status,'failed');
+  assert.match(loopRun.error,/Codex quota exhausted/);
+
+  // 5. 写步骤部分改动采集不完整时，无法确认安全交接则保守停止，不自动切换
+  behavior='quota-unsafe';devCalls=0;
+  const unsafeIds=await f.engine.send({text:'@开发工程师 请更新 app.txt。'});
+  const unsafeRun=await settle(f.engine,unsafeIds);
+  assert.equal(unsafeRun.state,'failed');
+  assert.equal(devCalls,1);
+  assert.equal(unsafeRun.recovery.used,0);
+  assert.equal(unsafeRun.recovery.lastStop.reason,'unsafe-handoff');
+  await fs.rm(path.join(f.first,'huge.txt'),{force:true});
+
+  // 6. Codex 不可用、模型不可用、职位停用时如实停止并记录原因
+  behavior='quota-all';devCalls=0;
+  f.engine.tools=[{id:'codex',available:false,access:['read','write']},{id:'antigravity',available:true,access:['read','write']}];
+  const unavailRun=await settle(f.engine,await f.engine.send({text:'@开发工程师 请更新 app.txt。'}));
+  assert.equal(unavailRun.state,'failed');
+  assert.equal(devCalls,1);
+  assert.equal(unavailRun.recovery.used,0);
+  assert.equal(unavailRun.recovery.lastStop.reason,'no-fallback');
+  f.engine.tools=[];
+
+  // 7. 边界隔离：非额度报错（login/network/model/permission/verification）、含 quota/429 的非额度故障（502/unknown model/网络/登录/503/行号429）、正文或审查摘要提及额度、非 Antigravity CLI 均不触发
+  const {isReliableAntigravityQuotaFailure}=require('../core/run-recovery.cjs');
+  for(const reliable of [
+    antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.'),
+    antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.'),
+    'Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded',
+    'HTTP 429 Too Many Requests',
+    '429 RESOURCE_EXHAUSTED',
+  ]) {
+    assert.equal(isReliableAntigravityQuotaFailure(new Error(reliable)),true,reliable);
+  }
+  const falsePositiveErrors=[
+    'HTTP 502 quota endpoint unavailable',
+    'unknown model for quota service',
+    'ECONNRESET while checking quota',
+    'HTTP 401 login required: quota check failed',
+    'Antigravity 服务返回 503（UNAVAILABLE）。quota backend temporarily unavailable',
+    'Error at line 429: unexpected token',
+    'quota service misconfigured',
+    'HTTP 403 permission denied for quota',
+  ];
+  for(const nonQuota of falsePositiveErrors) {
+    assert.equal(isReliableAntigravityQuotaFailure(new Error(nonQuota)),false,nonQuota);
+  }
+  const boundaryErrors=[
+    'HTTP 401 login required',
+    'ETIMEDOUT network error',
+    'unknown model',
+    'EACCES permission denied',
+    'Antigravity 要求完成账号验证（Verification Required）。',
+    ...falsePositiveErrors,
+  ];
+  const f2Calls=[];
+  const f2=await fixture(t,async call=>{
+    f2Calls.push([call.role.id,call.role.provider]);
+    if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'核对',tasks:[
+      {key:'dev',role:'developer',goal:'更新文件',after:[]},
+      {key:'rev',role:'reviewer',goal:'只读核对',after:['dev']},
+    ]})};
+    if(call.schema?.properties.verdict) {
+      return {text:JSON.stringify({verdict:'unverified',summary:'日志里提到 429 RESOURCE_EXHAUSTED 与 Individual quota reached，需人工确认',checks:[]})};
+    }
+    if(call.role.id==='designer') return {text:'正文说明：用户遇到了 429 RESOURCE_EXHAUSTED 和 Individual quota reached，请排查。'};
+    if(call.role.id==='developer' && call.prompt.includes('更新文件')) return {text:'已更新'};
+    throw new Error(boundaryErrors.shift() || 'HTTP 429 quota exhausted');
+  },{
+    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    findBinary:()=>process.execPath,
+  });
+  f2.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  f2.store.updateRole({id:'designer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  await f2.engine.saveProjectTeam(f2.first,{roleIds:['developer','designer','reviewer'],antigravityQuotaFallback:{provider:'codex',model:'',effort:''}});
+  const mentionRun=await settle(f2.engine,await f2.engine.send({text:'@交互设计师 请分析额度提示文案。'}));
+  assert.equal(mentionRun.state,'completed');
+  assert.equal(mentionRun.recovery,undefined);
+  const totalBoundary=boundaryErrors.length;
+  for(let i=0;i<totalBoundary;i++) {
+    f2Calls.splice(0);
+    const r=await settle(f2.engine,await f2.engine.send({text:'@开发工程师 请更新代码。'}));
+    assert.equal(r.state,'failed');
+    assert.equal(r.recovery,undefined);
+    assert.deepEqual(f2Calls,[['developer','antigravity']]);
+  }
+  // 审查员正常返回 unverified 且摘要包含 429/quota 字样时，不触发自动接续
+  f2.store.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  const unverifiedMentionRun=await settle(f2.engine,await f2.engine.send({text:'@开发工程师 @审查员 请更新文件并核对。'}));
+  assert.equal(unverifiedMentionRun.state,'failed');
+  assert.equal(unverifiedMentionRun.recovery,undefined);
+  assert.equal(unverifiedMentionRun.steps.find(step=>step.kind==='review').verdict,'unverified');
+  // Codex 自身额度受限不触发 Antigravity 额度接续
+  f2.store.updateRole({id:'reviewer',provider:'codex',model:'gpt-5.4',effort:''});
+  f2Calls.splice(0);
+  const codexOwnRun=await settle(f2.engine,await f2.engine.send({text:'@审查员 请核对代码。'}));
+  assert.equal(codexOwnRun.state,'failed');
+  assert.equal(codexOwnRun.recovery,undefined);
+  assert.deepEqual(f2Calls,[['reviewer','codex']]);
+
+  // 7b. 配额切换后由 applyReview 派生的返工与复审步骤继续沿用原职位主模型快照（Antigravity）和原权限
+  const repairTrace=[];
+  let firstReviewFailed=false;
+  const fRepair=await fixture(t,async call=>{
+    repairTrace.push([call.role.id,call.role.provider,call.role.model,call.role.access]);
+    if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'先改后审',tasks:[
+      {key:'dev',role:'developer',goal:'更新功能',after:[]},
+      {key:'rev',role:'reviewer',goal:'独立审查',after:['dev']},
+    ]})};
+    if(call.role.id==='developer') {
+      if(call.role.provider==='antigravity' && repairTrace.filter(x=>x[0]==='developer').length===1) {
+        throw new Error('Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded');
+      }
+      return {text:'开发完成'};
+    }
+    if(call.schema?.properties.verdict) {
+      if(call.role.provider==='antigravity' && !firstReviewFailed) {
+        throw new Error(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'));
+      }
+      if(!firstReviewFailed) {
+        firstReviewFailed=true;
+        return {text:JSON.stringify({verdict:'fail',summary:'发现边界缺陷，需开发返工',checks:['待修正']})};
+      }
+      return {text:JSON.stringify({verdict:'pass',summary:'返工后核对通过',checks:['已修正']})};
+    }
+    return {text:'汇总完成'};
+  },{
+    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    findBinary:()=>process.execPath,
+  });
+  for(const id of ['manager','developer','reviewer']) fRepair.store.updateRole({id,provider:'antigravity',model:'gemini-4-neon',effort:''});
+  await fRepair.engine.saveProjectTeam(fRepair.first,{roleIds:['developer','reviewer'],antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'low'}});
+  const repairRun=await settle(fRepair.engine,await fRepair.engine.send({text:'@开发工程师 @审查员 请修改功能并核对。'}));
+  assert.equal(repairRun.state,'completed',repairRun.error);
+  assert.deepEqual(repairTrace,[
+    ['manager','antigravity','gemini-4-neon','read'],
+    ['developer','antigravity','gemini-4-neon','write'],
+    ['developer','codex','gpt-5.4','write'],
+    ['reviewer','antigravity','gemini-4-neon','read'],
+    ['reviewer','codex','gpt-5.4','read'],
+    ['developer','antigravity','gemini-4-neon','write'],
+    ['reviewer','antigravity','gemini-4-neon','read'],
+    ['manager','antigravity','gemini-4-neon','read'],
+  ]);
+
+  // 8. 崩溃恢复：reserved 快照冷启恢复一次，running 快照冷启中断且绝不重发
+  const snapshots={};
+  const f3=await fixture(t,async call=>{
+    if(call.role.provider==='antigravity') throw new Error('HTTP 429 RESOURCE_EXHAUSTED');
+    return {text:'Codex 接续完成',model:'gpt-5.4'};
+  },{
+    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    findBinary:()=>process.execPath,
+  });
+  f3.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  await f3.engine.saveProjectTeam(f3.first,{roleIds:['developer'],antigravityQuotaFallback:{provider:'codex',model:'',effort:''}});
+  f3.engine.onChange=()=>{
+    const st=[...f3.store.threads.values()][0]?.runs[0]?.recovery?.events[0]?.status;
+    if(!['reserved','running'].includes(st) || snapshots[st]) return;
+    snapshots[st]=path.join(f3.root,`quota-${st}.sqlite`);
+    f3.store.db.prepare('VACUUM INTO ?').run(snapshots[st]);
+  };
+  const crashIds=await f3.engine.send({text:'@开发工程师 请修复问题。'});
+  assert.equal((await settle(f3.engine,crashIds)).state,'completed');
+  for(const st of ['reserved','running']) {
+    const reopenedStore=new Store(snapshots[st]);
+    const resumedCalls=[];
+    const reopenedEngine=new Engine(reopenedStore,{
+      listModels:async()=>codexCatalog,
+      findBinary:()=>process.execPath,
+      runStep:async call=>{resumedCalls.push(call.role.provider);return {text:'冷启接续完成',model:'gpt-5.4'};},
+    });
+    try {
+      const count=await reopenedEngine.recoverAutomationRuns();
+      const {run}=reopenedEngine.resolve(crashIds);
+      if(st==='reserved') {
+        assert.equal(count,1);
+        assert.equal((await settle(reopenedEngine,crashIds)).state,'completed');
+        assert.deepEqual(resumedCalls,['codex']);
+        assert.equal(run.recovery.events[0].status,'completed');
+      } else {
+        assert.equal(count,0);
+        assert.equal(run.state,'interrupted');
+        assert.deepEqual(resumedCalls,[]);
+        assert.equal(run.recovery.events[0].status,'interrupted');
+      }
+    } finally {await reopenedEngine.stop();reopenedStore.close();}
+  }
+
+  // 9. 项目级可选 Codex 最低剩余额度保留百分比：配置校验、派发前校验、无法确认保守停止、与自动化取更严格阈值、重启恢复前配额校验
+  await assert.rejects(()=>f3.engine.saveProjectTeam(f3.first,{roleIds:['developer'],antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'',codexReservePercent:-1}}),/0 至 100/);
+  await assert.rejects(()=>f3.engine.saveProjectTeam(f3.first,{roleIds:['developer'],antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'',codexReservePercent:101}}),/0 至 100/);
+  await assert.rejects(()=>f3.engine.saveProjectTeam(f3.first,{roleIds:['developer'],antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'',codexReservePercent:'30'}}),/0 至 100/);
+
+  const quotaCalls=[];
+  let quotaState='below';
+  const f4=await fixture(t,async call=>{
+    if(call.role.provider==='antigravity') throw new Error('HTTP 429 RESOURCE_EXHAUSTED');
+    return {text:'Codex 配额放行后完成',model:'gpt-5.4'};
+  },{
+    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    findBinary:()=>process.execPath,
+  });
+  f4.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  f4.engine.readAutomationQuota=async(_signal,reservePercent)=>{
+    quotaCalls.push(reservePercent);
+    if(quotaState==='above') return {status:'ready',aboveReserve:true,windows:[{kind:'primary',remainingPercent:45}]};
+    if(quotaState==='below') return {status:'ready',aboveReserve:false,minimumRemainingPercentText:'30',
+      windows:[{kind:'primary',remainingPercent:30}],triggeredWindows:[{kind:'primary',remainingPercentText:'30'}]};
+    return {status:'timeout'};
+  };
+  await f4.engine.saveProjectTeam(f4.first,{roleIds:['developer'],antigravityQuotaFallback:{provider:'codex',model:'gpt-5.4',effort:'',codexReservePercent:30}});
+
+  // 触线（剩余 30%，保留 30%）：不发送 Codex 请求，保持失败并记录原因
+  quotaState='below';
+  const blockedRun=await settle(f4.engine,await f4.engine.send({text:'@开发工程师 请修复问题。'}));
+  assert.equal(blockedRun.state,'failed');
+  assert.equal(blockedRun.recovery.used,0);
+  assert.equal(blockedRun.recovery.lastStop.reason,'codex-quota');
+  assert.match(blockedRun.recovery.lastStop.detail,/30%.*保留 30%/);
+  assert.deepEqual(quotaCalls,[30]);
+
+  // 配额读取超时无法确认：保守停止不发送 Codex 请求
+  quotaState='timeout';
+  const uncertainRun=await settle(f4.engine,await f4.engine.send({text:'@开发工程师 请修复问题。'}));
+  assert.equal(uncertainRun.state,'failed');
+  assert.equal(uncertainRun.recovery.used,0);
+  assert.equal(uncertainRun.recovery.lastStop.reason,'codex-quota');
+  assert.match(uncertainRun.recovery.lastStop.detail,/无法确认 Codex 剩余额度.*保留 30%/);
+
+  // 与自动化保留百分比同时存在时，取更严格阈值（max(30, 40) = 40；max(30, 20) = 30）
+  quotaCalls.splice(0);quotaState='below';
+  const strictHigh=await settle(f4.engine,await sendRule(f4,null,{roleId:'developer',source:{occurrence:'strict-40',codexReservePercent:40}}));
+  assert.equal(strictHigh.state,'failed');
+  assert.equal(strictHigh.recovery.lastStop.reason,'codex-quota');
+  assert.equal(quotaCalls.at(-1),40);
+
+  quotaCalls.splice(0);
+  const strictProject=await settle(f4.engine,await sendRule(f4,null,{roleId:'developer',source:{occurrence:'strict-20',codexReservePercent:20}}));
+  assert.equal(strictProject.state,'failed');
+  assert.equal(strictProject.recovery.lastStop.reason,'codex-quota');
+  assert.equal(quotaCalls.at(-1),30);
+
+  // 高于 30% 放行并记录 reserved 快照；重启恢复预留前若跌至 30% 则拦截不派发
+  quotaState='above';
+  let reservedQuotaSnap='';
+  f4.engine.onChange=()=>{
+    const ev=[...f4.store.threads.values()].flatMap(th=>th.runs).at(-1)?.recovery?.events?.[0];
+    if(ev?.status==='reserved' && !reservedQuotaSnap) {
+      reservedQuotaSnap=path.join(f4.root,'quota-reserve-recheck.sqlite');
+      f4.store.db.prepare('VACUUM INTO ?').run(reservedQuotaSnap);
+    }
+  };
+  const passIds=await f4.engine.send({text:'@开发工程师 请修复问题。'});
+  assert.equal((await settle(f4.engine,passIds)).state,'completed');
+  assert.ok(reservedQuotaSnap);
+  const reopenedQuotaStore=new Store(reservedQuotaSnap);
+  const resumedQuotaCalls=[];
+  const reopenedQuotaEngine=new Engine(reopenedQuotaStore,{
+    listModels:async()=>codexCatalog,
+    findBinary:()=>process.execPath,
+    runStep:async call=>{resumedQuotaCalls.push(call.role.provider);return {text:'不应发出'};},
+  });
+  reopenedQuotaEngine.readAutomationQuota=async(_signal,reservePercent)=>{
+    assert.equal(reservePercent,30);
+    return {status:'ready',aboveReserve:false,minimumRemainingPercentText:'28',
+      windows:[{kind:'primary',remainingPercent:28}],triggeredWindows:[{kind:'primary',remainingPercentText:'28'}]};
+  };
+  try {
+    assert.equal(await reopenedQuotaEngine.recoverAutomationRuns(),1);
+    const blockedAfterRestart=await settle(reopenedQuotaEngine,passIds);
+    assert.equal(blockedAfterRestart.state,'failed');
+    assert.deepEqual(resumedQuotaCalls,[]);
+    assert.equal(blockedAfterRestart.recovery.events[0].status,'cancelled');
+    assert.equal(blockedAfterRestart.recovery.lastStop.reason,'codex-quota');
+    assert.match(blockedAfterRestart.error,/28%.*保留 30%/);
+  } finally {await reopenedQuotaEngine.stop();reopenedQuotaStore.close();}
+});

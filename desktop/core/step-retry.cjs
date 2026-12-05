@@ -44,6 +44,7 @@ function requeueStep(step, replacement) {
   delete step.preReviewVerificationId;
   delete step.reviewSessionRecovery;
   delete step.summarySessionRecovery;
+  delete step.handoffUnsafe;
   if (replacement) {
     // This is the step's run-time snapshot. A new delegation can resume the
     // same assignment with it. Other scheduled steps keep their own snapshot.
