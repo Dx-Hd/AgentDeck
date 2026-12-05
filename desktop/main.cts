@@ -520,7 +520,7 @@ if(app.requestSingleInstanceLock()) {
   app.on('window-all-closed',()=>app.quit());
   app.on('before-quit',event=>{
     if(closing || !engine) return;
-    event.preventDefault();closing=true;engine.closing=true;
+    event.preventDefault();closing=true;engine.beginClose();
     powerMonitor.removeListener('resume',wakeScheduler);
     tray?.destroy();tray=null;
     for(const child of loginChildren.values()) child.kill();

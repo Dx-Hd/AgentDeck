@@ -747,7 +747,11 @@ class Engine {
     const {thread,run}=this.resolve(ids);
     if(!live(run.state)) return;
     const active=this.active.get(run.id);
-    if(active) { active.abort(); return; }
+    if(active) {
+      active.abort();
+      if(run.parallel) this.cancelParallelReservations(thread,run);
+      return;
+    }
     this.pending=this.pending.filter(p=>p.run.id!==run.id);
     delete run.waitingForProject;
     for(const s of run.steps) if(live(s.state)) {s.state='cancelled';recovery.finishEvent(run,s);}
@@ -755,6 +759,16 @@ class Engine {
     if(run.parallel) Object.assign(run.parallel,{state:'interrupted',error:run.error});
     if(run.proposalId) Object.assign(V.getEdit(thread,run.proposalId),{state:'failed',error:run.error,updatedAt:now()});
     this.save(thread);
+  }
+  cancelParallelReservations(thread,run) {
+    let changed=false;
+    for(const step of run.steps) {
+      if(recovery.eventFor(run,step)?.status!=='reserved') continue;
+      Object.assign(step,{state:'cancelled',detail:'已停止，未派发接续。',finishedAt:now()});
+      recovery.finishEvent(run,step);
+      changed=true;
+    }
+    if(changed) this.save(thread);
   }
   adoptionFor(ref) {
     if(ref.proposalId) {
@@ -1107,7 +1121,8 @@ class Engine {
     }
     run.state='running';this.save(thread);
     let project=thread.project;
-    const directories=run.parallel?await this.parallel.prepare(thread,run):null;
+    const resumedParallel=run.parallel && run.recovery?.events.some(event=>event.status==='reserved' && event.resumedAt);
+    const directories=run.parallel && !resumedParallel?await this.parallel.prepare(thread,run):null;
     if(run.proposalId) {
       const edit=V.getEdit(thread,run.proposalId);
       project=edit.prepared?await this.proposals.working(edit.id,thread.project)
@@ -1125,7 +1140,7 @@ class Engine {
     }
     const preReviewEnabled=run.autoReviewTest && run.autoReviewTiming==='before-review' &&
       P.ordinaryProjectRun(run) && !run.reviewOnly;
-    while(!signal.aborted) {
+    while(!signal.aborted && !(run.parallel && this.closing)) {
       let ready=run.steps.filter(s=>s.state==='queued' && s.dependsOn.every(id=>run.steps.find(other=>other.id===id)?.state==='completed'));
       // A write that needs an unfinished review belongs to a later phase.
       // Let all other queued writes finish before dispatching this phase's reviews.
@@ -1150,14 +1165,24 @@ class Engine {
         if(this.closing) throw new Error('工作台关闭前未派发审查，审查前测试回执已保存。');
       }
       const originalReviewTeam=preReviewReceipt && !savedReviewReceipt?this.store.projectTeamSnapshot(thread.project):null;
+      if(resumedParallel) {
+        // Only durable, unsent reservations can enter this path. In particular,
+        // do not prepare new copies or recapture the original delivery baseline.
+        await this.dispatchParallelContinuations(thread,run,ready,signal);
+        break;
+      }
       const denials=await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt,preReviewReceipt)));
       if(originalReviewTeam?.continueOriginalReview) {
         for(const [index,denial] of denials.entries()) if(denial) {
           await this.continueOriginalReview(thread,run,group[index],signal,project,preReviewReceipt,originalReviewTeam,denial);
         }
       }
-      if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind) || recovery.isAntigravityQuotaStep(step)))) {
-        // A single owner holds the project lock. Settle parallel readers first, then debit their retries in step order.
+      if(run.parallel) {
+        for(const step of group.filter(recovery.isAntigravityQuotaStep)) {
+          await recovery.reserveRetry(this,thread,run,step,signal,directories[step.id]);
+        }
+        await this.dispatchParallelContinuations(thread,run,group,signal);
+      } else if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind) || recovery.isAntigravityQuotaStep(step)))) {
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
             await new Promise(resolve=>setImmediate(resolve));
@@ -1174,7 +1199,7 @@ class Engine {
         if(!original || signal.aborted || this.closing || !await this.automaticallyVerifyReview(thread,run,original,signal)) break;
       }
     }
-    if(signal.aborted) {
+    if(signal.aborted || (run.parallel && this.closing)) {
       for(const s of run.steps) if(live(s.state)) {s.state='cancelled';s.detail='已停止';recovery.finishEvent(run,s);}
       run.state='cancelled';run.error='已停止派活。已完成的交付已保存。';
     } else if(run.steps.every(s=>s.state==='completed')) {
@@ -1191,13 +1216,23 @@ class Engine {
         if(signal.aborted) {run.state='cancelled';run.error='已停止项目必跑测试。';}
         else settleRequiredTest(run);
       } else if(!criteria) {run.state='completed';run.error='';}
+    } else if(run.parallel && run.steps.some(s=>s.state==='interrupted')) {
+      run.state='interrupted';run.error=run.steps.find(s=>s.state==='interrupted').error;
     } else {
       const failed=run.steps.find(s=>s.state==='failed');
-      run.state='failed';run.error=failed?.error || '尚有前置任务未完成。';
+      run.state='failed';run.error=failed?.recoveryStop?.detail || failed?.error || '尚有前置任务未完成。';
     }
     await this.settleVisual(thread,run);
     if(run.parallel) await this.parallel.settle(thread,run);
     run.finishedAt=now();this.save(thread);
+  }
+  async dispatchParallelContinuations(thread,run,steps,signal) {
+    for(const step of steps) {
+      if(signal.aborted || this.closing) return;
+      if(step.state==='queued' && recovery.eventFor(run,step)?.status==='reserved') {
+        await this.runOne(thread,run,step,signal,undefined,false);
+      }
+    }
   }
   sessionFor(thread,step,proposalId) {
     if(step.freshSessionAttempt && (step.freshSessionAttempt===step.attempt || !step.sessionId)) return undefined;
@@ -1312,6 +1347,7 @@ class Engine {
       this.stream(thread,run,step);
     };
     delete run.awaitingQuotaRecheck;
+    delete step.recoveryStop;
     step.state='running';step.startedAt=now();step.detail=continuation?'正在连接原审查会话':'正在连接工具';step.error='';step.output='';
     if(preReviewReceipt && recovery.isProjectReviewStep(step)) {
       step.preReviewVerificationId=preReviewReceipt.id;
@@ -1329,6 +1365,11 @@ class Engine {
     this.save(thread);
     let baseline,changed,captureComplete=false,inProviderCall=false,emptyReceipt=false,completed=false,sessionRecovery,summaryRecovery,deniedReview;
     try {
+      const reserved=recovery.eventFor(run,step);
+      if(run.parallel && reserved?.status==='reserved') {
+        try {project=await recovery.parallelReservedDirectory(this,thread,run,step,reserved);}
+        catch(error) {recovery.startReserved(this,thread,run,step,signal,recovery.parallelWorkspaceStop(error));}
+      }
       if(step.access==='write') baseline=await capture(project);
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
         try {step.visualEvidence=await this.observeVisual(project,run.visualTarget);}
@@ -1373,12 +1414,12 @@ class Engine {
           this.stream(thread,run,step);
         }
       };
-      const reserved=recovery.eventFor(run,step);
       if(reserved?.status==='reserved') {
-        const check=await recovery.recheckReserved(this,thread,run,step,signal);
+        const check=await recovery.recheckReserved(this,thread,run,step,signal,run.parallel?project:undefined);
         recovery.startReserved(this,thread,run,step,signal,check);
       }
       signal.throwIfAborted();
+      if(run.parallel && this.closing) throw new Error('工作台正在关闭，未派发职位。');
       inProviderCall=true;
       const operation=this.adapters.runStep(options);
       if(step.manualContinuationPending && run.recovery?.used) {
@@ -1458,9 +1499,14 @@ class Engine {
     } catch(err) {
       completed=false;
       if(typeof err.providerOutput==='string') step.rawOutput=P.bounded(err.providerOutput,160000);
-      step.state=signal.aborted?'cancelled':'failed';step.error=signal.aborted?'已停止。':errorText(err);
-      if(!signal.aborted) {
-        step.failure=providerFailure(err);
+      const stopped=signal.aborted || (run.parallel && this.closing);
+      const workspaceStopped=run.parallel && recovery.eventFor(run,step)?.stopReason==='parallel-workspace';
+      step.state=stopped?'cancelled':workspaceStopped?'interrupted':'failed';
+      step.error=stopped?'已停止。':errorText(err);
+      if(!stopped) {
+        const antigravity=requestedProfile(step).provider==='antigravity';
+        const reliableQuota=inProviderCall && antigravity && recovery.isReliableAntigravityQuotaFailure(err);
+        step.failure=providerFailure(err,{allowQuota:!run.parallel || !antigravity || reliableQuota});
         if(inProviderCall && err instanceof AntigravityEmptyAfterDenial && !control.sawReplyText) {
           deniedReview=err;
           step.failure.observedPermissionDenial=true;
@@ -1472,7 +1518,7 @@ class Engine {
           const kind=recovery.recoverableFailure(err,step.failure.kind);
           if(run.recovery && !run.recovery.scope) {
             if(kind) step.failure.recoverableKind=kind;
-          } else if(requestedProfile(step).provider==='antigravity' && recovery.isReliableAntigravityQuotaFailure(err)) {
+          } else if(reliableQuota) {
             step.failure.recoverableKind='quota';
           } else if(err instanceof LocalReplyTimeout && !control.sawReplyText && recovery.isProjectReviewStep(step)) {
             step.failure.recoverableKind='reply-timeout';
@@ -1482,7 +1528,7 @@ class Engine {
         // reply still qualifies for the configured fallback.
         if(continuation && inProviderCall && !control.sawReplyText) step.failure.recoverableKind ||= 'empty';
       }
-      step.detail=signal.aborted?'已停止':'步骤未完成';
+      step.detail=stopped?'已停止':'步骤未完成';
     } finally {
       if(baseline) {
         try {
@@ -1531,8 +1577,14 @@ class Engine {
     }
     return deniedReview;
   }
-  async stop() {
+  beginClose() {
     this.closing=true;
+    for(const thread of this.store.threads.values()) for(const run of thread.runs) {
+      if(run.parallel && live(run.state)) this.cancel({threadId:thread.id,runId:run.id});
+    }
+  }
+  async stop() {
+    this.beginClose();
     const rateRead=this.cancelCodexRateLimits();
     for(const id of this.timers.keys()) {
       const thread=this.store.threads.get(id);

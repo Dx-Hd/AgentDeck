@@ -14,7 +14,7 @@ class AntigravityEmptyAfterDenial extends Error {
   }
 }
 
-function providerFailure(error) {
+function providerFailure(error,{allowQuota=true}={}) {
   const message=String(error?.message || error || '请求未完成').slice(0,3000);
   if(/Antigravity 要求完成账号验证|(?:^|\n)\s*⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?\s*$/iu.test(message)) {
     return {kind:'verification',title:'Antigravity 要求账号验证',hint:'打开 Antigravity 官方 CLI 查看验证提示，完成后只重试这个职位。'};
@@ -25,7 +25,7 @@ function providerFailure(error) {
   if(/(?:\b401\b|UNAUTHENTICATED|not logged in|login required|authentication required|token.{0,25}(?:expired|invalid)|请先登录|未登录)/i.test(message)) {
     return {kind:'login',title:'需要重新确认登录',hint:'在「工具连接」打开对应 CLI 的官方登录，完成后重新实测。'};
   }
-  if(/\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit|额度|配额/i.test(message)) {
+  if(allowQuota && /\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit|额度|配额/i.test(message)) {
     return {kind:'quota',title:'当前账号或模型的额度受限',hint:'根据服务返回的额度说明等待恢复，或选择账号内其他可用模型后实测。'};
   }
   if(/(?:model|模型).{0,70}(?:not found|unsupported|unavailable|unknown|不存在|不可用|不支持)|unknown model|invalid model|当前账户没有模型/i.test(message)) {

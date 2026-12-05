@@ -123,7 +123,7 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
   const title=hasQuota && hasReview?'项目自动接续与备用审查':hasReview?'备用审查':hasQuota?'Antigravity 额度不足 · Codex 自动接续':'自动恢复';
   return <details className="automation-recovery-log" data-testid={testId}><summary><Icon name="retry" size={12}/>
     {title} {used}{max?' / '+max:''} 次</summary>
-    {recovery?.lastStop?.detail && <p>{recovery.lastStop.detail}</p>}
+    {recovery?.lastStop?.detail && !events.some(event=>event.stepId===recovery.lastStop.stepId && event.detail===recovery.lastStop.detail) && <p>{recovery.lastStop.detail}</p>}
     {recovery?.manualContinuationAt && <p>随后已手动继续 · {stamp(recovery.manualContinuationAt)}</p>}
     {!events.length?(!recovery?.lastStop?.detail && <p>本轮没有自动重试记录。</p>):<ol>{events.map((event,index)=>{
       const before=steps.find(step=>step.id===event.stepId)?.attemptHistory?.find(attempt=>attempt.attempt===event.attempt-1);
@@ -131,6 +131,7 @@ export function RecoveryLog({recovery,policy,steps=[],testId}) {
       return <li key={[event.at,event.stepId,index].join('-')}><div><strong>{event.roleName || '原职位'} · {recoveryStatuses[event.status] || event.status}</strong>
         <time title={new Date(event.at).toLocaleString('zh-CN',{hour12:false})}>{stamp(event.at)}</time></div>
         <p>{recoveryReasons[event.reason] || event.reason || '步骤执行失败'}{before?.error && event.reason!=='reply-timeout'?' · '+before.error:''}</p>
+        {event.detail && <p>{event.detail}</p>}
         {(original || target) && <p className="recovery-transition">{original && <span>原尝试 <b>{original}</b></span>}{target && <span>重试 <b>{target}</b></span>}</p>}
         {actual && actual!==target && <p>CLI 实际使用 {actual}</p>}
       </li>;

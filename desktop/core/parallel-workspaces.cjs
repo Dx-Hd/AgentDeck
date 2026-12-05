@@ -209,7 +209,7 @@ class ParallelWorkspaces {
       return {directories:Object.fromEntries(group.dirs)};
     });
   }
-  async group(loc,id) {
+  async group(loc,id,stepId) {
     const home=await W.checkedFolder(loc.folder,'parallel'),metadata=path.join(home,'group.json');
     const state=await W.jsonAt(metadata);
     if(!state || state.version!==1 || state.id!==id || state.project!==loc.identity || !Array.isArray(state.baseline)) throw new Error('并行副本与原项目不匹配。');
@@ -219,6 +219,7 @@ class ParallelWorkspaces {
     if(sha(JSON.stringify(order(base.keys()).map(name=>[name,base.get(name)])))!==state.baseDigest) throw new Error('并行基线的清单已变化。');
     const seed=await checkedIdentity(home,'base',state.baseIdentity),parent=await W.checkedFolder(home,'branches'),dirs=new Map();
     for(const [index,branch] of state.branches.entries()) {
+      if(stepId!==undefined && stepId!==branch.id) continue;
       dirs.set(branch.id,await checkedIdentity(parent,'w'+(index+1),state.identities[W.keyFor(branch.id)]));
     }
     const manuals=new Map(state.manualDrafts || []);
@@ -229,11 +230,11 @@ class ParallelWorkspaces {
     }
     return {loc,home,metadata,state,base,seed,dirs,manuals,protected:protectedPaths(base)};
   }
-  async withGroup(id,project,action,recoverProject=true) {
+  async withGroup(id,project,action,recoverProject=true,stepId) {
     const loc=await this.proposals.locate(this.reference(id),project,false);
     return W.locked(loc.locks,'parallel-'+loc.key,async()=>{
       if(recoverProject) await this.proposals.recoverIfPending(loc);
-      const proposal=await this.proposals.metadata(loc),group=await this.group(loc,id);
+      const proposal=await this.proposals.metadata(loc),group=await this.group(loc,id,stepId);
       if(proposal.scope!=='development') throw new Error('并行工作区的项目类型无效。');
       if(group.state.pending) {
         if(!recoverProject) throw new Error('此组采纳正在恢复，暂时无法编辑冲突。');
@@ -244,11 +245,41 @@ class ParallelWorkspaces {
       return action(group);
     });
   }
-  branchDirectory(id,project,stepId) {
+  branchDirectory(id,project,stepId,{targetOnly=false}={}) {
     return this.withGroup(id,project,group=>{
       if(!group.dirs.has(stepId)) throw new Error('这个职位不属于当前并行工作组。');
       return group.dirs.get(stepId);
-    });
+    },true,targetOnly?stepId:undefined);
+  }
+  continuationDirectory(id,project,stepId,expectedIdentity,verifyFiles=false) {
+    return this.withGroup(id,project,async group=>{
+      const cwd=group.dirs.get(stepId);
+      if(!cwd || group.state.accepted) throw new Error('该职位副本不存在或已采纳。');
+      const info=await W.statAt(cwd);
+      if(!info?.isDirectory() || info.isSymbolicLink() ||
+          W.identity(info)!==group.state.identities[W.keyFor(stepId)]) throw new Error('职位副本目录已被替换。');
+      const identity=W.identity(info)+'/'+info.birthtimeNs;
+      if(expectedIdentity!==undefined && identity!==expectedIdentity) throw new Error('已预留的职位副本目录已被替换。');
+      if(verifyFiles) {
+        // Links, including untracked files and ignored directories, could
+        // route a write in this copy to another workspace.
+        let count=0;
+        const pending=[cwd];
+        while(pending.length) {
+          const parent=pending.pop();
+          for await(const entry of await fs.opendir(parent)) {
+            if(++count>30000) throw new Error('职位副本目录项过多，无法确认隔离。');
+            const filename=path.join(parent,entry.name),stat=await W.statAt(filename);
+            if(stat?.isDirectory() && !stat.isSymbolicLink()) pending.push(await W.checkedFolder(parent,entry.name));
+            else if(!stat?.isFile() || stat.isSymbolicLink() || stat.nlink!==1n) throw new Error('职位副本包含链接或特殊文件，无法确认隔离。');
+          }
+        }
+        const current=await W.statAt(cwd);
+        if(!current?.isDirectory() || current.isSymbolicLink() ||
+            W.identity(current)+'/'+current.birthtimeNs!==identity) throw new Error('职位副本在核对期间已被替换。');
+      }
+      return {cwd,identity};
+    },false,stepId);
   }
   async revisions(group) {
     const branches=[];

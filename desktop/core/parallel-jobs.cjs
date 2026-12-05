@@ -93,6 +93,15 @@ class ParallelJobs {
     try {await this.refresh(thread,run,run.parallel.choices);}
     catch(error) {Object.assign(run.parallel,{state:'failed',error:message(error)});}
   }
+  continuationDirectory(thread,run,step,identity,verifyFiles) {
+    const parallel=run.parallel;
+    if(this.closing || !parallel?.prepared || parallel.applied || parallel.pendingManual ||
+        !['running','interrupted'].includes(parallel.state) || step.parallelBranchId!==step.id ||
+        !parallel.branches.some(branch=>branch.id===step.id && branch.roleId===step.roleId)) {
+      throw new Error('并行试改状态或职位副本绑定已变化。');
+    }
+    return this.workspaces.continuationDirectory(run.id,thread.project,step.id,identity,verifyFiles);
+  }
   resolve(ref) {
     const item=this.engine.resolve(ref);
     if(!item.run.parallel) throw new Error('该轮任务没有并行试改。');
@@ -338,6 +347,8 @@ class ParallelJobs {
     for(const thread of this.engine.store.threads.values()) for(const run of thread.runs) {
       const p=run.parallel;
       if(!p) continue;
+      const hasUnsentContinuation=run.state==='interrupted' && run.recovery?.events.some(event=>
+        event.kind==='project-quota' && event.status==='reserved' && !event.startedAt && event.branch?.identity);
       let change=false;
       if(p.pendingManual) {
         try {await this.recoverManual(thread,run);}
@@ -349,14 +360,16 @@ class ParallelJobs {
           if(!step.branchAcceptance || step.state!=='completed' || step.branchProviderAttempt!==step.attempt ||
             (!step.branchCheckPending && alreadyChecked)) continue;
           try {
-            const root=await this.workspaces.branchDirectory(run.id,thread.project,step.id);
+            // This receipt belongs to one position. An unavailable sibling
+            // copy cannot invalidate file delivery in the original copy.
+            const root=await this.workspaces.branchDirectory(run.id,thread.project,step.id,{targetOnly:true});
             await checkBranchDelivery(step,root,'preview');
           } catch(error) {
             const detail=message(error);
             Object.assign(step,{state:'failed',error:detail,failure:{kind:'delivery',title:'职位文件待核对',hint:detail}});
             delete step.branchCheckPending;
           }
-          if(step.state==='failed') {
+          if(step.state==='failed' && !hasUnsentContinuation) {
             Object.assign(run,{state:'failed',error:step.error});
             Object.assign(p,{state:'failed',error:step.error});
           }
