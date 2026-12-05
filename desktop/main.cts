@@ -37,6 +37,7 @@ const {ProjectPreview} = require('./core/preview.cjs');
 const {LocalBrowser} = require('./core/local-browser.cjs');
 const {ProjectCommands} = require('./core/project-commands.cjs');
 const {ProjectVerification} = require('./core/project-verification.cjs');
+const {projectTeamKey} = require('./core/project-team.cjs');
 const {ParallelJobs} = require('./core/parallel-jobs.cjs');
 const {ParallelWorkspaces} = require('./core/parallel-workspaces.cjs');
 const {ProposalWorkspaces} = require('./core/proposal-workspace.cjs');
@@ -450,6 +451,7 @@ async function open() {
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir),observeDraft);
   engine.gitDelivery=new GitDelivery();
   verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:new LocalBrowser(BrowserWindow),dataDir});
+  engine.hasActiveProjectVerification=project=>verification.projectJobs(projectTeamKey(project)).length>0;
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
   engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
   engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
@@ -460,7 +462,8 @@ async function open() {
   packs=new ExtensionPacks({store,plugins,workflows,onChange:broadcast});
   compatibility=new CliCompatibility({store,adapters,overrides:()=>engine.overrides,
     onChange:()=>broadcastSettings(()=>({compatibility:compatibility.snapshot()}))});
-  engine.readAutomationQuota=(signal:AbortSignal,reservePercent:number)=>engine.readAutomationCodexQuota(dataDir,signal,reservePercent);
+  engine.readAutomationQuota=(signal:AbortSignal,reservePercent:number,expectedBinary?:string,project?:string)=>
+    engine.readAutomationCodexQuota(project ?? dataDir,signal,reservePercent,expectedBinary);
   automations=new Automations({store,
     dispatch:job=>job.workflow?engine.dispatchWorkflow(job):engine.dispatchAutomation(job),
     readCodexQuota:engine.readAutomationQuota,
@@ -468,6 +471,7 @@ async function open() {
     onChange:()=>broadcastSettings(()=>({automations:automations.snapshot()}))});
   feed=new WorkspaceFeed({engine,globals:()=>({...engine.globals(),...workspaceSettings()}),automations:()=>automations.snapshot()});
   engine.isAutomationPaused=(id:string)=>!automations.rules.some(rule=>rule.id===id && rule.enabled);
+  engine.automationCodexReserve=(id:string)=>automations.rules.find(rule=>rule.id===id)?.codexReservePercent;
   startupPreference=readStartup();
   const background=app.commandLine.hasSwitch('background');
   if(background && !automations.hasScheduled()){app.quit();return;}

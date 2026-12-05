@@ -108,11 +108,11 @@ class Engine {
     if(job && (id===undefined || job.id===id)) job.controller.abort();
     return job?.promise;
   }
-  async readAutomationCodexQuota(cwd,signal,reservePercent) {
+  async readAutomationCodexQuota(cwd,signal,reservePercent,expectedBinary) {
     if (this.closing || signal.aborted) return {status:'cancelled'};
     const override=this.overrides.codex;
     const binary=this.adapters.findBinary('codex',override);
-    if (!binary) return {status:'unavailable'};
+    if (!binary || (expectedBinary !== undefined && binary !== expectedBinary)) return {status:'unavailable'};
     const result=await this.adapters.readCodexRateLimits({binary,cwd,signal,reservePercent});
     if (this.closing || signal.aborted) return {status:'cancelled'};
     return override===this.overrides.codex && binary===this.adapters.findBinary('codex',override)?result:{status:'unavailable'};
@@ -1006,6 +1006,8 @@ class Engine {
     if(saved) {
       saved.savedReviewProof.claimedAt=now();
       delete saved.reviewContinuation.error;
+      const claim=recovery.savedReviewQuotaClaim(this,thread,run,step,saved);
+      if(claim) step.savedReviewQuota=claim;
     }
     run.state='queued';run.error='';run.finishedAt=undefined;
     if(originalReview) originalReview.manualContinuationAt??=now();
@@ -1108,6 +1110,8 @@ class Engine {
   async execute(thread,run,signal) {
     const savedReviewReceipt=run.verifications?.find(record=>record?.savedReviewProof?.claimedAt &&
       run.steps.some(step=>step.state==='queued' && step.reviewVerificationId===record.id));
+    const savedReviewMode=Boolean(savedReviewReceipt || run.steps.some(step=>
+      step.state==='queued' && recovery.eventFor(run,step)?.savedReview));
     if(run.awaitingQuotaRecheck) {
       const quota=await checkCodexQuota(this.readAutomationQuota,signal,run.source.codexReservePercent);
       const cancelled=signal.aborted || this.closing;
@@ -1160,18 +1164,19 @@ class Engine {
       if(preReviewEnabled && group.some(recovery.isProjectReviewStep) &&
           run.steps.some(step=>step.access==='write' && step.state==='completed')) {
         if(!this.preReviewValidation) throw new Error('项目审查前测试服务尚未就绪。');
-        preReviewReceipt=await this.preReviewValidation(thread,run,signal,group.filter(recovery.isProjectReviewStep));
+        preReviewReceipt=await this.preReviewValidation(thread,run,signal,group.filter(recovery.isProjectReviewStep),
+          {reuseOnly:savedReviewMode});
         if(signal.aborted) break;
         if(this.closing) throw new Error('工作台关闭前未派发审查，审查前测试回执已保存。');
       }
-      const originalReviewTeam=preReviewReceipt && !savedReviewReceipt?this.store.projectTeamSnapshot(thread.project):null;
+      const originalReviewTeam=preReviewReceipt && !savedReviewMode?this.store.projectTeamSnapshot(thread.project):null;
       if(resumedParallel) {
         // Only durable, unsent reservations can enter this path. In particular,
         // do not prepare new copies or recapture the original delivery baseline.
         await this.dispatchParallelContinuations(thread,run,ready,signal);
         break;
       }
-      const denials=await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewReceipt,preReviewReceipt)));
+      const denials=await Promise.all(group.map(s=>this.runOne(thread,run,s,signal,directories?directories[s.id]:project,!savedReviewMode,preReviewReceipt)));
       if(originalReviewTeam?.continueOriginalReview) {
         for(const [index,denial] of denials.entries()) if(denial) {
           await this.continueOriginalReview(thread,run,group[index],signal,project,preReviewReceipt,originalReviewTeam,denial);
@@ -1182,7 +1187,10 @@ class Engine {
           await recovery.reserveRetry(this,thread,run,step,signal,directories[step.id]);
         }
         await this.dispatchParallelContinuations(thread,run,group,signal);
-      } else if(!savedReviewReceipt && (run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind) || recovery.isAntigravityQuotaStep(step)))) {
+      } else if(savedReviewMode) {
+        const step=group.find(item=>item.id===savedReviewReceipt?.reviewContinuation?.stepId);
+        if(step && await recovery.reserveSavedReviewQuota(this,thread,run,step,signal)) continue;
+      } else if(run.recovery || group.some(step=>recovery.isProjectReviewFailure(step.failure?.recoverableKind) || recovery.isAntigravityQuotaStep(step))) {
         for(const step of group.filter(item=>item.state==='failed')) {
           while(await recovery.reserveRetry(this,thread,run,step,signal)) {
             await new Promise(resolve=>setImmediate(resolve));
@@ -1195,7 +1203,7 @@ class Engine {
         }
       }
       if(run.steps.some(s=>s.state==='failed')) {
-        const original=!savedReviewReceipt && this.autoReviewValidation && automaticReviewStep(run);
+        const original=!savedReviewMode && this.autoReviewValidation && automaticReviewStep(run);
         if(!original || signal.aborted || this.closing || !await this.automaticallyVerifyReview(thread,run,original,signal)) break;
       }
     }
@@ -1204,8 +1212,8 @@ class Engine {
       run.state='cancelled';run.error='已停止派活。已完成的交付已保存。';
     } else if(run.steps.every(s=>s.state==='completed')) {
       if(criteria) await this.recordDelivery(thread,run,{settle:!run.requiredTest});
-      if(run.requiredTest && savedReviewReceipt) {
-        if(savedReviewReceipt.scriptId===run.requiredTest) savedReviewReceipt.required=true;
+      if(run.requiredTest && savedReviewMode) {
+        if(savedReviewReceipt?.scriptId===run.requiredTest) savedReviewReceipt.required=true;
         else if(preReviewEnabled && run.autoReviewTest===run.requiredTest)
           await this.requiredValidation?.(thread,run,project,signal,{reuseOnly:true});
         if(signal.aborted) {run.state='cancelled';run.error='已停止项目必跑测试。';}
@@ -1376,6 +1384,13 @@ class Engine {
         catch(error) {step.visualEvidence={error:errorText(error)};}
         this.save(thread);
       }
+      if(step.savedReviewQuota && !signal.aborted && !this.closing) {
+        const receipt=resumedReviewVerification(run,step,attempt)?.record;
+        if(receipt?.savedReviewProof?.workspace) {
+          const block=await recovery.checkSavedReviewFiles(thread.project,receipt,signal);
+          if(block) throw new Error(block.detail+'未派发已保存回执的审查。');
+        }
+      }
       if(signal.aborted) throw new Error('已停止。');
       const context=project===thread.project?thread:{...thread,project};
       const original=continuation?.record;
@@ -1415,11 +1430,15 @@ class Engine {
         }
       };
       if(reserved?.status==='reserved') {
-        const check=await recovery.recheckReserved(this,thread,run,step,signal,run.parallel?project:undefined);
+        const check=await recovery.recheckReserved(this,thread,run,step,signal,project);
         recovery.startReserved(this,thread,run,step,signal,check);
+        if(reserved.codexHandoff) {
+          Object.assign(options,recovery.quotaHandoffOptions(this,thread,run,step,reserved,signal,project));
+          options.quotaHandoff.assertCurrent();
+        }
       }
       signal.throwIfAborted();
-      if(run.parallel && this.closing) throw new Error('工作台正在关闭，未派发职位。');
+      if((run.parallel || step.savedReviewQuota) && this.closing) throw new Error('工作台正在关闭，未派发职位。');
       inProviderCall=true;
       const operation=this.adapters.runStep(options);
       if(step.manualContinuationPending && run.recovery?.used) {
@@ -1506,7 +1525,13 @@ class Engine {
       if(!stopped) {
         const antigravity=requestedProfile(step).provider==='antigravity';
         const reliableQuota=inProviderCall && antigravity && recovery.isReliableAntigravityQuotaFailure(err);
-        step.failure=providerFailure(err,{allowQuota:!run.parallel || !antigravity || reliableQuota});
+        const explicitAutomation=run.recovery && !run.recovery.scope;
+        const projectQuotaEnabled=this.store.projectTeam(thread.project)?.antigravityQuotaFallback;
+        step.failure=providerFailure(err,{allowQuota:!antigravity || reliableQuota ||
+          (!run.parallel && (explicitAutomation || (!step.savedReviewQuota && !projectQuotaEnabled)))});
+        if(antigravity && err.observedPermissionDenial) step.failure.observedPermissionDenial=true;
+        if(reliableQuota && step.savedReviewQuota)
+          step.failure.confirmedSavedReviewQuota=true;
         if(inProviderCall && err instanceof AntigravityEmptyAfterDenial && !control.sawReplyText) {
           deniedReview=err;
           step.failure.observedPermissionDenial=true;
@@ -1516,7 +1541,7 @@ class Engine {
           step.rawOutput ||= control.partialText || '';
         } else if(inProviderCall && !sessionRecovery && !summaryRecovery) {
           const kind=recovery.recoverableFailure(err,step.failure.kind);
-          if(run.recovery && !run.recovery.scope) {
+          if(explicitAutomation) {
             if(kind) step.failure.recoverableKind=kind;
           } else if(reliableQuota) {
             step.failure.recoverableKind='quota';

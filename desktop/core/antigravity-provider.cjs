@@ -10,13 +10,9 @@ const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
 const { version } = require('../../package.json');
 
-// Some ACP end_turn replies contain only the CLI's service warning, with no model output.
-function antigravityFailure(text) {
+function antigravityQuotaFailure(text) {
   if(typeof text!=='string') return '';
   const trimmed=text.trim();
-  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(trimmed)) {
-    return 'Antigravity 要求完成账号验证（Verification Required）。';
-  }
   const quotaMatch=/^⚠[\uFE0E\uFE0F]?\s*Third-party quota reached\.\s*Please switch to Gemini models or upgrade your subscription to increase your limits\.(?:\s*Resets in\s+(\d+[wdhms](?:\s*\d+[wdhms]){0,4})\.?)?$/iu.exec(trimmed);
   if(quotaMatch) {
     const reset=quotaMatch[1]?.replace(/\s+/g,'');
@@ -31,6 +27,18 @@ function antigravityFailure(text) {
       ? `Antigravity 个人额度已达上限（Individual quota reached），服务预计 ${reset} 后恢复。`
       : 'Antigravity 个人额度已达上限（Individual quota reached）。';
   }
+  return '';
+}
+
+// Some ACP end_turn replies contain only the CLI's service warning, with no model output.
+function antigravityFailure(text) {
+  if(typeof text!=='string') return '';
+  const trimmed=text.trim();
+  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(trimmed)) {
+    return 'Antigravity 要求完成账号验证（Verification Required）。';
+  }
+  const quota=antigravityQuotaFailure(trimmed);
+  if(quota) return quota;
   const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(trimmed);
   if(!match) return '';
   const message=/user location is not supported/i.test(match[3])?'服务端拒绝了本次请求的地区资格。':match[3];
@@ -396,7 +404,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       throw new Error(antigravityEmpty);
     }
     const failure=antigravityFailure(text);
-    if(failure) throw Object.assign(new Error(failure),{providerOutput:text});
+    if(failure) throw Object.assign(new Error(failure),{providerOutput:text,observedPermissionDenial:deniedDuringPrompt});
     return { text, sessionId: activeSession, model, effort, files: [...files], ...context };
   } catch (error) {
     if (!(error instanceof LocalReplyTimeout)) throw error;
@@ -410,4 +418,4 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
   throw suppressReplyTimeoutRecovery ? new Error(replyTimeout.message) : replyTimeout;
 }
 
-module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, readAntigravityContext, compactAntigravity };
+module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, antigravityQuotaFailure, readAntigravityContext, compactAntigravity };

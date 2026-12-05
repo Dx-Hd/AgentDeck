@@ -186,6 +186,15 @@ function verifySession(response, role, project, sessionId) {
   }
 }
 
+async function verifyHandoffProfile(rpc, quotaHandoff, role, project) {
+  const defaults = await rpc.request('thread/start', {
+    ...sessionOptions({ ...quotaHandoff.selection, access: 'read' }, project), ephemeral: true,
+  });
+  if (defaults?.model !== role.model || defaults?.reasoningEffort !== role.effort) {
+    quotaHandoff.profileChanged();
+  }
+}
+
 function declineApproval(method) {
   if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') return { decision: 'decline' };
   if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' };
@@ -203,7 +212,7 @@ function contextUsageOf(tokenUsage) {
   return { used, capacity: Number.isSafeInteger(capacity) && capacity > 0 ? capacity : null };
 }
 
-async function listCodexModels({ binary, project, signal }) {
+async function listCodexModels({ binary, project, signal, profile }) {
   const rpc = openCodex(binary, project, signal);
   try {
     await initializeCodex(rpc);
@@ -227,12 +236,20 @@ async function listCodexModels({ binary, project, signal }) {
     } while (cursor);
     // An ephemeral thread resolves the effective project defaults without
     // exposing the user's global config or sending a turn to a model.
-    const thread = await rpc.request('thread/start', { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true });
+    const options = { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true };
+    const thread = await rpc.request('thread/start', options);
     const defaultModel = thread.model || recommended?.id || '';
     const defaultEffort = thread.reasoningEffort || models.get(defaultModel)?.defaultEffort || '';
     if (defaultModel && !models.has(defaultModel)) models.set(defaultModel, { id: defaultModel, label: defaultModel, efforts: defaultEffort ? [defaultEffort] : [], ...(defaultEffort ? { defaultEffort } : {}) });
     if (!models.size) throw new Error('Codex 当前账户未返回可选模型。');
-    return { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+    const catalog = { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+    if (profile) {
+      const selected = profile.model || profile.effort
+        ? await rpc.request('thread/start', { ...sessionOptions({ ...profile, access: 'read' }, project), ephemeral: true })
+        : thread;
+      catalog.resolvedProfile = { model: selected.model, effort: selected.reasoningEffort };
+    }
+    return catalog;
   } finally { await rpc.close(); }
 }
 
@@ -278,7 +295,7 @@ function reportedSandboxFailure(text) {
   return '';
 }
 
-async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady }) {
+async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, quotaHandoff }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
     ? { type: 'workspaceWrite', writableRoots: [project], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
@@ -400,9 +417,12 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     onCancel(client) { if (threadId && turnId) client.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); },
   });
 
-  let deadline;
+  let deadline, closeProfileProbe;
   try {
     await initializeCodex(rpc);
+    const selection = quotaHandoff?.selection;
+    const usesCliDefaults = selection && (!selection.model || !selection.effort);
+    if (usesCliDefaults) await verifyHandoffProfile(rpc, quotaHandoff, role, project);
     const options = sessionOptions(role, project);
     let requestedSession = sessionId;
     let thread;
@@ -423,10 +443,30 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     effort = thread.reasoningEffort || '';
     verifySession(thread, role, project, requestedSession);
     onUpdate({ sessionId: threadId, model, effort, detail: 'Codex 已连接。' });
+    if (quotaHandoff) {
+      await quotaHandoff.verifyFiles();
+      if (usesCliDefaults) {
+        quotaHandoff.assertCurrent();
+        // Compare the freshest CLI defaults with the reserved model and effort.
+        // Once validated, this attempt uses the explicit snapshot even if the
+        // global defaults change during the remaining file checks.
+        const probe = openCodex(binary, project, signal);
+        try {
+          await initializeCodex(probe);
+          await verifyHandoffProfile(probe, quotaHandoff, role, project);
+        } finally {
+          closeProfileProbe = probe.close();
+        }
+        await quotaHandoff.verifyFiles();
+      }
+      // Recheck mutable project state synchronously before submitting the turn.
+      quotaHandoff.assertCurrent();
+      signal?.throwIfAborted();
+    }
     awaitingTurn = true;
     const turn = await rpc.request('turn/start', {
       threadId, input: [{ type: 'text', text: prompt }], cwd: project, sandboxPolicy: turnSandbox, approvalPolicy: 'never',
-      ...(role.model ? { model } : {}), ...(role.effort ? { effort } : {}), ...(schema ? { outputSchema: schema } : {}),
+      ...(role.model ? { model: role.model } : {}), ...(role.effort ? { effort: role.effort } : {}), ...(schema ? { outputSchema: schema } : {}),
     }, 90_000);
     if (!turn.turn?.id || (turnId && turnId !== turn.turn.id)) throw new Error('Codex 返回了不匹配的任务编号。');
     turnId = turn.turn.id;
@@ -457,7 +497,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     onSteerReady?.(null);
     clearTimeout(deadline);
     if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => {});
-    await rpc.close();
+    await Promise.all([rpc.close(), closeProfileProbe]);
   }
 }
 

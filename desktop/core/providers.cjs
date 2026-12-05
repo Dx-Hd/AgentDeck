@@ -123,25 +123,26 @@ async function probeTools(overrides = {}) {
   }));
 }
 
-async function listModels({ provider, project, overrides = {}, signal }) {
+async function listModels({ provider, project, overrides = {}, signal, profile }) {
   if (signal?.aborted) throw abortError();
   if (!Object.hasOwn(labels, provider)) throw new Error('请选择支持的 CLI。');
   const root = await directory(project);
   const binary = findBinary(provider, overrides[provider]);
   if (!binary) throw new Error(`未找到 ${labels[provider]} CLI，无法读取模型。`);
-  return (provider === 'codex' ? listCodexModels : listAntigravityModels)({ binary, project: root, signal });
+  return (provider === 'codex' ? listCodexModels : listAntigravityModels)({ binary, project: root, signal, profile });
 }
 
-async function runStep({ role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady, beforePrompt }) {
+async function runStep({ role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff }) {
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels, role.provider)) throw new Error('此职位尚未绑定支持的 CLI。');
   if (!['read', 'write'].includes(role.access)) throw new Error('请先设置职位的读写权限。');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('职位任务不能为空。');
   const root = await directory(project);
+  quotaHandoff?.assertCurrent();
   const binary = findBinary(role.provider, overrides[role.provider]);
   if (!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请在设置中安装或选择正确的可执行文件。`);
   const runner = role.provider === 'codex' ? runCodex : runAntigravity;
-  return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt });
+  return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff });
 }
 
 async function sessionOperation({role,project,sessionId,overrides={},signal,onUpdate=()=>{}},codex,antigravity) {

@@ -12,6 +12,7 @@ const {Engine}=require('../core/engine.cjs');
 const {ParallelJobs}=require('../core/parallel-jobs.cjs');
 const {ParallelWorkspaces}=require('../core/parallel-workspaces.cjs');
 const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+const {codexHandoffRpc}=require('./fixtures/codex-handoff-rpc.cjs');
 
 const warning='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 76h57m29s.';
 const antigravity={provider:'antigravity',model:'gemini-4-neon',effort:''};
@@ -21,9 +22,11 @@ const atLine={status:'ready',aboveReserve:false,minimumRemainingPercentText:'30'
 const originalFiles=['original-data.txt'];
 const read=(cwd,file)=>fs.readFile(path.join(cwd,file),'utf8');
 
-function exhausted() {
-  return Object.assign(new Error(antigravityFailure(warning)),{providerOutput:warning});
+function serviceWarning(providerOutput) {
+  return Object.assign(new Error(antigravityFailure(providerOutput)),{providerOutput});
 }
+
+const exhausted=()=>serviceWarning(warning);
 
 async function settled(engine,ref) {
   const {run}=engine.resolve(ref);
@@ -34,18 +37,22 @@ async function settled(engine,ref) {
   assert.fail('并行试改应已结束');
 }
 
-async function fixture(t,{runStep,quota=async()=>above,enabled=true}) {
+async function fixture(t,{runStep,quota=async()=>above,enabled=true,modelCatalog} = {}) {
   const temp=await fs.realpath(os.tmpdir()),root=await fs.mkdtemp(path.join(temp,'ad-parallel-quota-'));
   const project=path.join(root,'original'),profile=path.join(root,'profile');
   await fs.mkdir(project);
   await fs.writeFile(path.join(project,originalFiles[0]),'original');
   const instances=[];
   function open(database,execute,readQuota) {
-    const store=new Store(database),calls=[],quotaReads=[],modelDirectories=[];
+    const store=new Store(database),calls=[],quotaReads=[],modelDirectories=[],modelBinaries=[];
     const engine=new Engine(store,{
-      listModels:async({project:cwd})=>{
+      findBinary:(_provider,override)=>override || process.execPath,
+      listModels:async({project:cwd,profile,overrides})=>{
         modelDirectories.push(cwd);
-        return {defaultModel:codex.model,models:[{id:codex.model,efforts:[codex.effort]}]};
+        modelBinaries.push(overrides?.codex);
+        if(modelCatalog) return modelCatalog(profile);
+        return {defaultModel:codex.model,models:[{id:codex.model,efforts:[codex.effort]}],
+          resolvedProfile:{model:profile?.model || codex.model,effort:profile?.effort || codex.effort}};
       },
       runStep:async call=>{
         calls.push(call);
@@ -53,11 +60,11 @@ async function fixture(t,{runStep,quota=async()=>above,enabled=true}) {
       },
     });
     const workspaces=new ParallelWorkspaces(profile),jobs=new ParallelJobs({engine,workspaces});
-    engine.readAutomationQuota=(signal,reserve)=>{
+    engine.readAutomationQuota=(signal,reserve,binary)=>{
       quotaReads.push(reserve);
-      return readQuota(signal,reserve);
+      return readQuota(signal,reserve,binary,store);
     };
-    const instance={store,engine,jobs,workspaces,calls,quotaReads,modelDirectories};
+    const instance={store,engine,jobs,workspaces,calls,quotaReads,modelDirectories,modelBinaries};
     instances.push(instance);
     return instance;
   }
@@ -150,18 +157,26 @@ test('concurrent Antigravity quota failures continue once in their own copies wi
   assert.equal(new Set(originals.map(c=>c.project)).size,3);
   const continuations=a.calls.filter(c=>c.role.provider==='codex');
   assert.deepEqual(continuations.map(c=>[c.role.id,c.project]),continuedRoles.map(id=>[id,originalProjects.get(id)]));
-  assert.deepEqual(a.modelDirectories,continuedRoles.map(id=>originalProjects.get(id)));
+  assert.deepEqual(a.modelDirectories.slice(-2),continuedRoles.map(id=>originalProjects.get(id)));
+  assert.equal(a.modelDirectories.length,4);
+  assert.ok(a.modelBinaries.every(binary=>binary===process.execPath));
   assert.equal(a.store.roles.find(r=>r.id==='developer').provider,'antigravity');
   assert.deepEqual(await fs.readdir(a.project),originalFiles);
 });
 
 test('parallel fallback is opt-in and separates service quota failures from ordinary failures and reply text',async t=>{
-  for(const enabled of [false,true]) await t.test(String(enabled),async sub=>{
+  const cases=[
+    {name:'disabled',enabled:false,failure:new Error('Could not parse rate limit configuration'),quota:warning},
+    {name:'temporary 429',enabled:true,failure:serviceWarning('⚠ RESOURCE_EXHAUSTED (code 429): Too many requests. Retry shortly.'),quota:warning},
+    {name:'400 quota example',enabled:true,failure:serviceWarning('⚠ INVALID_ARGUMENT (code 400): Example: quota exceeded'),
+      quota:'⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.'},
+  ];
+  for(const {name,enabled,failure,quota} of cases) await t.test(name,async sub=>{
     let a;
     a=await fixture(sub,{enabled,runStep:async call=>{
       if(call.role.provider==='codex') throw new Error('HTTP 429 Codex quota exhausted');
-      if(call.role.id===a.roleIds[0]) throw exhausted();
-      if(call.role.id===a.roleIds[1]) throw new Error('Could not parse rate limit configuration');
+      if(call.role.id===a.roleIds[0]) throw serviceWarning(quota);
+      if(call.role.id===a.roleIds[1]) throw failure;
       return '诊断提到 Individual quota reached，原任务已完成。';
     }});
     const ref=await a.start([{goal:'更新甲'},{goal:'更新乙'},{goal:'更新丙'}]);
@@ -173,7 +188,133 @@ test('parallel fallback is opt-in and separates service quota failures from ordi
     assert.equal(run.steps[2].state,'completed');
     assert.equal(a.calls.filter(c=>c.role.provider==='codex').length,Number(enabled));
     assert.equal(run.recovery?.events[0]?.status,enabled?'failed':undefined);
+    assert.deepEqual(a.quotaReads,enabled?[30]:[]);
   });
+});
+
+test('parallel first dispatch rejects changed handoff settings after reading quota in the original copy',async t=>{
+  for(const change of ['CLI','reserve','default model']) await t.test(change,async sub=>{
+    let defaultModel=codex.model;
+    const binaries=[],otherModel='new-cli-default';
+    const fallback={...codex,model:''};
+    const a=await fixture(sub,{
+      runStep:async call=>{
+        if(call.role.provider==='antigravity') throw exhausted();
+        return '不应派发';
+      },
+      modelCatalog:profile=>({defaultModel,models:[codex.model,otherModel].map(id=>({id,efforts:[codex.effort]})),
+        resolvedProfile:{model:profile.model || defaultModel,effort:profile.effort || codex.effort}}),
+      quota:async(_signal,reserve,binary)=>{
+        binaries.push([reserve,binary]);
+        await new Promise(resolve=>setImmediate(resolve));
+        if(change==='CLI') a.store.set('tools',{codex:path.join(a.project,'other-codex.exe')});
+        if(change==='reserve') a.store.saveProjectTeam(a.project,{roleIds:a.roleIds,antigravityQuotaFallback:{...fallback,codexReservePercent:50}});
+        if(change==='default model') defaultModel=otherModel;
+        return above;
+      },
+    });
+    await a.engine.saveProjectTeam(a.project,{roleIds:a.roleIds,antigravityQuotaFallback:fallback});
+    const ref=await a.start([{goal:'更新副本文件'},{goal:'核对副本文件'}]);
+    const run=await settled(a.engine,ref);
+    assert.deepEqual(a.calls.map(call=>call.role.provider),['antigravity','antigravity']);
+    assert.deepEqual(binaries,change==='default model'?[[30,process.execPath],[30,process.execPath]]:[[30,process.execPath]]);
+    assert.ok(a.modelBinaries.every(binary=>binary===process.execPath));
+    assert.ok(a.modelDirectories.every(cwd=>cwd!==a.project && a.calls.some(call=>call.project===cwd)));
+    assert.equal(run.recovery.events.length,2);
+    assert.ok(run.recovery.events.every(event=>event.status==='cancelled' && !event.startedAt && event.codexHandoff.model===codex.model));
+    assert.equal(await read(a.project,originalFiles[0]),'original');
+  });
+});
+
+test('parallel quota handoff rechecks CLI defaults changed during the copy validation before the fresh probe, including after restart',async t=>{
+  for (const restart of [false,true]) for (const change of ['model','effort']) {
+    await t.test(`${restart?'restart':'first dispatch'}: ${change}`,async sub=>{
+      const defaults={model:codex.model,effort:codex.effort};
+      let inProvider=false,checkedCopy,crash;
+      const rpc=codexHandoffRpc(sub,{defaults,onFormalThread(){inProvider=true;}});
+      const validate=ParallelJobs.prototype.continuationDirectory;
+      sub.mock.method(ParallelJobs.prototype,'continuationDirectory',async function(...args) {
+        const result=await validate.apply(this,args);
+        if (inProvider) {
+          assert.equal(args[4],true);
+          inProvider=false;
+          checkedCopy=result.cwd;
+          if (change==='model') defaults.model='new-cli-model';
+          else defaults.effort='high';
+        }
+        return result;
+      });
+      const runStep=async call=>{
+        if (call.role.provider==='codex') return (await rpc.run(call)).text;
+        if (call.role.id==='developer') throw exhausted();
+      };
+      const a=await fixture(sub,{runStep});
+      await a.engine.saveProjectTeam(a.project,{roleIds:a.roleIds,
+        antigravityQuotaFallback:{...codex,model:'',effort:''}});
+      if (restart) a.engine.onChange=threadId=>{
+        const run=a.store.threads.get(threadId)?.runs.at(-1);
+        if (crash || run?.recovery?.events[0]?.status!=='reserved') return;
+        crash=a.snapshot('unsent');
+        a.engine.cancel({threadId,runId:run.id});
+      };
+      const ref=await a.start([{goal:'更新甲'},{goal:'核对乙'}]);
+      let run=await settled(a.engine,ref);
+      if (restart) {
+        assert.ok(crash);
+        assert.equal(rpc.requests.length,0);
+        const reopened=await a.reopen(crash,runStep);
+        assert.equal(reopened.resumed,1);
+        run=await settled(reopened.engine,ref);
+        assert.equal(reopened.engine.recoverAutomationRuns(),0);
+      }
+      const [event]=run.recovery.events;
+      assert.equal(event.status,'cancelled');
+      assert.equal(event.stopReason,'permission');
+      const starts=rpc.requests.filter(request=>request.method==='thread/start');
+      assert.deepEqual(starts.map(request=>Boolean(request.params.ephemeral)),[true,false,true]);
+      assert.equal(rpc.requests.some(request=>request.method==='turn/start'),false);
+      assert.equal(checkedCopy,a.calls.find(call=>call.role.id===a.roleIds[0]).project);
+      assert.ok(rpc.requests.every(request=>request.cwd===checkedCopy && request.binary===process.execPath));
+      assert.deepEqual(await fs.readdir(a.project),originalFiles);
+    });
+  }
+});
+
+test('parallel quota handoff refuses a copy replaced while the fresh CLI probe is pending',async t=>{
+  const defaults={model:codex.model,effort:codex.effort};
+  let releaseProbe;
+  const pending=new Promise(resolve=>{releaseProbe=resolve;});
+  let copy;
+  const rpc=codexHandoffRpc(t,{defaults,onFreshProbe({cwd}){copy=cwd;return pending;}});
+  const a=await fixture(t,{runStep:async call=>{
+    if(call.role.provider==='codex') return (await rpc.run(call)).text;
+    if(call.role.id==='developer') throw exhausted();
+  }});
+  await a.engine.saveProjectTeam(a.project,{roleIds:a.roleIds,
+    antigravityQuotaFallback:{...codex,model:'',effort:''}});
+  const ref=await a.start([{goal:'更新甲'},{goal:'核对乙'}]);
+  try {
+    for(let attempt=0;!copy && attempt<600;attempt++) await delay(10);
+    assert.equal(copy,a.calls.find(call=>call.role.provider==='codex')?.project);
+    assert.ok(copy && copy!==a.project);
+    const starts=rpc.requests.filter(request=>request.method==='thread/start');
+    assert.deepEqual(starts.map(({connection,params})=>[connection,Boolean(params.ephemeral)]),[[1,true],[1,false],[2,true]]);
+    assert.equal(rpc.requests.some(request=>request.method==='turn/start'),false);
+    const displaced=copy+'-displaced';
+    await fs.rename(copy,displaced);
+    await fs.cp(displaced,copy,{recursive:true});
+    assert.equal(await read(copy,originalFiles[0]),'original');
+    releaseProbe();
+    const run=await settled(a.engine,ref);
+    const [event]=run.recovery.events;
+    assert.equal(event.status,'cancelled');
+    assert.equal(event.stopReason,'parallel-workspace');
+    assert.match(event.detail,/副本目录已被替换/);
+    assert.equal(rpc.requests.some(request=>request.method==='turn/start'),false);
+    assert.deepEqual(await fs.readdir(a.project),originalFiles);
+  } finally {
+    releaseProbe();
+  }
 });
 
 test('each parallel request checks the 30% stop line and refuses unreadable quota',async t=>{
@@ -433,7 +574,7 @@ test('cold recovery verifies a saved Codex delivery independently of a damaged s
         assert.deepEqual(await fs.readdir(damaged),['replacement.txt']);
         assert.equal(await read(damaged,'replacement.txt'),'replacement');
       } else await assert.rejects(fs.stat(damaged),{code:'ENOENT'});
-      assert.deepEqual(reopened.modelDirectories,[intact]);
+      assert.deepEqual(reopened.modelDirectories,quota===above?[intact]:[]);
       assert.deepEqual(reopened.quotaReads,[30]);
       assert.deepEqual(reopened.calls.map(c=>[c.role.id,c.project]),quota===above?[[intactRole,intact]]:[]);
       if(quota===above) {

@@ -7,6 +7,10 @@ const {checkedBrowser}=require('./local-browser.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {isRequiredTestId,projectTeamKey}=require('./project-team.cjs');
 const {isTestProcessResult}=require('./project-commands.cjs');
+const {savedReviewWorkspaceKey}=require('./saved-review-files.cjs');
+
+const savedReviewFileScope='Git 项目校验跟踪文件和未忽略的项目文件；非 Git 项目校验目录内的普通文件。'+
+  '校验排除 .git 元数据、node_modules、node-compile-cache、Git 忽略的未跟踪文件及项目目录之外的依赖。';
 
 function reviewContinuationError(run,step,expectedAttempt) {
   if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
@@ -25,9 +29,10 @@ function reviewProofKey(thread,run,step,record) {
   ])).digest('hex');
 }
 
-function passedTestKey(key,record) {
+function passedTestKey(key,record,workspace) {
   return createHash('sha256').update(JSON.stringify([
     key,record.startedAt,record.finishedAt,record.command,record.exitCode,record.log,
+    ...(workspace?[workspace]:[]),
   ])).digest('hex');
 }
 
@@ -52,6 +57,29 @@ function newerTestFailure(run,record) {
     Number.isFinite(result.finishedAt) && result.finishedAt>=record.finishedAt;
   return run.verifications?.some(result=>result?.kind==='test' && failed(result)) ||
     run.parallel?.checks?.some(result=>result?.phase==='project' && result.type==='test' && failed(result));
+}
+
+function savedReviewFreshnessError(engine,thread,run,record) {
+  const project=projectTeamKey(thread.project);
+  for(const other of engine.store.threads.values()) {
+    if(projectTeamKey(other.project)!==project) continue;
+    if(latestProjectWrite(other)>record.startedAt || other.runs.some(item=>item!==run &&
+        item.state==='queued' && !item.parallel && !item.proposalId && item.steps.some(step=>step.access==='write')))
+      return '项目已有后续写入或排队的写入步骤。';
+    if(other.runs.some(item=>newerTestFailure(item,record))) return '同一测试脚本已有更新的失败结果。';
+  }
+  return '';
+}
+
+function claimedReviewKey(thread,run,step,record) {
+  const receipt=record?.reviewContinuation,proof=record?.savedReviewProof;
+  if(receipt?.state!=='resumed' || receipt.stepId!==step.id || step.reviewVerificationId!==record.id ||
+      !proof?.recoverable || !Number.isFinite(proof.claimedAt) || typeof proof.key!=='string' ||
+      record.kind!=='test' || !record.workbenchTest || record.state!=='passed' || record.exitCode!==0 ||
+      !isRequiredTestId(record.scriptId)) return null;
+  const key=JSON.stringify([thread.id,projectTeamKey(thread.project),run.id,record.id,record.scriptId,
+    receipt.stepId,receipt.expectedAttempt,proof.key,proof.claimedAt,Boolean(record.automaticReview),proof.workspace,proof.fileScope]);
+  return passedTestKey(key,record);
 }
 
 function skipReviewOnClose(record,error) {
@@ -216,20 +244,13 @@ class ProjectVerification {
     if(!Number.isSafeInteger(receipt.expectedAttempt) || receipt.expectedAttempt<1 ||
         !Number.isFinite(step.finishedAt) || !Number.isFinite(record.startedAt) || !Number.isFinite(record.finishedAt) ||
         record.startedAt<step.finishedAt || record.finishedAt<=step.finishedAt || record.finishedAt<record.startedAt ||
-        proof.key!==passedTestKey(reviewProofKey(thread,run,step,record),record) ||
+        proof.key!==passedTestKey(reviewProofKey(thread,run,step,record),record,proof.workspace) ||
         run.steps.some(item=>item.state==='queued' && !['summary','review'].includes(item.kind)) ||
         run.verifications.some(item=>item?.reviewContinuation?.state==='resumed' &&
           item.reviewContinuation.stepId===step.id && item.reviewContinuation.expectedAttempt===receipt.expectedAttempt))
       throw new Error('原审查已发生变化，或这次验证已接回。');
-    const project=projectTeamKey(thread.project);
-    for(const other of this.engine.store.threads.values()) {
-      if(projectTeamKey(other.project)!==project) continue;
-      if(latestProjectWrite(other)>record.startedAt || other.runs.some(item=>item!==run &&
-          item.state==='queued' && !item.parallel && !item.proposalId && item.steps.some(step=>step.access==='write')))
-        throw new Error('项目已有后续写入或排队的写入步骤。');
-      if(other.runs.some(item=>newerTestFailure(item,record)))
-        throw new Error('同一测试脚本已有更新的失败结果。');
-    }
+    const stale=savedReviewFreshnessError(this.engine,thread,run,record);
+    if(stale) throw new Error(stale);
     return {ids,snapshot};
   }
   continueReview(reference) {
@@ -307,7 +328,7 @@ class ProjectVerification {
     }
     return at;
   }
-  async runPreReviewTest(thread,run,signal,targets) {
+  async runPreReviewTest(thread,run,signal,targets,{reuseOnly=false}={}) {
     const writeVersion=reviewWriteVersion(run),lastWriteAt=this.latestWrite(thread);
     const existing=run.verifications?.findLast(record=>record?.scriptId===run.autoReviewTest &&
       record.preReview?.writeVersion===writeVersion && record.preReview.lastWriteAt===lastWriteAt);
@@ -322,9 +343,10 @@ class ProjectVerification {
             const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
             return queued?.length?queued:(run.steps?.filter(isProjectReviewStep) || []);
           })();
-        if(!reviews.some(step=>isManualReviewRetry(step,existing,run))) return existing;
+        if(reuseOnly || !reviews.some(step=>isManualReviewRetry(step,existing,run))) return existing;
       }
     }
+    if(reuseOnly) return null;
     const inFlight=this.projectJobs(projectTeamKey(thread.project));
     return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,preReview:{writeVersion,lastWriteAt}},signal,record=>{
       if(record.state==='passed' && (!record.workbenchTest || record.exitCode!==0)) {
@@ -407,6 +429,9 @@ class ProjectVerification {
     return active.job;
   }
   async complete(thread,record,signal,onComplete,inFlight,binding) {
+    const checkFiles=binding?.step.role?.provider==='antigravity' &&
+      this.engine.store.projectTeam(thread.project)?.antigravityQuotaFallback;
+    let workspaceBefore;
     const onLog=log=>{
       if(this.closing || this.engine.closing || signal.aborted || record.state!=='running' || !this.active.has(record.id)) return;
       const firstOutput=!record.log;
@@ -416,6 +441,7 @@ class ProjectVerification {
     };
     try {
       if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
+      if(checkFiles) workspaceBefore=await savedReviewWorkspaceKey(thread.project,signal);
       signal.throwIfAborted();
       const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog}):await this.browser.run(record,signal);
       const {image,url,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,...outcome}=result;
@@ -437,7 +463,12 @@ class ProjectVerification {
     if(!signal.aborted && binding && record.workbenchTest && record.state==='passed' && record.exitCode===0 &&
         record.startedAt>=binding.step.finishedAt && record.finishedAt>binding.step.finishedAt &&
         binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
-      record.savedReviewProof={key:passedTestKey(binding.key,record)};
+      const workspace=workspaceBefore && workspaceBefore===await savedReviewWorkspaceKey(thread.project,signal)
+        ?workspaceBefore:null;
+      if(!signal.aborted && binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
+        record.savedReviewProof={key:passedTestKey(binding.key,record,workspace),
+          ...(checkFiles?{fileScope:savedReviewFileScope}:{}),...(workspace?{workspace}:{})};
+      }
       // Automatic verification already saves before the engine tries the handoff.
       if(!record.automaticReview) this.engine.save(thread);
     }
@@ -468,4 +499,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose,reviewWriteVersion};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,savedReviewFreshnessError,claimedReviewKey};

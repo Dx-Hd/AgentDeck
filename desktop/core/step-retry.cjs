@@ -41,6 +41,7 @@ function requeueStep(step, replacement) {
   }
   step.attempt = attempted ? attempt + 1 : attempt;
   delete step.reviewVerificationId;
+  delete step.savedReviewQuota;
   delete step.preReviewVerificationId;
   delete step.reviewSessionRecovery;
   delete step.summarySessionRecovery;

@@ -18,6 +18,10 @@ const {ParallelJobs} = require('../core/parallel-jobs.cjs');
 const {validatePlan,mentions,reviewOnly,runPermissionPolicy,noDelegation,workerPrompt} = require('../core/planning.cjs');
 const {searchContent} = require('../core/history-search-content.cjs');
 const {diffRows,stepChanges} = require('../core/diff-lines.cjs');
+const {antigravityFailure} = require('../core/antigravity-provider.cjs');
+const {projectTeamKey} = require('../core/project-team.cjs');
+const {savedReviewWorkspaceKey} = require('../core/saved-review-files.cjs');
+const {codexHandoffRpc} = require('./fixtures/codex-handoff-rpc.cjs');
 
 async function fixture(t,runStep) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-test-'));
@@ -562,6 +566,345 @@ test('a persisted real test can be claimed once after reopening without another 
         assert.equal(await fs.readFile(path.join(dir,'test-count.txt'),'utf8'),before+
           (['later actual failure','later parallel project failure'].includes(scenario)?'test\n':''));
       } finally {await after.stop();reopened.close();}
+    });
+  }
+});
+
+async function claimedWorkbenchReceipt(t,verdict) {
+  const scriptId='node:test';
+  let writes=0;
+  const {dir,store,engine}=await fixture(t,async({role,schema,project})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'写入后只读审查',tasks:[
+      {key:'edit',role:'developer',goal:'写入交付文件',after:[]},
+      {key:'check',role:'reviewer',goal:'只读核对真实测试回执',after:['edit']},
+    ]})};
+    if(role.access==='write') {
+      writes++;
+      await fs.appendFile(path.join(project,'delivery.txt'),'one write\n');
+    }
+    if(schema?.properties.verdict) return {sessionId:'agy-review',text:verdict('unverified','待工作台补测')};
+    return {text:'已完成'};
+  });
+  const fallback={provider:'codex',model:'gpt-6.2-sol',effort:'medium',codexReservePercent:30};
+  const team={roleIds:['manager','developer','reviewer'],requiredTest:scriptId,antigravityQuotaFallback:fallback};
+  const project=path.join(dir,'project'),testCounter=path.join(project,'node-compile-cache','test-count.txt');
+  await fs.mkdir(path.dirname(testCounter),{recursive:true});
+  await engine.setProject(project);
+  store.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  store.saveProjectTeam(project,team);
+  await fs.writeFile(path.join(project,'delivery.test.cjs'),`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    fs.appendFileSync('node-compile-cache/test-count.txt','test\\n');
+    require('node:test')('actual workbench receipt',()=>{
+      assert.equal(fs.readFileSync('delivery.txt','utf8'),'one write\\n');
+      assert.equal(fs.existsSync('fail-test'),false);
+    });
+  `);
+  const commands=new ProjectCommands(),browser={close(){}};
+  t.after(()=>commands.close());
+  const verification=new ProjectVerification({engine,commands,browser,dataDir:dir});
+  const ids=await engine.send({text:'请 @开发工程师 写交付文件，再请 @审查员 核对测试。'});
+  const {run}=engine.resolve(ids);
+  await until(()=>run.state==='failed' && !engine.active.has(run.id));
+  const originalReview=run.steps.find(step=>step.kind==='review');
+  assert.ok(originalReview,run.error);
+  const stepId=originalReview.id;
+  const pending=verification.run({...ids,kind:'test',scriptId,reviewContinuation:{stepId,expectedAttempt:1}});
+  engine.closing=true;
+  const original=await pending, reference={...ids,id:original.id};
+  assert.deepEqual([original.state,original.exitCode,original.workbenchTest,original.reviewContinuation.state],
+    ['passed',0,true,'skipped']);
+  assert.match(original.savedReviewProof.workspace,/^[a-f0-9]{64}$/);
+  assert.equal(writes,1);
+  const initial=store.readArchivedThread(ids.threadId);
+  return {dir,project,testCounter,scriptId,commands,browser,ids,stepId,original,reference,initial,team,fallback};
+}
+
+test('claimed workbench test continues a confirmed Antigravity quota failure in a fresh read-only Codex session',async t=>{
+  const warning='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 75h57m8s.';
+  const thirdParty='⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.';
+  const warningError=output=>Object.assign(new Error(antigravityFailure(output)),{providerOutput:output});
+  const verdict=(verdict,summary)=>JSON.stringify({verdict,summary,checks:[]});
+  const shared=await claimedWorkbenchReceipt(t,verdict);
+
+  for(const scenario of ['success','third-party quota','disabled','reserve line','unknown quota','stale receipt','newer write','newer failure',
+    'permission changed','reserve changed','cancelled','empty','network','login','unsupported model','permission denied','body mention',
+    'unstructured quota error','400 quota example','temporary 429','RPC resource exhausted','warning after permission denial',
+    'external edit before claim','restart unsent','restart started','restart external edit','restart CLI path changed',
+    'CLI path changed','default model changed','higher reserve after quota','external edit',
+    'default model changed during the fingerprint before the fresh probe','default effort changed during the fingerprint before the fresh probe',
+    'external edit during fresh probe','external edit during final file enumeration','defaults change after fresh probe']) {
+    await t.test(scenario,async sub=>{
+      const editDuringProbe=scenario==='external edit during fresh probe';
+      const editDuringEnumeration=scenario==='external edit during final file enumeration';
+      // An in-place edit changes the receipt's fingerprint even if the bytes are restored.
+      const {dir,project,testCounter,scriptId,commands,browser,ids,stepId,original,reference,initial,team,fallback}=
+        scenario==='external edit' || editDuringProbe || editDuringEnumeration?await claimedWorkbenchReceipt(sub,verdict):shared;
+      const catalog={defaultModel:fallback.model,models:[{id:fallback.model,efforts:[fallback.effort]}]};
+      const codexBinary=path.join(dir,'codex.exe'),newCodexBinary=path.join(dir,'new-codex.exe');
+      const findBinary=(provider,override)=>override || (provider==='codex'?codexBinary:path.join(dir,'agy.exe'));
+      const db=path.join(dir,scenario+'.sqlite'),reopened=new Store(db);
+      reopened.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+      const fingerprintBeforeProbeRace=scenario.endsWith('during the fingerprint before the fresh probe');
+      const changeAfterProbe=scenario==='defaults change after fresh probe';
+      const usesRpc=fingerprintBeforeProbeRace || editDuringProbe || editDuringEnumeration || changeAfterProbe;
+      const selection=usesRpc?{...fallback,model:'',effort:''}
+        :scenario==='default model changed'?{...fallback,model:''}:fallback;
+      reopened.saveProjectTeam(project,{...team,antigravityQuotaFallback:scenario==='disabled'?null:selection});
+      reopened.save(structuredClone(initial));
+      const calls=[],quotaReads=[],modelBinaries=[];
+      let reserved,started,failedTest=false,switchOnFingerprint=false,switched=false,defaultModel=catalog.defaultModel;
+      const defaults={model:fallback.model,effort:fallback.effort};
+      let freshProbe,releaseProbe;
+      const probeGate=editDuringProbe && new Promise(resolve=>{releaseProbe=resolve;});
+      const enumerationGate=editDuringEnumeration && Promise.withResolvers();
+      let postProbeEnumerations=0;
+      const rpc=usesRpc && codexHandoffRpc(sub,{defaults,onFormalThread(){switchOnFingerprint=fingerprintBeforeProbeRace;},
+        onFreshProbe(probe){
+          freshProbe=probe;
+          if(changeAfterProbe) switchOnFingerprint=true;
+          return probeGate;
+        },text:verdict('pass','已只读核对工作台回执')});
+      if(editDuringEnumeration) {
+        const openProject=fs.opendir;
+        sub.mock.method(fs,'opendir',async(folder,...args)=>{
+          // The non-Git fingerprint enumerates once before reading and once again to check membership.
+          if(folder===project && freshProbe && ++postProbeEnumerations===2) await enumerationGate.promise;
+          return openProject(folder,...args);
+        });
+      }
+      if(fingerprintBeforeProbeRace || changeAfterProbe || ['CLI path changed','default model changed','higher reserve after quota'].includes(scenario)) {
+        const openProject=fs.opendir;
+        sub.mock.method(fs,'opendir',async(folder,...args)=>{
+          if(folder===project && switchOnFingerprint) {
+            switchOnFingerprint=false;
+            if(scenario==='CLI path changed') reopened.set('tools',{codex:newCodexBinary});
+            if(scenario==='default model changed') defaultModel='new-default';
+            if(scenario==='higher reserve after quota') reopened.saveProjectTeam(project,
+              {...team,antigravityQuotaFallback:{...fallback,codexReservePercent:80}});
+            if(fingerprintBeforeProbeRace) {
+              if(scenario.startsWith('default model')) defaults.model='new-default';
+              else defaults.effort='high';
+            }
+            if(changeAfterProbe) Object.assign(defaults,{model:'new-default',effort:'high'});
+            switched=true;
+          }
+          return openProject(folder,...args);
+        });
+      }
+      const adapter={
+        findBinary,
+        listModels:async({overrides,profile})=>{
+          modelBinaries.push(overrides.codex);
+          return {...catalog,defaultModel,models:[...catalog.models,{id:'new-default',efforts:[fallback.effort]}],
+            resolvedProfile:{model:profile?.model || defaultModel,effort:profile?.effort || fallback.effort}};
+        },
+        readCodexRateLimits:({binary,signal,reservePercent})=>quota(signal,reservePercent,binary),
+        async runStep(call) {
+          if(call.schema?.properties.tasks || call.role.access==='write') assert.fail('unexpected project work');
+          if(!call.schema?.properties.verdict) return {text:'已汇总'};
+          const live=after.resolve(ids).run;
+          calls.push({role:call.role,sessionId:call.sessionId,prompt:call.prompt,overrides:call.overrides});
+          if(call.role.provider==='codex') {
+            started=reopened.readArchivedThread(ids.threadId);
+            if(rpc) return rpc.run(call);
+            return {sessionId:'codex-review',text:verdict('pass','已只读核对工作台回执')};
+          }
+          if(scenario==='empty') return {text:''};
+          if(scenario==='body mention') return {text:verdict('fail','正文引用 Individual quota reached')};
+          if(scenario==='400 quota example') throw warningError('⚠ INVALID_ARGUMENT (code 400): Example: quota exceeded');
+          if(scenario==='temporary 429') throw warningError('⚠ RESOURCE_EXHAUSTED (code 429): Too many requests. Retry shortly.');
+          if(scenario==='RPC resource exhausted') throw Object.assign(new Error('RESOURCE_EXHAUSTED'),{code:'RESOURCE_EXHAUSTED'});
+          if(scenario==='warning after permission denial') throw Object.assign(warningError(warning),{observedPermissionDenial:true});
+          const otherErrors={network:'ECONNRESET quota exceeded',login:'login required quota exceeded',
+            'unsupported model':'model not supported quota exceeded','permission denied':'permission denied quota exceeded',
+            'unstructured quota error':'diagnostic text quotes Individual quota reached'};
+          if(otherErrors[scenario]) throw new Error(otherErrors[scenario]);
+          if(scenario==='newer write') reopened.save({...structuredClone(initial),id:'newer',runs:[{
+            id:'write',state:'completed',steps:[{id:'write',access:'write',state:'completed',finishedAt:original.finishedAt+1}],
+          }]});
+          if(scenario==='newer failure') {
+            await fs.writeFile(path.join(project,'fail-test'),'');
+            try {
+              const result=await restored.run({...ids,kind:'test',scriptId});
+              assert.deepEqual([result.state,result.exitCode,result.workbenchTest],['failed',1,true]);
+              failedTest=true;
+            } finally {await fs.unlink(path.join(project,'fail-test'));}
+          }
+          assert.equal(live.steps.find(step=>step.id===stepId).attempt,2);
+          throw warningError(scenario==='third-party quota'?thirdParty:warning);
+        },
+      };
+      const after=new Engine(reopened,adapter,()=>{
+        const snapshot=reopened.readArchivedThread(ids.threadId);
+        if(!reserved && snapshot.runs[0].recovery?.events.some(event=>event.status==='reserved')) reserved=snapshot;
+      });
+      const restored=new ProjectVerification({engine:after,commands,browser,dataDir:dir});
+      after.hasActiveProjectVerification=folder=>restored.projectJobs(projectTeamKey(folder)).length>0;
+      after.autoReviewValidation=after.requiredValidation=()=>assert.fail('unexpected project test');
+      const quota=async(_signal,reserve,binary)=>{
+        quotaReads.push({reserve,binary});
+        if(scenario==='stale receipt') after.resolve(ids).run.verifications[0].log+=' altered';
+        if(scenario==='permission changed') reopened.setRoleEnabled('reviewer',false);
+        if(scenario==='reserve changed') reopened.saveProjectTeam(project,{...team,antigravityQuotaFallback:{...fallback,codexReservePercent:20}});
+        if(scenario==='external edit') await fs.appendFile(path.join(project,'delivery.test.cjs'),'// changed outside the workbench\n');
+        if(scenario==='cancelled') after.cancel(ids);
+        if(scenario==='unknown quota') return {status:'unknown'};
+        if(['CLI path changed','default model changed','higher reserve after quota'].includes(scenario)) switchOnFingerprint=true;
+        const remaining=scenario==='reserve line'?30:75;
+        return {status:'ready',aboveReserve:remaining>reserve,minimumRemainingPercentText:String(remaining),
+          windows:[{remainingPercent:remaining}]};
+      };
+      after.readAutomationQuota=(signal,reserve,binary)=>after.readAutomationCodexQuota(dir,signal,reserve,binary);
+      const before=await fs.readFile(testCounter,'utf8');
+      const editBeforeClaim=scenario==='external edit before claim',externalFile=path.join(project,'external-config.toml');
+      try {
+        if(editBeforeClaim) await fs.writeFile(externalFile,'enabled = true\n');
+        if(usesRpc) assert.equal(await savedReviewWorkspaceKey(project),original.savedReviewProof.workspace);
+        assert.equal(restored.continueReview(reference).id,original.id);
+        assert.throws(()=>restored.continueReview(reference),/已接回/);
+        const current=after.resolve(ids).run;
+        if(editDuringProbe) {
+          await until(()=>freshProbe);
+          assert.equal(freshProbe.cwd,project);
+          assert.equal(rpc.requests.some(request=>request.method==='turn/start'),false);
+          await fs.appendFile(path.join(project,'delivery.test.cjs'),'// changed while the fresh probe was pending\n');
+          assert.notEqual(await savedReviewWorkspaceKey(project),original.savedReviewProof.workspace);
+          releaseProbe();
+        }
+        if(editDuringEnumeration) {
+          await until(()=>postProbeEnumerations===2);
+          const files=(await fs.readdir(project)).sort();
+          assert.equal(rpc.requests.some(request=>request.method==='turn/start'),false);
+          assert.ok(files.includes('delivery.test.cjs'));
+          await fs.appendFile(path.join(project,'delivery.test.cjs'),'// changed while the final enumeration was pending\n');
+          assert.deepEqual((await fs.readdir(project)).sort(),files);
+          enumerationGate.resolve();
+        }
+        await until(()=>!['queued','running'].includes(current.state) && !after.active.has(current.id));
+        const archived=reopened.readArchivedThread(ids.threadId).runs[0];
+        const [receipt]=archived.verifications;
+        const review=archived.steps.find(step=>step.id===stepId);
+        const expectedSuccess=['success','third-party quota'].includes(scenario) || scenario.startsWith('restart');
+        const fallbackCalls=calls.filter(call=>call.role.provider==='codex');
+        assert.equal(fallbackCalls.length,Number(expectedSuccess || usesRpc),current.error);
+        assert.equal(calls.filter(call=>call.role.provider==='antigravity').length,editBeforeClaim?0:1,review.error);
+        assert.equal(receipt.id,original.id);
+        assert.ok(receipt.savedReviewProof.claimedAt);
+        assert.equal(receipt.reviewContinuation.state,'resumed');
+        assert.equal(archived.verifications.length,failedTest?2:1);
+        if(expectedSuccess) {
+          const [call]=fallbackCalls,[event]=archived.recovery.events;
+          assert.deepEqual([call.role.access,call.role.model,call.role.effort,call.sessionId],['read',fallback.model,'medium',undefined]);
+          assert.equal(call.overrides.codex,codexBinary);
+          assert.deepEqual(modelBinaries,[codexBinary,codexBinary]);
+          assert.match(call.prompt,/触发继续原审查的验证回执\n项目测试/);
+          assert.ok(call.prompt.includes('回执 '+original.id));
+          assert.ok(call.prompt.includes('actual workbench receipt'));
+          assert.ok(call.prompt.includes('Git 忽略的未跟踪文件'));
+          assert.ok(call.prompt.includes('请标为 unverified'));
+          assert.deepEqual([review.attempt,review.attemptHistory[1].failure.recoverableKind,review.reviewVerificationId,
+            event.status,event.reason,archived.state],[3,'quota',original.id,'completed','quota','completed']);
+          assert.deepEqual(quotaReads,[{reserve:30,binary:codexBinary}]);
+        } else if(usesRpc) {
+          assert.ok(editDuringProbe || editDuringEnumeration || switched);
+          const [event]=archived.recovery.events;
+          assert.deepEqual([event.codexHandoff.model,event.codexHandoff.effort],[fallback.model,fallback.effort]);
+          const starts=rpc.requests.filter(request=>request.method==='thread/start');
+          assert.deepEqual(starts.map(request=>[request.connection,request.params.sandbox,Boolean(request.params.ephemeral)]),
+            [[1,'read-only',true],[1,'read-only',false],[2,'read-only',true]]);
+          const probedProfile={model:fallback.model,effort:fallback.effort};
+          if(fingerprintBeforeProbeRace && scenario.startsWith('default model')) probedProfile.model='new-default';
+          if(fingerprintBeforeProbeRace && scenario.startsWith('default effort')) probedProfile.effort='high';
+          assert.deepEqual(freshProbe.loaded,probedProfile);
+          const turns=rpc.requests.filter(request=>request.method==='turn/start');
+          if(changeAfterProbe) {
+            assert.deepEqual(defaults,{model:'new-default',effort:'high'});
+            assert.deepEqual(turns.map(({params})=>[params.model,params.effort]),[[fallback.model,fallback.effort]]);
+            assert.equal(event.status,'completed');
+            assert.equal(archived.state,'completed');
+          } else {
+            assert.equal(turns.length,0);
+            assert.equal(archived.recovery.lastStop.reason,editDuringProbe || editDuringEnumeration?'saved-review-files':'permission');
+            assert.equal(event.status,'cancelled');
+            if(editDuringEnumeration) assert.notEqual(await savedReviewWorkspaceKey(project),original.savedReviewProof.workspace);
+          }
+          assert.ok(rpc.requests.every(request=>request.binary===codexBinary && request.cwd===project));
+          assert.match(fallbackCalls[0].prompt,new RegExp('回执 '+original.id));
+        } else if(['reserve line','unknown quota'].includes(scenario)) {
+          assert.equal(archived.recovery.lastStop.reason,'codex-quota');
+          assert.deepEqual(quotaReads,[{reserve:30,binary:codexBinary}]);
+        } else if(['CLI path changed','default model changed','higher reserve after quota'].includes(scenario)) {
+          assert.ok(switched);
+          assert.deepEqual(modelBinaries,scenario==='default model changed'?[codexBinary,codexBinary]:[codexBinary]);
+          assert.deepEqual(quotaReads,[{reserve:30,binary:codexBinary}]);
+          assert.equal(archived.recovery.lastStop.reason,'permission');
+          assert.equal(archived.recovery.events[0].startedAt,undefined);
+        } else if(['400 quota example','temporary 429','RPC resource exhausted','warning after permission denial'].includes(scenario)) {
+          assert.equal(archived.recovery,undefined);
+          assert.equal(review.failure.recoverableKind,undefined);
+          assert.deepEqual(modelBinaries,[]);
+          assert.deepEqual(quotaReads,[]);
+        } else if(scenario==='cancelled') assert.equal(archived.state,'cancelled');
+        else if(scenario==='external edit') assert.equal(archived.recovery.lastStop.reason,'saved-review-files');
+        else if(editBeforeClaim) assert.match(archived.error,/补测关联的项目文件已变化/);
+
+        if(scenario.startsWith('restart')) {
+          const stale=scenario==='restart external edit',unsent=scenario!=='restart started';
+          const changedPath=scenario==='restart CLI path changed';
+          const snapshot=unsent?reserved:started;
+          const restoredDb=path.join(dir,scenario+'-reopened.sqlite');
+          const seed=new Store(restoredDb);
+          seed.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+          if(changedPath) seed.set('tools',{codex:newCodexBinary});
+          seed.saveProjectTeam(project,team);seed.save(snapshot);seed.close();
+          const disk=new Store(restoredDb),restartedCalls=[],restartReads=[],restartModels=[];
+          const restarted=new Engine(disk,{findBinary,listModels:async({overrides})=>{
+            restartModels.push(overrides.codex);return {...catalog,resolvedProfile:{model:fallback.model,effort:fallback.effort}};
+          },async runStep(call){
+            if(!call.schema?.properties.verdict) return {text:'已汇总'};
+            restartedCalls.push(call);
+            return {text:verdict('pass','已核对重启后保留的回执')};
+          }});
+          restarted.readAutomationQuota=async(_signal,reserve,binary)=>{
+            assert.equal(binary,codexBinary);
+            restartReads.push(reserve);
+            return {status:'ready',aboveReserve:true,windows:[{remainingPercent:75}]};
+          };
+          restarted.requiredValidation=restarted.autoReviewValidation=()=>assert.fail('unexpected restart test');
+          const saved=new ProjectVerification({engine:restarted,commands,browser,dataDir:dir});
+          const added=path.join(project,'added-outside-workbench.txt');
+          try {
+            if(stale) await fs.writeFile(added,'new external file');
+            saved.recover();
+            assert.equal(restarted.recoverAutomationRuns(),Number(unsent));
+            const continued=restarted.resolve(ids).run;
+            await until(()=>!['queued','running'].includes(continued.state) && !restarted.active.has(ids.runId));
+            assert.equal(restarted.recoverAutomationRuns(),0);
+            assert.throws(()=>saved.continueReview(reference),/已接回/);
+            const safe=unsent && !stale && !changedPath;
+            assert.deepEqual([restartedCalls.length,continued.state,restartReads],
+              changedPath?[0,'failed',[]]:stale?[0,'failed',[30]]:safe?[1,'completed',[30]]:[0,'interrupted',[]]);
+            assert.deepEqual(restartModels,safe?[codexBinary]:[]);
+            if(stale) assert.equal(continued.recovery.lastStop.reason,'saved-review-files');
+            if(changedPath) assert.equal(continued.recovery.lastStop.reason,'permission');
+            if(safe) {
+              assert.deepEqual([restartedCalls[0].role.access,restartedCalls[0].sessionId],['read',undefined]);
+              assert.ok(restartedCalls[0].prompt.includes('回执 '+original.id));
+            }
+          } finally {
+            await restarted.stop();disk.close();
+            if(stale) await fs.unlink(added);
+          }
+        }
+        assert.equal(await fs.readFile(path.join(project,'delivery.txt'),'utf8'),'one write\n');
+        assert.equal(await fs.readFile(testCounter,'utf8'),before+(failedTest?'test\n':''));
+      } finally {
+        releaseProbe?.();
+        if(enumerationGate) enumerationGate.resolve();
+        await after.stop();reopened.close();
+        if(editBeforeClaim) await fs.unlink(externalFile);
+      }
     });
   }
 });

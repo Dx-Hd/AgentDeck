@@ -103,6 +103,10 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,continu
       {record.command && <code>{key==='command'?origin:record.command}</code>}{record.url && <code>{key==='url'?origin:record.url}</code>}{record.finalUrl && (record.finalUrl!==record.url || key==='finalUrl') && <p>结束地址 <code>{key==='finalUrl'?origin:record.finalUrl}</code></p>}
       {record.error && <p className="inline-error">{key==='error'?origin:record.error}</p>}
       {record.reviewContinuation?.error && <p className="verify-note">{record.reviewContinuation.error}</p>}
+      {record.savedReviewProof?.fileScope && <p className="verify-note">
+        {record.savedReviewProof.workspace?'已记录补测文件指纹。':'文件指纹无法确认，Codex 自动接续将停止。'}
+        {record.savedReviewProof.fileScope}
+      </p>}
       {rows.length>0 && <ol className="verify-result-list">{rows.map(({step,result},index)=>{
         const action=result?.action || step.action;
         const duration=verificationDuration(result?.durationMs ?? result?.elapsedMs ?? (result?.finishedAt-result?.startedAt));

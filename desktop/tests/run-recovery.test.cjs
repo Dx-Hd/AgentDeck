@@ -15,6 +15,7 @@ const {ProjectVerification}=require('../core/project-verification.cjs');
 const {workerPrompt}=require('../core/planning.cjs');
 const {providerFailure,antigravityEmptyAfterDenial}=require('../core/provider-errors.cjs');
 const transport=require('../core/rpc.cjs');
+const {codexHandoffRpc}=require('./fixtures/codex-handoff-rpc.cjs');
 
 const fallback={provider:'antigravity',model:'backup',effort:'low'};
 const catalog={defaultModel:'backup',models:[{id:'backup',efforts:['low']},{id:'another',efforts:[]}]};
@@ -48,6 +49,47 @@ function gate() {
   const promise=new Promise(done=>{resolve=done;});
   return {promise,resolve};
 }
+
+test('ordinary quota handoff rechecks CLI defaults changed while the formal Codex thread opens', async t=>{
+  const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+  for (const change of ['model','effort','explicit','stable defaults']) await t.test(change, async sub=>{
+    const profile={model:'first',effort:'medium'};
+    const defaults={...profile};
+    const rpc=codexHandoffRpc(sub,{defaults,async onFormalThread() {
+      await delay(0);
+      if (change==='model' || change==='explicit') defaults.model='second';
+      if (change==='effort' || change==='explicit') defaults.effort='high';
+    }});
+    const output='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 75h7m25s.';
+    const runStep=call=>{
+      if (call.role.provider==='antigravity') {
+        throw Object.assign(new Error(antigravityFailure(output)),{providerOutput:output});
+      }
+      return rpc.run(call);
+    };
+    const f=await fixture(sub,runStep,{
+      findBinary:(_provider,override)=>override || process.execPath,
+      listModels:async()=>({defaultModel:profile.model,models:[{id:profile.model,efforts:[profile.effort]}],resolvedProfile:profile}),
+    });
+    f.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+    const selection=change==='explicit'?profile:{model:'',effort:''};
+    const fallback={provider:'codex',...selection,codexReservePercent:30};
+    await f.engine.saveProjectTeam(f.first,{roleIds:['developer'],antigravityQuotaFallback:fallback});
+    f.engine.readAutomationQuota=async()=>({status:'ready',aboveReserve:true,windows:[{remainingPercent:45}]});
+    const ids=await f.engine.send({text:'@开发工程师 请完成剩余工作。'});
+    const run=await settle(f.engine,ids);
+    const [event]=run.recovery.events;
+    const explicit=change==='explicit';
+    const allowed=explicit || change==='stable defaults';
+    const starts=rpc.requests.filter(request=>request.method==='thread/start');
+    assert.deepEqual(starts.map(request=>Boolean(request.params.ephemeral)),explicit?[false]:[true,false,true]);
+    const turns=rpc.requests.filter(request=>request.method==='turn/start');
+    assert.deepEqual(turns.map(({params})=>({model:params.model,effort:params.effort})),allowed?[profile]:[]);
+    assert.equal(event.status,allowed?'completed':'cancelled');
+    if (!allowed) assert.equal(run.recovery.lastStop.reason,'permission');
+    assert.deepEqual(f.store.projectTeam(f.first).antigravityQuotaFallback,fallback);
+  });
+});
 
 const replyWait=30*60_000;
 const timeoutCli=String.raw`
@@ -1648,11 +1690,18 @@ test('antigravity summary recovers once with a fresh session only on a local ses
 
 test('project-level Antigravity quota fallback switches failed steps once to Codex with preserved permissions, partial edits, pre-review receipt and crash safety',async t=>{
   const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+  const individual='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.';
+  const thirdParty='⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.';
+  const warningError=providerOutput=>Object.assign(new Error(antigravityFailure(providerOutput)),{providerOutput});
   assert.match(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'),/个人额度已达上限/);
   assert.match(antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.'),/第三方模型额度已达上限/);
   assert.equal(antigravityFailure('正文引用：⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'),'');
 
   const codexCatalog={defaultModel:'gpt-5.4',models:[{id:'gpt-5.4',efforts:['low','medium','high']},{id:'gpt-5.4-mini',efforts:['low']}]};
+  const listCodexCatalog=async({profile})=>({...codexCatalog,
+    resolvedProfile:{model:profile?.model || codexCatalog.defaultModel,effort:profile?.effort || 'medium'}});
+  const listProjectModels=async request=>request.provider==='codex'?listCodexCatalog(request):
+    {defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]};
   const calls=[];
   let devCalls=0,revCalls=0,planCalls=0,summaryCalls=0;
   let behavior='quota-all';
@@ -1662,8 +1711,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
       planCalls++;
       if(call.role.provider==='antigravity' && behavior==='quota-all') {
         call.onUpdate({sessionId:'agy-plan-1',model:'gemini-4-neon'});
-        throw Object.assign(new Error(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.')),
-          {providerOutput:'⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.'});
+        throw warningError(individual);
       }
       return {sessionId:'codex-plan-1',model:call.role.model || 'gpt-5.4',effort:call.role.effort || '',text:JSON.stringify({reply:'分工实施与只读审查',tasks:[
         {key:'dev',role:'developer',goal:'更新 app.txt',after:[]},
@@ -1680,7 +1728,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
           // Exceed workspace text capture threshold (>150 KiB) so after.omitted is non-empty and captureComplete becomes false.
           await fs.writeFile(path.join(call.project,'huge.txt'),'x'.repeat(200*1024));
         }
-        throw new Error('Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded');
+        throw warningError(individual);
       }
       if(behavior==='quota-codex-fail' && call.role.provider==='codex') {
         throw new Error('HTTP 429 Codex quota exhausted');
@@ -1700,8 +1748,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
       revCalls++;
       if(call.role.provider==='antigravity' && behavior==='quota-all') {
         call.onUpdate({sessionId:'agy-rev-1',model:'gemini-4-neon'});
-        throw Object.assign(new Error(antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.')),
-          {providerOutput:'⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.'});
+        throw warningError(thirdParty);
       }
       if(call.role.provider==='codex' && behavior==='quota-all') {
         assert.equal(call.sessionId,undefined);
@@ -1713,13 +1760,13 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     if(call.role.id==='manager') {
       summaryCalls++;
       if(call.role.provider==='antigravity' && behavior==='quota-all') {
-        throw new Error('429 RESOURCE_EXHAUSTED');
+        throw warningError(thirdParty);
       }
       return {sessionId:'codex-sum-1',model:call.role.model || 'gpt-5.4',text:'最终汇总完成'};
     }
     return {text:'完成'};
   },{
-    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    listModels:listProjectModels,
     findBinary:()=>process.execPath,
   });
 
@@ -1810,14 +1857,8 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
 
   // 7. 边界隔离：非额度报错（login/network/model/permission/verification）、含 quota/429 的非额度故障（502/unknown model/网络/登录/503/行号429）、正文或审查摘要提及额度、非 Antigravity CLI 均不触发
   const {isReliableAntigravityQuotaFailure}=require('../core/run-recovery.cjs');
-  for(const reliable of [
-    antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.'),
-    antigravityFailure('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 30m.'),
-    'Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded',
-    'HTTP 429 Too Many Requests',
-    '429 RESOURCE_EXHAUSTED',
-  ]) {
-    assert.equal(isReliableAntigravityQuotaFailure(new Error(reliable)),true,reliable);
+  for(const reliable of [individual,thirdParty]) {
+    assert.equal(isReliableAntigravityQuotaFailure(warningError(reliable)),true,reliable);
   }
   const falsePositiveErrors=[
     'HTTP 502 quota endpoint unavailable',
@@ -1828,9 +1869,15 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     'Error at line 429: unexpected token',
     'quota service misconfigured',
     'HTTP 403 permission denied for quota',
-  ];
+    'HTTP 429 Too Many Requests',
+    '429 RESOURCE_EXHAUSTED',
+    'rate limit exceeded',
+    antigravityFailure(individual),
+  ].map(message=>new Error(message));
+  const transient429=warningError('⚠ RESOURCE_EXHAUSTED (code 429): Too many requests. Retry shortly.');
+  falsePositiveErrors.push(transient429,warningError('⚠ INVALID_ARGUMENT (code 400): Example: quota exceeded'));
   for(const nonQuota of falsePositiveErrors) {
-    assert.equal(isReliableAntigravityQuotaFailure(new Error(nonQuota)),false,nonQuota);
+    assert.equal(isReliableAntigravityQuotaFailure(nonQuota),false,nonQuota.message);
   }
   const boundaryErrors=[
     'HTTP 401 login required',
@@ -1838,11 +1885,15 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     'unknown model',
     'EACCES permission denied',
     'Antigravity 要求完成账号验证（Verification Required）。',
-    ...falsePositiveErrors,
-  ];
+  ].map(message=>new Error(message)).concat(falsePositiveErrors);
   const f2Calls=[];
+  let explicitAutomation=false;
   const f2=await fixture(t,async call=>{
     f2Calls.push([call.role.id,call.role.provider]);
+    if(explicitAutomation) {
+      if(call.role.provider==='antigravity') throw transient429;
+      return {text:'已按自动化配置恢复'};
+    }
     if(call.schema?.properties.tasks) return {text:JSON.stringify({reply:'核对',tasks:[
       {key:'dev',role:'developer',goal:'更新文件',after:[]},
       {key:'rev',role:'reviewer',goal:'只读核对',after:['dev']},
@@ -1852,9 +1903,9 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     }
     if(call.role.id==='designer') return {text:'正文说明：用户遇到了 429 RESOURCE_EXHAUSTED 和 Individual quota reached，请排查。'};
     if(call.role.id==='developer' && call.prompt.includes('更新文件')) return {text:'已更新'};
-    throw new Error(boundaryErrors.shift() || 'HTTP 429 quota exhausted');
+    throw boundaryErrors.shift() || new Error('HTTP 429 quota exhausted');
   },{
-    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    listModels:listProjectModels,
     findBinary:()=>process.execPath,
   });
   f2.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
@@ -1877,6 +1928,14 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   assert.equal(unverifiedMentionRun.state,'failed');
   assert.equal(unverifiedMentionRun.recovery,undefined);
   assert.equal(unverifiedMentionRun.steps.find(step=>step.kind==='review').verdict,'unverified');
+  explicitAutomation=true;
+  f2Calls.splice(0);
+  const configured=await settle(f2.engine,await sendRule(f2,policy(1,{provider:'codex',model:'gpt-5.4',effort:'medium'})));
+  assert.equal(configured.state,'completed');
+  assert.deepEqual(f2Calls,[['reviewer','antigravity'],['reviewer','codex']]);
+  assert.equal(configured.recovery.events[0].reason,'quota');
+  assert.equal(configured.recovery.events[0].codexHandoff,undefined);
+  explicitAutomation=false;
   // Codex 自身额度受限不触发 Antigravity 额度接续
   f2.store.updateRole({id:'reviewer',provider:'codex',model:'gpt-5.4',effort:''});
   f2Calls.splice(0);
@@ -1896,13 +1955,13 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     ]})};
     if(call.role.id==='developer') {
       if(call.role.provider==='antigravity' && repairTrace.filter(x=>x[0]==='developer').length===1) {
-        throw new Error('Antigravity 服务返回 429（RESOURCE_EXHAUSTED）。quota exceeded');
+        throw warningError(individual);
       }
       return {text:'开发完成'};
     }
     if(call.schema?.properties.verdict) {
       if(call.role.provider==='antigravity' && !firstReviewFailed) {
-        throw new Error(antigravityFailure('⚠ Individual quota reached. Please upgrade your subscription to increase your limits.'));
+        throw warningError(individual);
       }
       if(!firstReviewFailed) {
         firstReviewFailed=true;
@@ -1912,7 +1971,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     }
     return {text:'汇总完成'};
   },{
-    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    listModels:listProjectModels,
     findBinary:()=>process.execPath,
   });
   for(const id of ['manager','developer','reviewer']) fRepair.store.updateRole({id,provider:'antigravity',model:'gemini-4-neon',effort:''});
@@ -1933,10 +1992,10 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   // 8. 崩溃恢复：reserved 快照冷启恢复一次，running 快照冷启中断且绝不重发
   const snapshots={};
   const f3=await fixture(t,async call=>{
-    if(call.role.provider==='antigravity') throw new Error('HTTP 429 RESOURCE_EXHAUSTED');
+    if(call.role.provider==='antigravity') throw warningError(individual);
     return {text:'Codex 接续完成',model:'gpt-5.4'};
   },{
-    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    listModels:listProjectModels,
     findBinary:()=>process.execPath,
   });
   f3.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
@@ -1953,7 +2012,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     const reopenedStore=new Store(snapshots[st]);
     const resumedCalls=[];
     const reopenedEngine=new Engine(reopenedStore,{
-      listModels:async()=>codexCatalog,
+      listModels:listCodexCatalog,
       findBinary:()=>process.execPath,
       runStep:async call=>{resumedCalls.push(call.role.provider);return {text:'冷启接续完成',model:'gpt-5.4'};},
     });
@@ -1982,10 +2041,10 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   const quotaCalls=[];
   let quotaState='below';
   const f4=await fixture(t,async call=>{
-    if(call.role.provider==='antigravity') throw new Error('HTTP 429 RESOURCE_EXHAUSTED');
+    if(call.role.provider==='antigravity') throw warningError(individual);
     return {text:'Codex 配额放行后完成',model:'gpt-5.4'};
   },{
-    listModels:async({provider})=>provider==='codex'?codexCatalog:{defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon',efforts:[]}]},
+    listModels:listProjectModels,
     findBinary:()=>process.execPath,
   });
   f4.store.updateRole({id:'developer',provider:'antigravity',model:'gemini-4-neon',effort:''});
@@ -2002,7 +2061,8 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   quotaState='below';
   const blockedRun=await settle(f4.engine,await f4.engine.send({text:'@开发工程师 请修复问题。'}));
   assert.equal(blockedRun.state,'failed');
-  assert.equal(blockedRun.recovery.used,0);
+  assert.equal(blockedRun.recovery.events[0].status,'cancelled');
+  assert.equal(blockedRun.recovery.events[0].startedAt,undefined);
   assert.equal(blockedRun.recovery.lastStop.reason,'codex-quota');
   assert.match(blockedRun.recovery.lastStop.detail,/30%.*保留 30%/);
   assert.deepEqual(quotaCalls,[30]);
@@ -2011,7 +2071,8 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   quotaState='timeout';
   const uncertainRun=await settle(f4.engine,await f4.engine.send({text:'@开发工程师 请修复问题。'}));
   assert.equal(uncertainRun.state,'failed');
-  assert.equal(uncertainRun.recovery.used,0);
+  assert.equal(uncertainRun.recovery.events[0].status,'cancelled');
+  assert.equal(uncertainRun.recovery.events[0].startedAt,undefined);
   assert.equal(uncertainRun.recovery.lastStop.reason,'codex-quota');
   assert.match(uncertainRun.recovery.lastStop.detail,/无法确认 Codex 剩余额度.*保留 30%/);
 
@@ -2044,7 +2105,7 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
   const reopenedQuotaStore=new Store(reservedQuotaSnap);
   const resumedQuotaCalls=[];
   const reopenedQuotaEngine=new Engine(reopenedQuotaStore,{
-    listModels:async()=>codexCatalog,
+    listModels:listCodexCatalog,
     findBinary:()=>process.execPath,
     runStep:async call=>{resumedQuotaCalls.push(call.role.provider);return {text:'不应发出'};},
   });
@@ -2062,4 +2123,78 @@ test('project-level Antigravity quota fallback switches failed steps once to Cod
     assert.equal(blockedAfterRestart.recovery.lastStop.reason,'codex-quota');
     assert.match(blockedAfterRestart.error,/28%.*保留 30%/);
   } finally {await reopenedQuotaEngine.stop();reopenedQuotaStore.close();}
+});
+
+test('ordinary first dispatch and restart bind the Codex executable and resolved defaults across a quota read',async t=>{
+  const {antigravityFailure}=require('../core/antigravity-provider.cjs');
+  const providerOutput='⚠ Individual quota reached. Please upgrade your subscription to increase your limits.';
+  const warning=Object.assign(new Error(antigravityFailure(providerOutput)),{providerOutput});
+  const binary=process.execPath,otherBinary=path.join(path.dirname(binary),'other-codex.exe');
+  const selection={provider:'codex',model:'',effort:'',codexReservePercent:30};
+  const primary={provider:'antigravity',model:'gemini-4-neon',effort:''};
+  const above={status:'ready',aboveReserve:true,windows:[{remainingPercent:45}]};
+  const models=[{id:'first',efforts:['medium','high']},{id:'second',efforts:['medium']}];
+
+  for(const restart of [false,true]) for(const change of ['CLI','reserve','default model','default effort','explicit model']) {
+    await t.test(`${restart?'restart':'first dispatch'}: ${change}`,async sub=>{
+      let defaultModel='first',defaultEffort='medium',snapshot;
+      const calls=[],catalogues=[],quotaReads=[];
+      const listModels=async({profile,overrides,project})=>{
+        catalogues.push({binary:overrides.codex,project});
+        return {defaultModel,models,resolvedProfile:{model:profile.model || defaultModel,effort:profile.effort || defaultEffort}};
+      };
+      const runStep=async call=>{
+        if(call.role.provider==='antigravity') throw warning;
+        calls.push([call.overrides.codex,call.role.model,call.role.effort,call.sessionId]);
+        return {text:'已接续'};
+      };
+      const adapters={findBinary:(_provider,override)=>override || binary,listModels,runStep};
+      const f=await fixture(sub,runStep,adapters);
+      f.store.updateRole({id:'developer',...primary});
+      const fallback=change==='explicit model'?{...selection,model:'first',effort:'medium'}:selection;
+      const team={roleIds:['developer'],antigravityQuotaFallback:fallback};
+      await f.engine.saveProjectTeam(f.first,team);
+      const reader=store=>async(_signal,reserve,executable,project)=>{
+        quotaReads.push([reserve,executable,project]);
+        await new Promise(resolve=>setImmediate(resolve));
+        if(change==='CLI') store.set('tools',{codex:otherBinary});
+        if(change==='reserve') store.saveProjectTeam(f.first,{...team,antigravityQuotaFallback:{...fallback,codexReservePercent:50}});
+        if(['default model','explicit model'].includes(change)) defaultModel='second';
+        if(change==='default effort') defaultEffort='high';
+        return above;
+      };
+      f.engine.readAutomationQuota=restart?async()=>above:reader(f.store);
+      if(restart) f.engine.onChange=()=>{
+        const event=[...f.store.threads.values()].at(-1)?.runs.at(-1)?.recovery?.events[0];
+        if(event?.status!=='reserved' || snapshot) return;
+        snapshot=path.join(f.root,'reserved.sqlite');
+        f.store.db.prepare('VACUUM INTO ?').run(snapshot);
+      };
+      const ids=await f.engine.send({text:'@开发工程师 请完成剩余工作。'});
+      const initial=await settle(f.engine,ids);
+      let run=initial;
+      if(restart) {
+        assert.equal(initial.state,'completed',initial.error);
+        assert.deepEqual(calls.splice(0),[[binary,'first','medium',undefined]]);
+        catalogues.length=0;
+        const reopened=new Store(snapshot),engine=new Engine(reopened,adapters);
+        try {
+          engine.readAutomationQuota=reader(reopened);
+          assert.equal(engine.recoverAutomationRuns(),1);
+          run=await settle(engine,ids);
+          assert.equal(engine.recoverAutomationRuns(),0);
+        } finally {await engine.stop();reopened.close();}
+      }
+      assert.deepEqual(quotaReads,[[30,binary,f.first]]);
+      assert.ok(catalogues.every(entry=>entry.binary===binary && entry.project===f.first));
+      const [event]=run.recovery.events;
+      assert.deepEqual([event.codexHandoff.binary,event.codexHandoff.model,event.codexHandoff.effort],[binary,'first','medium']);
+      const allowed=change==='explicit model';
+      assert.deepEqual(calls,allowed?[[binary,'first','medium',undefined]]:[]);
+      assert.equal(event.status,allowed?'completed':'cancelled');
+      if(!allowed) assert.equal(event.startedAt,undefined);
+      assert.equal(f.store.roles.find(role=>role.id==='developer').model,primary.model);
+      assert.equal(f.store.projectTeam(f.first).antigravityQuotaFallback.model,fallback.model);
+    });
+  }
 });
