@@ -1,15 +1,20 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
-const { transformSync } = require('esbuild');
+const { buildSync } = require('esbuild');
 const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
-const source = readFileSync(path.join(__dirname, '../ui/components.jsx'), 'utf8');
-const { code } = transformSync(source, { loader: 'jsx', format: 'cjs' });
+const { outputFiles } = buildSync({
+  entryPoints: [path.join(__dirname, '../ui/components.jsx')],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  external: ['react'],
+  write: false,
+});
 const components = { exports: {} };
-new Function('require', 'module', code)(require, components);
+new Function('require', 'module', outputFiles[0].text)(require, components);
 const render = text => renderToStaticMarkup(createElement(components.exports.RichText, { text }));
 
 const mallPath = 'D:/Codex/exports/AgentDeck/自开发-2026-12-03/03-商城试用/示例商城/search.js:6';

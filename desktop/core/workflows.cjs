@@ -225,7 +225,7 @@ class Workflows {
     const run=thread?.runs.find(item=>item.id===runId);
     if(!run) throw new Error('找不到工作流的来源任务。');
     const spec=normalizeAcceptance(acceptanceFor(run));
-    if(run.proposalId || run.workflow || (run.source && !['plugin','automation'].includes(run.source.kind)) || run.state!=='completed' || !run.steps.length ||
+    if(run.proposalId || run.namedDraft || run.workflow || (run.source && !['plugin','automation'].includes(run.source.kind)) || run.state!=='completed' || !run.steps.length ||
        run.steps.some(s=>s.state!=='completed') || (spec && run.deliveryChecks?.at(-1)?.state!=='passed')) {
       throw new Error('请选择已成功完成并通过验收的对话或自动化任务。');
     }

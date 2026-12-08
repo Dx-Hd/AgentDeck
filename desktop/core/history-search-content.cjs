@@ -2,8 +2,24 @@
 
 const {attemptDisplayError,summaryRecoveryVisibleErrors}=require('./summary-recovery-view.cjs');
 const {parseExpectedCount}=require('./verification-results.cjs');
+const {antigravityConfirmedWriteConflictPaths,normalizeConflictRelativePath}=require('./provider-errors.cjs');
 const array=value=>Array.isArray(value)?value:[];
 const receiptId=(record,index)=>String((record?.id || record?.checkedAt) ?? 'index:'+index);
+const savedVerificationId=record=>!record.legacy && typeof record.id==='string' && record.id.trim()?record.id:null;
+
+function searchableWriteConflictPaths(attempt,project) {
+  const conflicts=antigravityConfirmedWriteConflictPaths(attempt);
+  if(!conflicts.length) return conflicts;
+  const windowsPath=typeof project==='string' && /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(project);
+  const key=relative=>windowsPath?relative.toLowerCase():relative;
+  const seen=new Set(array(attempt.files).map(file=>key(normalizeConflictRelativePath(file))));
+  return conflicts.filter(({relative})=>{
+    const pathKey=key(relative);
+    if(seen.has(pathKey)) return false;
+    seen.add(pathKey);
+    return true;
+  });
+}
 
 // The source is a conversation archive, not a document to stringify. Only
 // index fields that have a user-visible surface; keep the exact navigation
@@ -18,6 +34,12 @@ function searchContent(thread) {
   }
   function files(location,object,base) {
     for(const [i,name] of array(object?.files).entries()) add('file',location,[...base,'files',i],name);
+  }
+  function attemptFiles(location,attempt,base) {
+    files(location,attempt,base);
+    for(const {recordIndex,pathIndex,rawPath} of searchableWriteConflictPaths(attempt,thread.project)) {
+      add('file',location,[...base,'unverifiedFileChanges',recordIndex,'paths',pathIndex],rawPath);
+    }
   }
   function evidence(location,entry,base) {
     fields('file',location,entry,base,'path');
@@ -57,7 +79,7 @@ function searchContent(thread) {
       const stepRecovery=summaryRecoveryVisibleErrors(step.summarySessionRecovery,step.state,step.error);
       fields('error',current,stepRecovery,[...s,'summarySessionRecovery'],'error','recoveryError');
       fields('diff',current,step,s,'diff');
-      files(current,step,s);
+      attemptFiles(current,step,s);
       for(const [j,old] of array(step.attemptHistory).entries()) {
         if(!old) continue;
         const a=[...s,'attemptHistory',j],loc={...current,scope:'attempt',attempt:old.attempt || j+1};
@@ -66,7 +88,7 @@ function searchContent(thread) {
         const oldRecovery=summaryRecoveryVisibleErrors(old.summarySessionRecovery,old.state,attemptDisplayError(old));
         fields('error',loc,oldRecovery,[...a,'summarySessionRecovery'],'error','recoveryError');
         fields('diff',loc,old,a,'diff');
-        files(loc,old,a);
+        attemptFiles(loc,old,a);
       }
       const branch={...current,scope:'branch-delivery'};
       requirement(branch,step.branchAcceptance,[...s,'branchAcceptance']);
@@ -78,10 +100,18 @@ function searchContent(thread) {
     for(const [i,record] of array(run.verifications).entries()) {
       if(!record) continue;
       const b=[...r,'verifications',i],loc={...runLocation,scope:'verification',recordId:receiptId(record,i)};
+      add('verification',loc,[...b,'id'],savedVerificationId(record));
+      if(record.kind==='test') fields('verification',loc,record,b,'scriptId');
       fields('verification',loc,record,b,'command','url','log');
       if(record.hasImage) fields('verification',loc,record,b,'imageSHA256');
       if(record.finalUrl!==record.url) fields('verification',loc,record,b,'finalUrl');
       fields('error',loc,record,b,'error','evidenceError');
+      if(record.reviewContinuation?.error!==record.error) {
+        fields('error',loc,record.reviewContinuation,[...b,'reviewContinuation'],'error');
+      }
+      if(record.kind==='test' && record.workbenchTest && record.state==='failed') {
+        fields('error',loc,record,b,'stderrExcerpt');
+      }
       const results=array(record.results),plan=array(record.steps);
       for(let j=0;j<Math.max(plan.length,results.length);j++) {
         const action=results[j]?.action || plan[j]?.action;
@@ -129,4 +159,4 @@ function searchContent(thread) {
   return entries;
 }
 
-module.exports={searchContent,receiptId};
+module.exports={searchContent,receiptId,savedVerificationId,searchableWriteConflictPaths};

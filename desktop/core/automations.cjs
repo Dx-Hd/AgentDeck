@@ -215,15 +215,25 @@ class Automations {
       if (prepared.workflow) workflowName=prepared.workflow.name;
     }
     const prior=original?this.get(original.id):null;
+    if (enabled) this.store.assertProjectAvailable?.(project);
     const stamp=this.now();
     const same=prior && prior.enabled===enabled && JSON.stringify(prior.schedule)===JSON.stringify(schedule);
+    let history=prior?.history || [];
+    if (prior && prior.project!==project) {
+      // Freeze the legacy attribution in the same write that changes the rule project.
+      history=history.map(entry=>{
+        if (entry.project!=null) return entry;
+        const pendingProject=prior.pending?.occurrence===entry.occurrence?prior.pending.project:undefined;
+        return {...entry,project:pendingProject ?? prior.project};
+      });
+    }
     const rule={id:prior?.id || randomUUID(),createdAt:prior?.createdAt || stamp,updatedAt:stamp,name,project,roleId:workflow?'':input.roleId,text,command,acceptance,schedule,enabled,
       ...(deliveryDirectory?{deliveryDirectory}:{}),
       ...(workflow?{workflow,workflowName}:{}),
       ...(recoveryPolicy?{recoveryPolicy}:{}),
       ...(codexReservePercent!==null?{codexReservePercent}:{}),
       zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt:same?prior.nextAt:enabled?nextTime(schedule,stamp):null,
-      pending:prior?.pending || null,history:prior?.history || []};
+      pending:prior?.pending || null,history};
     this.put(rule);
     return this.present(rule);
   }
@@ -238,6 +248,7 @@ class Automations {
     return this.applyToggle(rule,enabled);
   }
   applyToggle(rule,enabled) {
+    if (enabled) this.store.assertProjectAvailable?.(rule.project);
     const stamp=this.now();
     const next={...rule,enabled,updatedAt:stamp,zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt:enabled?nextTime(rule.schedule,stamp):null};
     this.put(next);
@@ -251,10 +262,23 @@ class Automations {
     this.pauseMatching(rule=>plugins.has(rule.command?.pluginId) || flows.has(rule.workflow?.id));
   }
   pauseMatching(matches) {
+    const rules=this.pausedRules(matches);
+    if (rules) this.write(rules);
+  }
+  pausedRules(matches) {
     const affected=this.rules.filter(rule=>rule.enabled && matches(rule));
-    if (!affected.length) return;
+    if (!affected.length) return null;
     const paused=new Set(affected.map(rule=>rule.id)),stamp=this.now();
-    this.write(this.rules.map(rule=>paused.has(rule.id)?{...rule,enabled:false,nextAt:null,updatedAt:stamp}:rule));
+    return this.rules.map(rule=>paused.has(rule.id)?{...rule,enabled:false,nextAt:null,updatedAt:stamp}:rule);
+  }
+  projectRemovalSettings(project) {
+    const key=projectKey(project);
+    const matches=rule=>Boolean(key && projectKey(rule.project)===key);
+    if (this.rules.some(rule=>matches(rule) && (this.inFlight.has(rule.id) || this.busy(rule)))) {
+      throw new Error('该项目的自动化正在派活或执行，请结束后再删除。');
+    }
+    const rules=this.pausedRules(matches);
+    return rules?[setting,rules]:null;
   }
   remove(id) {
     const rule=this.get(id);
@@ -264,7 +288,7 @@ class Automations {
     return true;
   }
   append(rule,entry) {
-    const history=[entry,...rule.history];
+    const history=[{...entry,project:rule.project},...rule.history];
     const tail=history.slice(historyLimit);
     if (tail.length) preserveUnlinked(this.store,rule,this.now(),tail.filter(item=>!live(this.actual(item).state)));
     return [...history.slice(0,historyLimit),...tail.filter(item=>live(this.actual(item).state))];
@@ -280,6 +304,7 @@ class Automations {
     const rule=this.get(id);
     if (rule.pending?.occurrence!==occurrence) return;
     const history=rule.history.map(entry=>entry.occurrence!==occurrence?entry:{...entry,state,
+      project:entry.project ?? rule.pending.project ?? rule.project,
       threadId:ids?.threadId || '',runId:ids?.runId || '',error:'',...result});
     this.put({...rule,pending:null,history});
   }
@@ -358,6 +383,7 @@ class Automations {
   async run(id) {
     if (this.stopping) throw new Error('工作台正在退出。');
     const rule=this.get(id);
+    this.store.assertProjectAvailable?.(rule.project);
     if (this.busy(rule) || this.inFlight.has(id)) throw new Error('这条规则的上一次运行还未结束。');
     return this.reserve(rule,'manual',this.now(),'manual:'+randomUUID());
   }
@@ -377,7 +403,8 @@ class Automations {
           rule=this.get(rule.id);
         } else if (occurrence.startsWith('schedule:') && rule.enabled && rule.nextAt!=null && rule.nextAt<=stamp) {
           // An old timer was reserved, but never delivered. Only the newest missed slot should run.
-          const history=rule.history.map(entry=>entry.occurrence===occurrence?{...entry,state:'skipped',error:'已由恢复后的最近一次计划替代。'}:entry);
+          const history=rule.history.map(entry=>entry.occurrence===occurrence?{...entry,
+            project:entry.project ?? rule.pending.project ?? rule.project,state:'skipped',error:'已由恢复后的最近一次计划替代。'}:entry);
           rule={...rule,pending:null,history};
           this.put(rule);
         }

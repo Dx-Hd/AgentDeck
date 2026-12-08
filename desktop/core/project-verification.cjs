@@ -3,17 +3,22 @@
 const {randomUUID,createHash}=require('node:crypto');
 const fs=require('node:fs/promises');
 const path=require('node:path');
-const {checkedBrowser}=require('./local-browser.cjs');
+const {checkedBrowser,checkedBrowserSteps}=require('./local-browser.cjs');
+const {ProjectPreview}=require('./preview.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {isRequiredTestId,projectTeamKey}=require('./project-team.cjs');
+const {isReviewRole}=require('./permission-policy.cjs');
 const {isTestProcessResult}=require('./project-commands.cjs');
+const {isReviewCombination,isPreReviewCombination,validSuiteProgress,validSuiteBreakdown,reviewInterruptionReason}=require('./verification-results.cjs');
+const {requestedProfile,sameProfile}=require('./step-retry.cjs');
 const {savedReviewWorkspaceKey}=require('./saved-review-files.cjs');
+const {namedBrowserReceipts,actionableNamedBrowserReceipts,namedBrowserReviewError,invalidateNamedBrowserReview}=require('./named-browser-receipts.cjs');
 
 const savedReviewFileScope='Git 项目校验跟踪文件和未忽略的项目文件；非 Git 项目校验目录内的普通文件。'+
   '校验排除 .git 元数据、node_modules、node-compile-cache、Git 忽略的未跟踪文件及项目目录之外的依赖。';
 
 function reviewContinuationError(run,step,expectedAttempt) {
-  if(run.parallel || run.proposalId || run.state==='cancelled' || step.kind!=='review' ||
+  if(run.parallel || run.proposalId || run.namedDraft || run.state==='cancelled' || step.kind!=='review' ||
       step.access!=='read' || step.state!=='failed' || step.verdict!=='unverified' ||
       expectedAttempt!==(step.attempt || 1)) return '原审查已不符合继续条件。';
   if(run.steps.some(item=>item!==step && item.kind==='review' && item.state==='running'))
@@ -21,6 +26,70 @@ function reviewContinuationError(run,step,expectedAttempt) {
   if(run.steps.some(item=>item.access==='write' && item.state!=='completed' && item.state!=='skipped'))
     return '同轮还有未完成的写入步骤，请先处理。';
   return '';
+}
+
+function assertReReviewRole(store,project,step,roleId) {
+  store.assertProjectAvailable(project);
+  if(!roleId || step.roleId!==roleId || step.role?.id!==roleId || step.kind!=='review' || step.access!=='read' ||
+      !store.projectRoles(project).some(role=>role.id===roleId && role.enabled!==false && isReviewRole(role))) {
+    throw new Error('原审查职位已停用、移出原项目或不再具备审查资格。');
+  }
+  store.assertProviderAccess(step.role.provider,'read');
+}
+
+function reReviewTarget(thread,run,ignoredReceipt) {
+  if(!thread.project || thread.runs.at(-1)!==run || !Array.isArray(run.steps) || run.parallel || run.proposalId || run.namedDraft ||
+      run.workflow || run.reviewOnly || run.needsVisualRevision ||
+      !['failed','interrupted','cancelled','completed'].includes(run.state) ||
+      thread.runs.some(item=>['queued','running'].includes(item.state))) return null;
+  const records=(run.verifications || []).filter(record=>record && record!==ignoredReceipt);
+  if(records.some(record=>record.state==='running')) return null;
+  const latest=records.at(-1);
+  const ready=step=>(step.dependsOn || []).every(id=>run.steps.some(item=>item.id===id && item.state==='completed'));
+  const waitingReview=item=>item.kind==='review' && item.access==='read' && !item.startedAt &&
+    ['interrupted','cancelled'].includes(item.state) && ready(item);
+  const interruptedBeforeDispatch=latest?.state==='interrupted' && latest.preReview && latest.scriptId===run.autoReviewTest
+    ?run.steps.filter(waitingReview):[];
+  const required=run.requiredTest && records.findLast(record=>record.kind==='test' &&
+    record.required && record.scriptId===run.requiredTest);
+  const postReviewStep=required?.state==='interrupted' && !required.preReview &&
+    Number.isFinite(required.startedAt) && run.steps.every(item=>item.state==='completed')
+    ?run.steps.findLast(item=>item.kind==='review' && item.access==='read' && item.verdict==='pass' &&
+      Number.isFinite(item.finishedAt) && item.finishedAt<=required.startedAt && ready(item))
+    :null;
+  const step=run.steps.findLast(item=>{
+    if(item.kind!=='review' || item.access!=='read' || !ready(item)) return false;
+    if(item===postReviewStep) return true;
+    if(item.state==='failed' && ['fail','unverified'].includes(item.verdict)) return true;
+    const bound=records.find(record=>record.id && record.id===item.preReviewVerificationId);
+    const latestTest=bound && records.findLast(record=>record.kind==='test' && record.scriptId===bound.scriptId &&
+      !(record.reReview && record.reviewContinuation?.state==='skipped'));
+    if(bound?.preReview && latestTest===bound && bound.state==='interrupted' &&
+        ['failed','interrupted','cancelled','completed'].includes(item.state)) return true;
+    if(!['failed','interrupted','cancelled'].includes(item.state)) return false;
+    if(bound?.reReview && bound.reviewContinuation?.stepId===item.id ||
+        latest?.reReview && latest.reviewContinuation?.stepId===item.id) return true;
+    return interruptedBeforeDispatch.length===1 && interruptedBeforeDispatch[0]===item;
+  });
+  if(!step?.id || !run.steps.some(item=>item.access==='write' && item.state==='completed')) return null;
+  const cancelledSummaries=run.steps.filter(item=>item.kind==='summary' && item.access==='read' &&
+    item.state==='cancelled' && !item.startedAt && item.dependsOn?.includes(step.id));
+  if(run.steps.some(item=>item!==step && !cancelledSummaries.includes(item) &&
+      (item.access==='write' ? !['completed','skipped'].includes(item.state) :
+        !['completed','skipped','queued'].includes(item.state)))) return null;
+  const expectedAttempt=step.attempt || 1;
+  if(!Number.isSafeInteger(expectedAttempt) || expectedAttempt<1) return null;
+  const bound=records.find(record=>record.id && (record.id===step.preReviewVerificationId || record.id===step.reviewVerificationId));
+  const scriptId=[step===postReviewStep && required.scriptId,bound?.reReview && bound.scriptId,
+    run.autoReviewTest,bound?.kind==='test' && bound.scriptId,run.requiredTest].find(isRequiredTestId);
+  if(!scriptId) return null;
+  const previewKey=createHash('sha256').update(JSON.stringify([
+    thread.id,thread.project,run.id,run.state,run.finishedAt,step.id,step.roleId,step.role?.id,expectedAttempt,scriptId,
+    run.steps.map(item=>[item.id,item.kind,item.access,item.state,item.attempt,item.startedAt,item.finishedAt,item.verdict,
+      item.dependsOn,item.preReviewVerificationId,item.reviewVerificationId]),
+    records.map(record=>[record.id,record.scriptId,record.state,record.finishedAt,record.reviewContinuation?.state]),
+  ])).digest('hex');
+  return {step,cancelledSummaries,preview:{stepId:step.id,expectedAttempt,scriptId,previewKey}};
 }
 
 function reviewProofKey(thread,run,step,record) {
@@ -40,7 +109,7 @@ function latestProjectWrite(thread) {
   let at=0;
   for(const run of thread.runs) {
     at=Math.max(at,run.parallel?.applied?.at || 0,run.parallel?.applied?.undo?.at || 0);
-    if(run.parallel || run.proposalId) continue;
+    if(run.parallel || run.proposalId || run.namedDraft) continue;
     for(const step of run.steps.filter(item=>item.access==='write')) {
       for(const attempt of [step,...(step.attemptHistory || [])]) {
         at=Math.max(at,attempt.startedAt || 0,attempt.finishedAt || 0);
@@ -167,6 +236,8 @@ function settleRequiredTest(run) {
   run.state=run.error?'failed':'completed';
 }
 
+const browserReviewUpdate=record=>'浏览器回执已更新，请重新进行只读审查。新回执 '+record.id+'。';
+
 async function awaitExisting(job,signal) {
   const finished=job.catch(()=>{});
   if(!signal) return finished;
@@ -194,7 +265,12 @@ class ProjectVerification {
       for(const run of thread.runs) {
         for(const record of run.verifications || []) {
           if(record?.state==='running') {
-            Object.assign(record,{state:'interrupted',finishedAt:Date.now(),error:'上次验证在取得结果前中断。'});
+            Object.assign(record,{state:'interrupted',finishedAt:Date.now()});
+            if(isPreReviewCombination(record)) record.reviewInterruption='reopened';
+            record.error=reviewInterruptionReason(record) || '上次验证在取得结果前中断。';
+            if(record.kind==='browser' && record.namedDraft===run.id && record.draftVersion) {
+              invalidateNamedBrowserReview(run,browserReviewUpdate(record),Boolean(record.correctsBrowserId));
+            }
             changed=true;
           }
           if(record?.reviewContinuation?.state==='pending') {
@@ -207,6 +283,12 @@ class ProjectVerification {
             }
             changed=true;
           }
+        }
+        if(run.namedDraft?.state==='ready') {
+          const {reviewStepId,version}=run.namedDraft;
+          const review=run.steps.find(step=>step.id===reviewStepId);
+          const error=review && namedBrowserReviewError(namedBrowserReceipts(run,version),review,version);
+          if(error && invalidateNamedBrowserReview(run,error)) changed=true;
         }
         if(run.state==='completed' && run.steps.length && run.steps.every(step=>step.state==='completed') && requiredTestError(run)) {
           settleRequiredTest(run);
@@ -227,7 +309,27 @@ class ProjectVerification {
       catch {return [];}
     });
     const defaultTest=project?this.engine.store.projectTeam?.(project)?.requiredTest:'';
-    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},records,reviewReceipts,error};
+    let browserCorrections=[],browserReruns=[];
+    if(target && records.some(record=>record?.kind==='browser' && record.namedDraft===target.run.id &&
+        record.draftVersion && Number.isFinite(record.finishedAt))) {
+      const {thread,run}=target;
+      // Review completion can reach the renderer before the project lock is released.
+      // The catalog is advisory; runLinkedBrowser enforces the lock on submission.
+      const canListBrowserActions=()=>!this.closing && !this.engine.closing && run.namedDraft?.directory &&
+        run.namedDraft.state!=='adopted' && !['queued','running'].includes(run.state);
+      try {
+        const draft=canListBrowserActions() && await this.engine.proposals.inspectNamed(run.id,thread.project);
+        if(draft && canListBrowserActions() && draft.directory===run.namedDraft.directory) {
+          const actionable=actionableNamedBrowserReceipts(run,draft.version);
+          browserReruns=actionable.map(record=>record.id);
+          if(['draft','ready'].includes(run.namedDraft.state) && run.state!=='cancelled') {
+            browserCorrections=actionable.filter(record=>record.state!=='passed').map(record=>record.id);
+          }
+        }
+      } catch {}
+    }
+    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},
+      records,reviewReceipts,browserCorrections,browserReruns,error};
   }
   savedReviewTarget({thread,run},record) {
     const {reviewContinuation:receipt,savedReviewProof:proof}=record || {};
@@ -260,8 +362,99 @@ class ProjectVerification {
     this.engine.retry(ids,{record,snapshot,saved:true});
     return record;
   }
+  async reReview(reference) {
+    const {thread,run}=this.engine.resolve(reference);
+    const {stepId,expectedAttempt,previewKey}=reference;
+    this.engine.store.assertProjectAvailable(thread.project);
+    const target=reReviewTarget(thread,run),current=target?.preview;
+    if(!current || stepId!==current.stepId || expectedAttempt!==current.expectedAttempt || previewKey!==current.previewKey) {
+      throw new Error('任务预览已过期，请刷新看板后重试。');
+    }
+    const roleId=target.step.roleId;
+    assertReReviewRole(this.engine.store,thread.project,target.step,roleId);
+    if(this.closing || this.engine.closing || this.engine.active.has(run.id) || this.engine.contextJobs.has(thread.id) ||
+        this.engine.busyProjects.has(thread.project.toLowerCase()) || this.projectJobs(projectTeamKey(thread.project)).length) {
+      throw new Error('原项目或原任务正在执行，请稍后重试。');
+    }
+    this.engine.setProjectBusy(thread,true);
+    const reviewContinuation={stepId,roleId,expectedAttempt,state:'pending'};
+    try {
+      return await this.begin(thread,run,{kind:'test',scriptId:current.scriptId,reReview:true,reviewContinuation,
+        preReview:{writeVersion:reviewWriteVersion(run),lastWriteAt:this.latestWrite(thread)}},undefined,(record,signal)=>{
+        if(signal.aborted && record.state==='passed') Object.assign(record,{state:'interrupted',error:'本次验证已停止。'});
+        if(record.state==='passed' && (!record.workbenchTest || record.exitCode!==0)) {
+          Object.assign(record,{state:'failed',error:'未取得工作台测试进程退出码 0 的回执。'});
+        }
+        try {
+          if(record.state!=='passed') throw new Error(record.error || '本次验证未通过。');
+          if(this.closing || this.engine.closing) throw new Error('工作台正在关闭。');
+          if(!record.preReview.workspace || this.latestWrite(thread)!==record.preReview.lastWriteAt) {
+            throw new Error('无法确认测试前后的项目文件一致，请重新验证。');
+          }
+          this.engine.retry({threadId:thread.id,runId:run.id,stepId,expectedAttempt},{record,snapshot:previewKey,reReview:true});
+        } catch(error) {
+          if(reviewContinuation.state==='pending') Object.assign(reviewContinuation,{state:'skipped',error:error.message});
+        }
+      });
+    } finally {
+      this.engine.setProjectBusy(thread,false);
+      this.engine.pump();
+    }
+  }
+  assertNamedBrowserLink(thread,run,correction=true) {
+    if(this.closing || this.engine.closing || !run.namedDraft?.directory || run.namedDraft.state==='adopted' ||
+        ['queued','running'].includes(run.state) ||
+        correction && (!['draft','ready'].includes(run.namedDraft.state) || run.state==='cancelled') ||
+        this.engine.commits.has(run.id) || this.engine.busyProjects.has(thread.project.toLowerCase())) {
+      throw new Error('当前具名草稿无法接续浏览器计划。');
+    }
+    if(this.projectJobs(projectTeamKey(thread.project)).some(job=>job.runId===run.id)) throw new Error('这轮任务正在验证。');
+  }
+  async runLinkedBrowser(input,{thread,run}) {
+    const correction=input.correctBrowserId!==undefined;
+    const id=correction?input.correctBrowserId:input.browserRerunId;
+    if(input.kind!=='browser' || input.reviewContinuation!==undefined || input.url!==undefined ||
+        correction && input.browserRerunId!==undefined || typeof id!=='string' || !id) {
+      throw new Error('请选择一条具名草稿的浏览器回执。');
+    }
+    this.assertNamedBrowserLink(thread,run,correction);
+    const source=run.verifications?.find(record=>record?.id===id && record.kind==='browser' && record.namedDraft===run.id &&
+      ['passed','failed','interrupted'].includes(record.state) && Number.isFinite(record.finishedAt));
+    if(!source) throw new Error('找不到本轮具名草稿的浏览器回执。');
+    const page=correction?input.page:source.page;
+    if(page!==undefined && typeof page!=='string') throw new Error('请选择草稿内的网页。');
+    const steps=checkedBrowserSteps(correction?input.steps:source.steps);
+    const draft=await this.engine.proposals.inspectNamed(run.id,thread.project);
+    const current=this.engine.resolve(input);
+    if(current.thread!==thread || current.run!==run || draft.directory!==run.namedDraft?.directory) {
+      throw new Error('具名草稿已发生变化，请刷新验证记录。');
+    }
+    this.assertNamedBrowserLink(thread,run,correction);
+    if(!actionableNamedBrowserReceipts(run,draft.version).includes(source) || correction && source.state==='passed') {
+      throw new Error(correction?'只能修正当前草稿版本中该计划最新的失败回执，请刷新验证记录。':
+        '只能重跑当前草稿版本中该计划最新的回执，请刷新验证记录。');
+    }
+    const browserLink={version:draft.version,receipt:correction?{correctsBrowserId:id}:{rerunsBrowserId:id}};
+    return this.begin(thread,run,{kind:'browser',page:page?.trim() || '',steps,namedDraft:run.id,browserLink},undefined,record=>{
+      if(record.draftVersion) invalidateNamedBrowserReview(run,browserReviewUpdate(record),correction);
+    });
+  }
   run(input) {
     const {thread,run}=this.engine.resolve(input);
+    if(input.correctBrowserId!==undefined || input.browserRerunId!==undefined) return this.runLinkedBrowser(input,{thread,run});
+    if(run.namedDraft) {
+      if(input.reviewContinuation || !run.namedDraft.directory || ['queued','running'].includes(run.state) ||
+          run.namedDraft.state==='adopted' || this.engine.commits.has(run.id)) {
+        throw new Error('请在当前步骤结束后验证仍待采纳的具名草稿。');
+      }
+      if(input.kind==='browser') {
+        if(input.url || input.page!==undefined && typeof input.page!=='string') throw new Error('请选择草稿内的网页。');
+        return this.begin(thread,run,{kind:'browser',page:input.page?.trim() || '',steps:checkedBrowserSteps(input.steps),namedDraft:run.id},
+          undefined,record=>invalidateNamedBrowserReview(run,browserReviewUpdate(record)));
+      }
+      if(input.kind!=='test' || input.scriptId!==run.namedDraft.scriptId) throw new Error('请选择草稿已绑定的项目测试。');
+      return this.begin(thread,run,{kind:'test',scriptId:input.scriptId,namedDraft:run.id});
+    }
     const project=projectTeamKey(thread.project);
     if(this.projectJobs(project).some(job=>job.automaticReview)) throw new Error('项目正在自动补测，请稍后验证。');
     if(this.projectJobs(project).some(job=>job.preReview)) throw new Error('项目正在执行审查前测试，请稍后验证。');
@@ -328,27 +521,116 @@ class ProjectVerification {
     }
     return at;
   }
+  canReusePreReviewStateNow(thread,run,existing,reviews) {
+    if(run.namedDraft || run.parallel || run.proposalId || run.workflow || run.reviewOnly) return false;
+    if(!existing || existing.kind!=='test' || !existing.workbenchTest || existing.state!=='passed' ||
+        existing.exitCode!==0 || !isRequiredTestId(existing.scriptId) || existing.scriptId!==run.autoReviewTest) return false;
+    if(!existing.preReview || existing.preReview.writeVersion!==reviewWriteVersion(run) ||
+        existing.preReview.lastWriteAt!==this.latestWrite(thread)) return false;
+    if(!Number.isFinite(existing.startedAt) || !Number.isFinite(existing.finishedAt) ||
+        existing.finishedAt<existing.startedAt || existing.startedAt<existing.preReview.lastWriteAt) return false;
+    const expectedWorkspace=existing.preReview.workspace;
+    if(typeof expectedWorkspace!=='string' || !/^[a-f0-9]{64}$/.test(expectedWorkspace)) return false;
+    const retried=reviews.filter(step=>isManualReviewRetry(step,existing,run));
+    if(!retried.length) return false;
+    for(const step of retried) {
+      if(!isProjectReviewStep(step) || !Number.isSafeInteger(step.attempt) || step.attempt<2) return false;
+      const sw=step.preReviewModelSwitch;
+      const ev=step.preReviewEvidenceReuse;
+      if(!sw && !ev) return false;
+      const currentProfile=requestedProfile(step);
+      const prior=step.attemptHistory?.find(item=>item.attempt===step.attempt-1);
+      if(!prior || prior.state!=='failed' || prior.preReviewVerificationId!==existing.id) return false;
+      const priorProfile=prior.requested || {provider:prior.provider,model:prior.model || '',effort:prior.effort || ''};
+      if(ev) {
+        if(ev.verificationId!==existing.id || ev.attempt!==step.attempt || ev.fromAttempt!==step.attempt-1) return false;
+        if(typeof ev.supplementId!=='string' || !ev.supplementId) return false;
+        const hasSupplement=run.supplements?.some(item=>item?.id===ev.supplementId && !item.withdrawnAt &&
+          (!item.mode || item.mode==='steps') && typeof item.text==='string' && item.text.trim());
+        if(!hasSupplement || prior.verdict!=='unverified') return false;
+        if(!sw && !sameProfile(priorProfile,currentProfile)) return false;
+      }
+      if(sw) {
+        if(sw.verificationId!==existing.id || sw.attempt!==step.attempt || sw.fromAttempt!==step.attempt-1) return false;
+        if(!sameProfile(sw.to,currentProfile) || sameProfile(sw.from,sw.to)) return false;
+        if(!ev && (prior.failure?.kind!=='model' || prior.failure?.sawReplyText ||
+            String(prior.output || '').trim() || prior.verdict)) return false;
+        if(!sameProfile(priorProfile,sw.from)) return false;
+      }
+    }
+    if(savedReviewFreshnessError(this.engine,thread,run,existing)) return false;
+    if(this.projectJobs(projectTeamKey(thread.project)).length) return false;
+    return true;
+  }
+  async canReusePreReviewOnModelSwitch(thread,run,existing,reviews,signal) {
+    if(!this.canReusePreReviewStateNow(thread,run,existing,reviews)) return false;
+    const expectedWorkspace=existing.preReview.workspace;
+    try {
+      let command;
+      if(typeof this.commands.root==='function' && typeof this.commands.entry==='function') {
+        const root=await this.commands.root(thread.project);
+        command=(await this.commands.entry(root,existing.scriptId,'tests'))?.command;
+      } else if(typeof this.commands.catalog==='function') {
+        const {tests}=await this.commands.catalog(thread.project);
+        command=tests?.find(item=>item.id===existing.scriptId)?.command;
+      }
+      if(!command || command!==existing.command) return false;
+    } catch {
+      return false;
+    }
+    signal?.throwIfAborted();
+    const currentWorkspace=await savedReviewWorkspaceKey(thread.project,signal);
+    signal?.throwIfAborted();
+    if(!currentWorkspace || currentWorkspace!==expectedWorkspace) return false;
+    return this.canReusePreReviewStateNow(thread,run,existing,reviews);
+  }
   async runPreReviewTest(thread,run,signal,targets,{reuseOnly=false}={}) {
-    const writeVersion=reviewWriteVersion(run),lastWriteAt=this.latestWrite(thread);
-    const existing=run.verifications?.findLast(record=>record?.scriptId===run.autoReviewTest &&
-      record.preReview?.writeVersion===writeVersion && record.preReview.lastWriteAt===lastWriteAt);
-    if(existing) {
-      const active=this.active.get(existing.id);
-      if(existing.state==='running') {
-        if(active) return active.job;
-      } else {
-        const reviews=Array.isArray(targets) && targets.length
-          ? targets.filter(isProjectReviewStep)
-          : (()=>{
-            const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
-            return queued?.length?queued:(run.steps?.filter(isProjectReviewStep) || []);
-          })();
+    const preReviewReviews=()=>{
+      if(Array.isArray(targets) && targets.length) return targets.filter(isProjectReviewStep);
+      const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
+      return queued?.length?queued:(run.steps?.filter(isProjectReviewStep) || []);
+    };
+    const lookup=()=>{
+      const writeVersion=reviewWriteVersion(run);
+      const lastWriteAt=run.namedDraft?Math.max(0,...run.steps.filter(step=>step.access==='write').map(step=>step.finishedAt || 0))
+        :this.latestWrite(thread);
+      const latest=run.verifications?.findLast(record=>record?.scriptId===run.autoReviewTest &&
+        record.preReview?.writeVersion===writeVersion && record.preReview.lastWriteAt===lastWriteAt);
+      const existing=latest?.reReview && preReviewReviews().some(step=>step.id!==latest.reviewContinuation?.stepId)
+        ?null:latest;
+      return {writeVersion,lastWriteAt,existing};
+    };
+    let {writeVersion,lastWriteAt,existing}=lookup();
+    const reviews=preReviewReviews();
+    const evidenceRetry=!reuseOnly && reviews.find(step=>step.preReviewEvidenceReuse?.attempt===step.attempt &&
+      step.preReviewEvidenceReuse?.verificationId);
+    if(evidenceRetry) {
+      const candidate=run.verifications?.find(record=>record?.id===evidenceRetry.preReviewEvidenceReuse.verificationId);
+      if(await this.canReusePreReviewOnModelSwitch(thread,run,candidate,reviews,signal) &&
+          run.verifications.includes(candidate) &&
+          this.canReusePreReviewStateNow(thread,run,candidate,preReviewReviews())) return candidate;
+      ({writeVersion,lastWriteAt}=lookup());
+    } else if(existing) {
+      const activeJob=this.active.get(existing.id)?.job;
+      if(activeJob) return activeJob;
+      if(existing.state!=='running') {
         if(reuseOnly || !reviews.some(step=>isManualReviewRetry(step,existing,run))) return existing;
+        const candidate=existing;
+        const canReuse=await this.canReusePreReviewOnModelSwitch(thread,run,candidate,reviews,signal);
+        ({writeVersion,lastWriteAt,existing}=lookup());
+        if(existing) {
+          const currentJob=this.active.get(existing.id)?.job;
+          if(currentJob) return currentJob;
+          const currentReviews=preReviewReviews();
+          if(existing===candidate && canReuse && this.canReusePreReviewStateNow(thread,run,existing,currentReviews)) return existing;
+          if(existing.state!=='running' && !currentReviews.some(step=>isManualReviewRetry(step,existing,run))) return existing;
+        }
       }
     }
     if(reuseOnly) return null;
     const inFlight=this.projectJobs(projectTeamKey(thread.project));
-    return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,preReview:{writeVersion,lastWriteAt}},signal,record=>{
+    return this.begin(thread,run,{kind:'test',scriptId:run.autoReviewTest,preReview:{writeVersion,lastWriteAt},
+      ...(run.namedDraft?{namedDraft:run.id,required:true}:{})},signal,record=>{
       if(record.state==='passed' && (!record.workbenchTest || record.exitCode!==0)) {
         Object.assign(record,{state:'failed',error:'未取得工作台测试进程退出码 0 的回执。'});
         if(!record.workbenchTest) delete record.exitCode;
@@ -357,7 +639,7 @@ class ProjectVerification {
   }
   async runRequired(thread,run,project,signal,{reuseOnly=false}={}) {
     if(!run.requiredTest) return null;
-    if(project!==thread.project || run.proposalId || run.parallel) throw new Error('必跑测试对应的项目或任务类型无效。');
+    if(project!==thread.project || run.proposalId || run.parallel || run.namedDraft) throw new Error('必跑测试对应的项目或任务类型无效。');
     const active=[...this.active.values()].find(job=>job.runId===run.id);
     if(active) await awaitExisting(active.job,signal);
     if(signal?.aborted) return null;
@@ -391,6 +673,7 @@ class ProjectVerification {
   }
   async recheckRequired(reference) {
     const {thread,run}=this.engine.resolve(reference);
+    if(run.namedDraft) return this.run({...reference,kind:'test',scriptId:run.requiredTest});
     if(!run.requiredTest || run.proposalId || run.parallel || !run.steps.length || run.steps.some(step=>step.state!=='completed') ||
       ['queued','running'].includes(run.state) || this.engine.active.has(run.id)) throw new Error('请等本轮职位完成后，再复测必跑测试。');
     if(reference.id && !run.verifications?.some(record=>record?.id===reference.id && record.required && record.scriptId===run.requiredTest)) {
@@ -408,11 +691,12 @@ class ProjectVerification {
       this.engine.pump();
     }
   }
-  begin(thread,run,spec,signal,onComplete,inFlight) {
+  begin(thread,run,{browserLink,...spec},signal,onComplete,inFlight) {
     if(this.closing) throw new Error('工作台正在关闭。');
+    this.engine.store?.assertProjectAvailable?.(thread.project);
     if(!inFlight && [...this.active.values()].some(job=>job.runId===run.id)) throw new Error('这轮任务正在验证。');
     const record={id:randomUUID(),state:'running',startedAt:Date.now(),...spec};
-    const step=spec.reviewContinuation && run.steps.find(item=>item.id===spec.reviewContinuation.stepId);
+    const step=!spec.reReview && spec.reviewContinuation && run.steps.find(item=>item.id===spec.reviewContinuation.stepId);
     const binding=spec.kind==='test' && step?.access==='read' && step.verdict==='unverified' &&
       spec.reviewContinuation.expectedAttempt===(step.attempt || 1) && Number.isFinite(step.finishedAt)
       ? {run,step,key:reviewProofKey(thread,run,step,record)}:null;
@@ -425,26 +709,105 @@ class ProjectVerification {
       this.active.delete(record.id);run.verifications.pop();throw error;
     }
     const effective=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
-    active.job=this.complete(thread,record,effective,onComplete,inFlight,binding).finally(()=>this.active.delete(record.id));
+    active.job=this.complete(thread,run,record,effective,onComplete,inFlight,binding,browserLink).finally(()=>this.active.delete(record.id));
     return active.job;
   }
-  async complete(thread,record,signal,onComplete,inFlight,binding) {
+  async complete(thread,run,record,signal,onComplete,inFlight,binding,browserLink) {
+    const tracksReviewStages=isReviewCombination(record);
+    const preReviewCombination=isPreReviewCombination(record);
+    let stoppedBy;
+    const noteInterruption=()=>{
+      stoppedBy=this.closing || this.engine.closing?'close':'cancelled';
+    };
     const checkFiles=binding?.step.role?.provider==='antigravity' &&
       this.engine.store.projectTeam(thread.project)?.antigravityQuotaFallback;
-    let workspaceBefore;
+    const checkPreReviewFiles=Boolean(record.preReview && !record.namedDraft && record.kind==='test' && isRequiredTestId(record.scriptId));
+    let workspaceBefore, namedProtection, testProtection, draftPreview;
+    const isLive=()=>!this.closing && !this.engine.closing && !signal.aborted &&
+      record.state==='running' && this.active.has(record.id);
     const onLog=log=>{
-      if(this.closing || this.engine.closing || signal.aborted || record.state!=='running' || !this.active.has(record.id)) return;
+      if(!isLive()) return;
       const firstOutput=!record.log;
       record.log=log;
       // The panel polls the live record. Only the new log entry point needs a workspace notification.
       if(firstOutput && record.preReview) this.engine.onChange?.(thread.id);
     };
+    const onReviewStage=tracksReviewStages?(id,event,value,total,breakdown)=>{
+      if(!isLive() || run.verifications.at(-1)!==record) return;
+      if(event==='start') {
+        const startedAt=value ?? Date.now();
+        if(startedAt<record.startedAt) return;
+        record.reviewStages??={receiptId:record.id,stages:{}};
+        if(record.reviewStages.stages[id]) return;
+        record.reviewStages.stages[id]={startedAt};
+      } else {
+        const stage=record.reviewStages?.stages[id];
+        if(!stage || stage.finishedAt!=null) return;
+        if(event==='end') {
+          const finishedAt=value ?? Date.now();
+          if(finishedAt<stage.startedAt) return;
+          stage.finishedAt=finishedAt;
+        } else if(event==='suites' && preReviewCombination && id==='windows-ui' && validSuiteProgress(value,total)) {
+          const completed=value;
+          const previous=stage.suites;
+          if(breakdown!==undefined && !validSuiteBreakdown(completed,breakdown)) return;
+          const hadBreakdown=validSuiteBreakdown(previous?.completed,previous);
+          if(previous && (total!==previous.total || completed<previous.completed ||
+              (completed===previous.completed && (!breakdown || hadBreakdown)) ||
+              (hadBreakdown && (!breakdown || breakdown.passed<previous.passed || breakdown.failed<previous.failed)))) return;
+          stage.suites={completed,total,...(breakdown?{passed:breakdown.passed,failed:breakdown.failed}:{})};
+          // Persist confirmed counts so recovery can use them without a final process result.
+          this.engine.save(thread,{archive:false});
+          return;
+        } else return;
+      }
+      // Keep observed stage boundaries available if the workbench exits before the final result.
+      this.engine.save(thread,{archive:false});
+      this.engine.onChange?.(thread.id);
+    }:undefined;
+    if(preReviewCombination) {
+      if(signal.aborted) noteInterruption();
+      else signal.addEventListener('abort',noteInterruption,{once:true});
+    }
     try {
       if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
-      if(checkFiles) workspaceBefore=await savedReviewWorkspaceKey(thread.project,signal);
-      signal.throwIfAborted();
-      const result=record.kind==='test'?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog}):await this.browser.run(record,signal);
-      const {image,url,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,...outcome}=result;
+      if(checkFiles || checkPreReviewFiles) workspaceBefore=await savedReviewWorkspaceKey(thread.project,signal);
+      if(!record.namedDraft || record.kind!=='browser') signal.throwIfAborted();
+      let result, verifyTestInputs;
+      if(record.namedDraft) {
+        const requestedPage=record.page;
+        if(record.kind==='browser') {
+          draftPreview=new ProjectPreview();
+          if(!browserLink) {
+            const draft=await this.engine.proposals.inspectNamed(record.namedDraft,thread.project);
+            record.draftVersion=draft.version;
+            // Keep the intended plan even if preparing or loading the test page fails.
+            if(!requestedPage) record.page=(await draftPreview.info(draft.directory)).defaultFile;
+          }
+          signal.throwIfAborted();
+        }
+        namedProtection=await this.engine.proposals.holdNamed(record.namedDraft,thread.project,signal);
+        const copy=await this.engine.proposals.namedTestCopy(record.namedDraft,thread.project);
+        if(browserLink && copy.version!==browserLink.version) {
+          throw new Error('草稿版本已变化，未执行原计划。请刷新验证记录。');
+        }
+        Object.assign(record,{draftVersion:copy.version,testDirectory:copy.cwd,protectedInputs:copy.manifest,
+          testVersion:copy.testVersion,testIdentity:copy.testIdentity,...browserLink?.receipt});
+        if(draftPreview) record.page=requestedPage || (await draftPreview.info(copy.cwd)).defaultFile;
+        this.engine.save(thread);
+        testProtection=await copy.hold(signal);
+        await copy.verify();
+        const effective=AbortSignal.any([signal,namedProtection.signal,testProtection.signal]);
+        if(record.kind==='browser') {
+          const opened=await draftPreview.open(copy.cwd,record.page);
+          Object.assign(record,{page:opened.file,url:opened.url});
+          result=await this.browser.run(record,effective);
+        } else result=await this.commands.runNamedTest(copy.cwd,record.scriptId,copy.tests,{signal:effective,onLog});
+        verifyTestInputs=copy.verify;
+      } else result=record.kind==='test'
+        ?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog,onReviewStage})
+        :await this.browser.run(record,signal);
+      const {image,url,stderrExcerpt,timedOut,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,reReview:_reReview,...outcome}=result;
       if(url) record.finalUrl=url;
       if(image?.length) {
         try {
@@ -455,11 +818,33 @@ class ProjectVerification {
         } catch(e) {record.evidenceError='截图未能保存。'+e.message;}
       }
       Object.assign(record,outcome);
-      if(record.kind==='test' && isTestProcessResult(result)) record.workbenchTest=true;
+      if(preReviewCombination && timedOut===true && record.state==='failed') record.reviewInterruption='timeout';
+      if(record.kind==='test' && isTestProcessResult(result)) {
+        record.workbenchTest=true;
+        if(stderrExcerpt) record.stderrExcerpt=stderrExcerpt;
+      }
+      namedProtection?.signal.throwIfAborted();
+      testProtection?.signal.throwIfAborted();
+      await verifyTestInputs?.();
     } catch(e) {Object.assign(record,{state:signal.aborted?'interrupted':'failed',
       error:signal.aborted && record.automaticReview?'自动补测已停止。':
         signal.aborted && record.preReview?'审查前测试已停止。':String(e.message || e).slice(0,1600)});}
+    finally {
+      if(preReviewCombination) signal.removeEventListener('abort',noteInterruption);
+      await Promise.all([draftPreview?.close(),testProtection?.close(),namedProtection?.close()]);
+    }
+    if(record.state==='interrupted' && stoppedBy==='cancelled') record.reviewInterruption='cancelled';
+    if(record.state==='interrupted' && stoppedBy==='close') record.error='工作台关闭，审查前测试已中断。';
+    const interruptionReason=reviewInterruptionReason(record);
+    if(interruptionReason) record.error=interruptionReason;
     record.finishedAt=record.finishedAt || Date.now();
+    if(!signal.aborted && checkPreReviewFiles && record.workbenchTest && record.state==='passed' && record.exitCode===0) {
+      const workspaceAfter=workspaceBefore?await savedReviewWorkspaceKey(thread.project,signal):null;
+      if(!signal.aborted && workspaceBefore && workspaceAfter && workspaceBefore===workspaceAfter) {
+        record.preReview.workspace=workspaceBefore;
+        record.preReview.fileScope=savedReviewFileScope;
+      }
+    }
     if(!signal.aborted && binding && record.workbenchTest && record.state==='passed' && record.exitCode===0 &&
         record.startedAt>=binding.step.finishedAt && record.finishedAt>binding.step.finishedAt &&
         binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
@@ -490,6 +875,16 @@ class ProjectVerification {
     if(createHash('sha256').update(data).digest('hex')!==item.imageSHA256) throw new Error('保存的截图已发生变化。');
     return 'data:image/jpeg;base64,'+data.toString('base64');
   }
+  record(reference) {
+    const id=typeof reference?.id==='string'?reference.id.trim():'';
+    if(!id || id.startsWith('index:')) throw new Error('找不到这条测试回执。');
+    const {run}=this.engine.resolve(reference);
+    const item=run.verifications?.find(entry=>entry && entry.id===id);
+    if(!item || item.kind!=='test' || item.workbenchTest!==true || item.legacy) {
+      throw new Error('找不到这条测试回执。');
+    }
+    return item;
+  }
   async close() {
     this.closing=true;
     const jobs=[...this.active.values()];
@@ -499,4 +894,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,savedReviewFreshnessError,claimedReviewKey};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,reReviewTarget,assertReReviewRole,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,savedReviewFreshnessError,claimedReviewKey};

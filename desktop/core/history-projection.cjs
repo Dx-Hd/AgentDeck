@@ -1,6 +1,7 @@
 'use strict';
 
 const {isDeepStrictEqual}=require('node:util');
+const {historyProjectKey}=require('./history-project-key.cjs');
 
 function summarize(thread) {
   const {id,title,project,createdAt,updatedAt,runs}=thread;
@@ -9,8 +10,9 @@ function summarize(thread) {
   if(first?.source?.kind==='automation') {
     firstRun.source={kind:'automation',id:first.source.id,name:first.source.name};
   }
-  return {id,title,project,createdAt,updatedAt,runCount:runs.length,
-    active:runs.some(run=>run.state==='running' || run.state==='queued'),firstRun};
+  return {id,title,project,searchProjectKey:historyProjectKey(project),createdAt,updatedAt,runCount:runs.length,
+    active:runs.some(run=>run.state==='running' || run.state==='queued'),firstRun,
+    latestRunState:runs.at(-1)?.state ?? null};
 }
 
 class HistoryProjection {

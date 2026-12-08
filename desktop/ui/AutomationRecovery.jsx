@@ -2,7 +2,7 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
 import {automationStateLabel,filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
-import {preReviewTestLabels,originalReviewLabels} from '../core/verification-results.cjs';
+import {automaticReviewLabels,preReviewTestLabels,originalReviewLabels} from '../core/verification-results.cjs';
 import './recovery.css';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -83,8 +83,7 @@ export function DeliveryRecordStatus({record,canRetry,threadId,runId,api,testId}
 
 export function AutomaticReviewStatus({review,onOpenLog,testId}) {
   if(!review) return null;
-  const labels={testing:'正在自动补测',resumed:'自动补测后已接回原审查',unverified:'自动补测后仍待验证'};
-  return <p data-testid={testId}>{labels[review.state]}
+  return <p data-testid={testId}>{automaticReviewLabels[review.state]}
     {review.recordId && review.state!=='testing' && <> · <button type="button" className="automation-link"
       data-testid={testId+'-log'} onClick={()=>onOpenLog(review.recordId)}>查看测试日志</button></>}
   </p>;
@@ -166,7 +165,7 @@ export function OverviewBack({onClick,reveal=false}) {
   </button>;
 }
 
-export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOnly=false,restore}) {
+export function AutomationOverview({report,rules=noEntries,api,onOpenTask,onOpenRule,attentionOnly=false,restore}) {
   const paged=Boolean(report?.truncated);
   const [query,setQuery]=useState(()=>{
     if(!restore) return {...readOverviewFilters(attentionOnly),offset:0,limit:pageSize};
@@ -230,8 +229,8 @@ export function AutomationOverview({report,api,onOpenTask,onOpenRule,attentionOn
   const loading=paged && !result;
   const counts=paged?(data?{...data.counts,all:Object.values(data.counts).reduce((sum,n)=>sum+n,0)}:{}):local.counts;
   const visible=paged?(data?.entries || noEntries):local.visible;
-  const pageProjects=reply?.range===range?reply.data.projects:noEntries;
-  const projects=useMemo(()=>paged?overviewProjects(pageProjects.map(project=>({project})),project):local.projects,[paged,pageProjects,local,project]);
+  const recordProjects=paged?(reply?.range===range?reply.data.projects:noEntries):local.projects;
+  const projects=useMemo(()=>overviewProjects([...rules,...recordProjects.map(project=>({project}))],project),[rules,recordProjects,project]);
   useEffect(()=>{
     if(!returnFocus.current) return;
     const tab=document.getElementById('automation-overview-tab');

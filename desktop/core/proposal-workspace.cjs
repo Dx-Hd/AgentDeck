@@ -6,6 +6,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { setTimeout: delay } = require('node:timers/promises');
 const { within, differences } = require('./workspace.cjs');
+const { holdNamedFiles } = require('./named-file-guard.cjs');
 
 const ignoreDirs = new Set(['node_modules','bower_components','vendor','coverage','venv','__pycache__','target','obj','tokens','keyring','keyrings','keystore']);
 const sourceTypes = /\.(?:html?|css|s[ac]ss|less|styl|[cm]?[jt]sx?|vue|svelte|astro|json5?|webmanifest|wasm|mdx?|txt|csv|xml|ya?ml|toml|svg|png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|[ot]tf|eot|mp[34]|webm|og[vga]|m4a|wav|vtt)$/i;
@@ -103,7 +104,8 @@ async function readRegular(root, rel) {
     }
     const last = await handle.stat({ bigint:true }), named = await inspect(root, rel);
     if (!named || identity(named) !== identity(first) || first.size !== last.size || first.mtimeNs !== last.mtimeNs || first.ctimeNs !== last.ctimeNs) throw new Error(`文件在读取时已变化：${rel}`);
-    return { hash:sha(bytes), bytes, mode:Number(first.mode & 0o777n), identity:identity(first) };
+    return { hash:sha(bytes), bytes, mode:Number(first.mode & 0o777n), identity:identity(first),
+      version:[String(first.mtimeNs),String(first.ctimeNs)], links:first.nlink };
   } finally { await handle.close(); }
 }
 
@@ -208,7 +210,7 @@ function containsCredentials(file,bytes,development=false) {
     Boolean(source && (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(source) || /(?:^|\n)\s*(?:export\s+)?(?:api_key|private_key|refresh_token|client_secret|access_token)\s*[:=]\s*["'][^$"'\s]{8,}/i.test(source)));
 }
 
-async function inventory(root, copyTo, blobs,development=false,protectedFiles) {
+async function inventory(root, copyTo, blobs,development=false,protectedFiles,strict,transaction) {
   const entries = new Map(), folded = new Set();
   let count = 0, size = 0;
   async function walk(relative, depth) {
@@ -218,32 +220,50 @@ async function inventory(root, copyTo, blobs,development=false,protectedFiles) {
     for await (const item of await fs.opendir(directory)) {
       const name = item.name;
       if (++count > maxEntries) throw new Error('项目超过 30000 个目录项，请选择更具体的网页项目。');
-      if (excluded(name,development) || !validPart(name) || excludedDir(name,development)) continue;
       const rel = relative ? relative+'/'+name : name;
-      if(compiledOutput(rel,development)) continue;
-      if (item.isSymbolicLink() || (!item.isDirectory() && !item.isFile())) {
-        if (!copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿含链接或特殊文件，请将其移出草稿后再试：${rel}`);
+      if(rel===transaction?.stage) continue;
+      const npmSettings=strict && rel==='.npmrc' && item.isFile();
+      if (!validPart(name) || (!npmSettings && excluded(name,development)) || excludedDir(name,development) || compiledOutput(rel,development)) {
+        if(strict) throw new Error(`具名草稿包含无法核对的路径：${rel}`);
         continue;
       }
-      if (!item.isDirectory() && !allowedFile(name,development)) continue;
+      if (item.isSymbolicLink() || (!item.isDirectory() && !item.isFile())) {
+        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿含链接或特殊文件，请将其移出草稿后再试：${rel}`);
+        continue;
+      }
+      if (!item.isDirectory() && !allowedFile(name,development) && !npmSettings) {
+        if(strict) throw new Error(`具名草稿包含无法核对的文件：${rel}`);
+        continue;
+      }
       const key = rel.normalize('NFC').toLowerCase();
       if (folded.has(key)) throw new Error(`项目文件名存在大小写或 Unicode 冲突：${rel}`);
       folded.add(key);
-      if (item.isDirectory()) { await walk(rel,depth+1); continue; }
+      if (item.isDirectory()) {
+        if(strict) strict.set(rel,{identity:identity(await inspect(root,rel))});
+        if(copyTo && strict) await fs.mkdir(path.join(copyTo,rel));
+        await walk(rel,depth+1);continue;
+      }
       const linkInfo=await inspect(root,rel);
-      if (linkInfo?.nlink>1n) {
-        if (!copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿包含硬链接，请换成独立文件：${rel}`);
+      const expectedLink=transaction?.installed.get(rel);
+      if (linkInfo?.nlink>1n && !expectedLink) {
+        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿包含硬链接，请换成独立文件：${rel}`);
         continue;
       }
       const data = await readRegular(root,rel);
       if (!data) throw new Error(`文件在复制时已变化：${rel}`);
+      if(strict && (expectedLink
+        ?data.links!==2n || data.identity!==expectedLink
+        :data.links!==1n || npmSettings && !/^loglevel=(?:silent|error|warn|notice|http|info|verbose|silly)\r?\n?$/u.test(data.bytes.toString('utf8')))) {
+        throw new Error(`具名草稿包含无法安全复制的文件：${rel}`);
+      }
       if (containsCredentials(rel,data.bytes,development)) {
-        if (!copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿文件含有凭据字段，已停止采纳：${rel}`);
+        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿文件含有凭据字段，已停止采纳：${rel}`);
         continue;
       }
       size += data.bytes.length;
       if (entries.size >= maxFiles || size > maxTotal) throw new Error('静态项目超过 8000 个受管文件或 256 MiB，请选择较小的网页项目。');
       entries.set(rel,data.hash);
+      if(strict) strict.set(rel,{hash:data.hash,identity:data.identity,version:data.version,mode:data.mode});
       if (blobs) await putText(blobs,rel,data,development);
       if (copyTo) {
         const target = path.join(copyTo,rel);
@@ -267,6 +287,55 @@ function delta(base, draft) {
     if (base.get(rel) !== draft.get(rel)) changed.push(rel);
   }
   return changed;
+}
+
+const namedKey=value=>value.normalize('NFC').toLowerCase();
+const scopedInventory=async (root,copyTo,blobs,transaction)=>{
+  const entries=new Map();
+  await inventory(root,copyTo,blobs,true,undefined,entries,transaction);
+  return new Map([...entries].sort(([left],[right])=>left<right?-1:left>right?1:0));
+};
+const entryVersion=(entries,name)=>JSON.stringify(entries.get(name) ?? null);
+const entryHashes=entries=>JSON.stringify([...entries].map(([file,data])=>[file,data.hash ?? null,data.mode ?? null]));
+const scopedVersion=entries=>sha(JSON.stringify([...entries]));
+
+function privateDraftEntries(entries) {
+  if(process.platform!=='win32') return entries;
+  // Windows sandbox metadata updates can advance ctime on the same draft
+  // file. Bind its path, bytes, identity, mode and mtime across sandbox turns.
+  return new Map([...entries].map(([file,data])=>[file,data.version
+    ?{...data,version:[data.version[0]]}:data]));
+}
+
+function matchesPrivateDraftVersion(entries,version) {
+  // Earlier receipts remain usable when their complete draft snapshot still matches.
+  return scopedVersion(privateDraftEntries(entries))===version ||
+    (process.platform==='win32' && scopedVersion(entries)===version);
+}
+
+function compareScope(before,after,allowed=[],installed=false) {
+  for(const name of new Set([...before.keys(),...after.keys()])) {
+    if(allowed.includes(name) && (installed || before.get(name)?.hash && after.get(name)?.hash &&
+        before.get(name).mode===after.get(name).mode)) continue;
+    if(entryVersion(before,name)!==entryVersion(after,name)) throw new Error(`文件路径、内容或身份发生变化：${name}`);
+  }
+}
+
+function resolveNamed(entries,ref) {
+  const key=namedKey(safeRelative(ref.path.replaceAll('\\','/')));
+  const file=[...entries.keys()].find(name=>namedKey(name)===key);
+  if(!file || !entries.get(file).hash) throw new Error(`无法确认具名文件：${ref.path}`);
+  return file;
+}
+
+function namedTest(scripts,scriptId) {
+  if(!scriptId?.startsWith('npm:')) throw new Error('具名草稿只支持项目清单中明确列出文件的 Node 测试。');
+  const name=scriptId.slice(4), command=scripts?.[name];
+  if(typeof command!=='string' || !/^node\s+--test(?:\s+(?:\.\/)?[\w.-]+(?:\/[\w.-]+)*\.(?:cjs|mjs|js))+\s*$/u.test(command)
+      || Object.hasOwn(scripts,'pre'+name) || Object.hasOwn(scripts,'post'+name)) {
+    throw new Error('具名草稿暂时只支持无 npm 前后置脚本的 node --test 文件清单。');
+  }
+  return command.trim().split(/\s+/).slice(2).map(file=>safeRelative(file.replace(/^\.\//u,'')));
 }
 
 function reviewKey(m,base,draft,files) {
@@ -406,7 +475,7 @@ async function ensureParents(loc,tx,rel) {
   }
 }
 
-async function preflight(loc,base,draft,paths,development=false) {
+async function preflight(loc,base,draft,paths,development=false,strict) {
   const ops=[];
   const blobs=await checkedFolder(loc.folder,'base-text',true);
   let archive;
@@ -416,6 +485,9 @@ async function preflight(loc,base,draft,paths,development=false) {
     try { [current,incoming]=await Promise.all([readRegular(loc.root,file),readRegular(loc.cwd,file)]); }
     catch (error) { throw new Error(`采纳冲突：${file}。${error.message}`); }
     if (digest(incoming)!==input) throw staleReview(`草稿仍在变化，请重新查看差异：${file}`);
+    const original=strict?.get(file);
+    if(strict && (!original || !current || current.hash!==original.hash || current.identity!==original.identity ||
+        current.mode!==original.mode || String(current.version)!==String(original.version) || current.links!==1n)) throw conflict(file);
     await putText(blobs,file,incoming,development);
     const before=digest(current);
     let target=incoming;
@@ -433,7 +505,7 @@ async function preflight(loc,base,draft,paths,development=false) {
       archive ||= await checkedFolder(loc.folder,'adoption-bytes',true);
       for (const version of versions) await putBlob(archive,version);
     }
-    ops.push({file,ancestor,input,before,after,skip,mode:current?.mode,archived});
+    ops.push({file,ancestor,input,before,after,skip,mode:current?.mode,archived,...(original?{original}:{})});
   }
   return ops;
 }
@@ -479,6 +551,8 @@ async function install(loc,tx) {
     if (tx.kind==='undo' && (digest(current)!==op.before || (current?.identity ?? null)!==op.beforeIdentity || current?.mode!==op.beforeMode)) {
       throw staleReview(`原项目已发生变化，请重新查看撤销预览：${op.file}`);
     }
+    if(op.original && (!current || current.identity!==op.original.identity || current.mode!==op.original.mode ||
+        String(current.version)!==String(op.original.version) || current.links!==1n)) throw conflict(op.file);
     if (digest(current)===op.after) continue;
     if (op.skip || digest(current)!==op.before) throw conflict(op.file);
     if (op.after!==null) await ensureParents(loc,tx,op.file);
@@ -486,7 +560,9 @@ async function install(loc,tx) {
       const moved=i+'.old';
       await fs.rename(dest,path.join(stage,moved));
       const backup=await readRegular(stage,moved);
-      if (digest(backup)!==op.before || (tx.kind==='undo' && backup?.identity!==op.beforeIdentity)) throw conflict(op.file);
+      if (digest(backup)!==op.before || (tx.kind==='undo' && backup?.identity!==op.beforeIdentity) ||
+          op.original && (backup.identity!==op.original.identity || backup.version[0]!==op.original.version[0] ||
+            backup.mode!==op.original.mode || backup.links!==1n)) throw conflict(op.file);
     }
     if (op.after!==null) {
       // link() fails if a third-party editor recreated the destination after
@@ -710,6 +786,176 @@ class ProposalWorkspaces {
   create(id,project,file) {return this.createWorkspace(id,project,file,false);}
   createDevelopment(id,project) {return this.createWorkspace(id,project,'',true);}
 
+  async createNamed(id,project,request,scriptId) {
+    const loc=await this.locate(id,project);
+    if(!samePath(project,loc.root) || await statAt(journalFor(loc))) throw new Error('项目目录不明确或有待恢复的采纳记录。');
+    return locked(loc.locks,'draft-'+loc.key,async()=>{
+      const result=(scope,original,draft)=>({directory:loc.cwd,request:scope.request,allowed:scope.allowed,
+        protectedFiles:scope.protectedFiles,scriptId:scope.scriptId,tests:scope.tests,
+        protected:scope.protectedFiles.map(file=>({file,...original.get(file),draftIdentity:draft.get(file).identity}))});
+      if(await statAt(loc.folder)) {
+        const {m,original}=await this.namedInputs(id,project);
+        if(m.named.scriptId!==scriptId || JSON.stringify(m.named.request)!==JSON.stringify(request)) throw new Error('具名草稿授权或测试清单已变化。');
+        return result(m.named,original,new Map(m.named.draft));
+      }
+      await checkRoot(loc);
+      const tmp=await fs.mkdtemp(path.join(loc.home,'building-'));
+      try {
+        const cwd=await checkedFolder(tmp,'project',true), blobs=await checkedFolder(tmp,'base-text',true);
+        const original=await scopedInventory(loc.root,cwd,blobs);
+        compareScope(original,await scopedInventory(loc.root));
+        await checkRoot(loc);
+        const draft=await scopedInventory(cwd);
+        if(entryHashes(original)!==entryHashes(draft)) throw new Error('无法建立一致的草稿基线。');
+        const allowed=request.allowed.map(ref=>resolveNamed(original,ref));
+        if(request.page) {
+          const pages=[...original].filter(([file,data])=>data.hash && /\.html?$/iu.test(file));
+          if(pages.length!==1) throw new Error('无法确认唯一示例页面，请明确指定文件。');
+          allowed.push(pages[0][0]);
+        }
+        const namedProtected=request.protected.map(ref=>resolveNamed(original,ref));
+        const manifest=await readRegular(cwd,'package.json');
+        if(!manifest) throw new Error('找不到可信的项目测试清单。');
+        const tests=namedTest(JSON.parse(manifest.bytes.toString('utf8').replace(/^\uFEFF/u,'')).scripts,scriptId)
+          .map(file=>resolveNamed(original,{path:file}));
+        const protectedFiles=[...new Set([...namedProtected,'package.json',...tests])];
+        if(allowed.some(file=>protectedFiles.includes(file) || file==='.npmrc')) throw new Error('授权文件与保护范围冲突。');
+        const baseline=[...draft].filter(([,data])=>data.hash)
+          .filter(([file])=>file!=='.npmrc').map(([file,data])=>[file,data.hash]);
+        const scope={request,allowed:[...new Set(allowed)],protectedFiles,scriptId,tests};
+        await writeJSON(path.join(tmp,'manifest.json'),{version:1,id,root:loc.root,identity:loc.identity,file:'',
+          scope:'development',draftIdentity:identity(await statAt(cwd)),baseline,last:null,
+          named:{...scope,original:[...original],draft:[...draft]}});
+        await fs.rename(tmp,loc.folder);
+        return result(scope,original,draft);
+      } finally {await fs.rm(tmp,{recursive:true,force:true});}
+    });
+  }
+
+  async namedInputs(id,project) {
+    const loc=await this.locate(id,project,false), m=await this.metadata(loc);
+    if(!m.named) throw new Error('缺少具名草稿范围。');
+    const original=new Map(m.named.original), baseline=new Map(m.named.draft);
+    await checkRoot(loc);
+    compareScope(original,await scopedInventory(loc.root));
+    const draft=await scopedInventory(loc.cwd);
+    const comparableDraft=privateDraftEntries(draft);
+    compareScope(privateDraftEntries(baseline),comparableDraft,m.named.allowed);
+    await this.metadata(loc);
+    await checkRoot(loc);
+    const files=m.named.allowed.filter(file=>draft.get(file).hash!==baseline.get(file).hash);
+    const version=scopedVersion(comparableDraft);
+    return {loc,m,original,draft,files,version};
+  }
+
+  async inspectNamed(id,project) {
+    const {loc,m,draft,files,version}=await this.namedInputs(id,project);
+    const before=new Map(),after=new Map();
+    for(const file of files) {
+      const old=await blobAt(loc,new Map(m.baseline).get(file));
+      const next=await readRegular(loc.cwd,file);
+      if(asText(file,old || Buffer.alloc(0),true)===null || !old || next?.hash!==draft.get(file).hash ||
+          asText(file,next.bytes,true)===null) throw new Error(`无法核对授权文件的文本差异：${file}`);
+      before.set(file,old.toString('utf8'));after.set(file,next.bytes.toString('utf8'));
+    }
+    return {directory:loc.cwd,files,version,diff:differences({files:before,complete:true},{files:after,complete:true}).diff};
+  }
+
+  async holdNamed(id,project,signal) {
+    const {loc,m}=await this.namedInputs(id,project);
+    const held=await holdNamedFiles(m.named.protectedFiles.map(file=>path.join(loc.root,file)),signal);
+    try {
+      await this.namedInputs(id,project);
+      held.signal.throwIfAborted();signal?.throwIfAborted();
+      return held;
+    } catch(error) {
+      await held.close();throw error;
+    }
+  }
+
+  async namedTestCopy(id,project) {
+    const {loc,m,original,draft,files,version}=await this.namedInputs(id,project);
+    if(!files.length) throw new Error('草稿没有可送测的授权改动。');
+    const cwd=await fs.mkdtemp(path.join(loc.folder,'test-'));
+    await scopedInventory(loc.root,cwd);
+    if(entryHashes(original)!==entryHashes(await scopedInventory(cwd))) throw new Error('送测副本与可信项目基线不一致。');
+    for(const file of files) {
+      const input=await readRegular(loc.cwd,file);
+      if(!input || input.hash!==draft.get(file).hash || input.links!==1n) throw new Error(`授权草稿文件仍在变化：${file}`);
+      await fs.writeFile(path.join(cwd,file),input.bytes);
+    }
+    const tested=await scopedInventory(cwd);
+    if(entryHashes(draft)!==entryHashes(tested) || (await this.namedInputs(id,project)).version!==version) {
+      throw new Error('送测副本与草稿版本不一致。');
+    }
+    const manifest=m.named.protectedFiles.map(file=>({file,...tested.get(file)}));
+    const testVersion=scopedVersion(tested), testIdentity=identity(await statAt(cwd));
+    return {cwd,tests:m.named.tests,version,manifest,testVersion,testIdentity,
+      hold:signal=>holdNamedFiles([...tested].filter(([,entry])=>entry.hash).map(([file])=>path.join(cwd,file)),signal),
+      verify:async()=>{
+      await this.verifyNamedTest(id,project,{testDirectory:cwd,testVersion,testIdentity});
+      if((await this.namedInputs(id,project)).version!==version) throw new Error('测试期间草稿内容发生变化。');
+    }};
+  }
+
+  async verifyNamedTest(id,project,receipt) {
+    const loc=await this.locate(id,project,false);
+    const name=path.basename(receipt.testDirectory || '');
+    if(!/^test-[A-Za-z0-9]+$/u.test(name)) throw new Error('送测路径无效。');
+    const cwd=await checkedFolder(loc.folder,name);
+    if(cwd!==receipt.testDirectory || identity(await statAt(cwd))!==receipt.testIdentity ||
+        scopedVersion(await scopedInventory(cwd))!==receipt.testVersion) throw new Error('送测副本的路径、身份或内容已变化。');
+  }
+
+  async acceptNamed(id,project,version,receipt) {
+    const loc=await this.locate(id,project,false);
+    return locked(loc.locks,'project-'+projectKey(loc.root),async()=>{
+      await this.reconcile(loc);
+      return locked(loc.locks,'draft-'+loc.key,async()=>{
+        const m=await this.metadata(loc);
+        if(m.named && version===m.last?.reviewKey) return m.last.paths;
+        const inputs=await this.namedInputs(id,project);
+        if(!inputs.files.length || receipt.draftVersion!==version || !matchesPrivateDraftVersion(inputs.draft,version)) {
+          throw staleReview('草稿与已审查的版本不一致。');
+        }
+        await this.verifyNamedTest(id,project,receipt);
+        const {original,draft,files}=inputs;
+        const ops=await preflight(loc,new Map(m.baseline),new Map(files.map(file=>[file,draft.get(file).hash])),files,true,original);
+        const tx={version:1,uuid:randomUUID(),id,project:loc.identity,reviewKey:version,phase:'preparing',ops,dirs:[]};
+        const stage=path.basename(stageFor(loc,tx));
+        const checkDraft=async()=>{
+          await this.metadata(loc);
+          if(!matchesPrivateDraftVersion(await scopedInventory(loc.cwd),version)) throw staleReview('采纳过程中草稿发生变化。');
+          await this.verifyNamedTest(id,project,receipt);
+        };
+        const held=await this.holdNamed(id,project);
+        const unchanged=async()=>{
+          held.signal.throwIfAborted();
+          await checkDraft();
+          held.signal.throwIfAborted();
+        };
+        try {return await this.transact(loc,m,tx,{
+          beforeInstall:async()=>{
+            await unchanged();
+            compareScope(original,await scopedInventory(loc.root,null,null,{stage,installed:new Map()}));
+          },
+          verify:async()=>{
+            await unchanged();
+            const staged=await verifyStage(loc,tx);
+            const installed=new Map();
+            for(const [i,op] of ops.entries()) installed.set(op.file,(await readRegular(staged,i+'.new')).identity);
+            const current=await scopedInventory(loc.root,null,null,{stage,installed});
+            compareScope(original,current,files,true);
+            for(const op of ops) if(current.get(op.file)?.hash!==op.after ||
+                current.get(op.file)?.mode!==draft.get(op.file).mode) throw conflict(op.file);
+            await checkRoot(loc);
+            held.signal.throwIfAborted();
+          },
+        });} finally {await held.close();}
+      });
+    });
+  }
+
   async createWorkspace(id, project, file,development) {
     const loc=await this.locate(id,project);
     let rel='';
@@ -831,12 +1077,13 @@ class ProposalWorkspaces {
     if (await statAt(journalFor(loc))) await locked(loc.locks,'project-'+projectKey(loc.root),()=>this.reconcile(loc));
   }
 
-  async transact(loc,m,tx,{payload,verify}={}) {
+  async transact(loc,m,tx,{payload,verify,beforeInstall}={}) {
     await writeJSON(journalFor(loc),tx);
     try {
       let written=[];
       if (tx.ops.some(op=>!op.skip)) {
         await stagePayloads(loc,tx,payload);
+        await beforeInstall?.();
         written=await install(loc,tx);
       }
       if (tx.kind==='undo') tx.at=Date.now();
@@ -862,6 +1109,7 @@ class ProposalWorkspaces {
       await this.reconcile(loc);
       return locked(loc.locks,'draft-'+loc.key,async()=>{
         const m=await this.metadata(loc);
+        if(m.named) throw new Error('具名草稿必须使用已送测和只读审查的版本采纳。');
         if (expectedReviewKey && expectedReviewKey===m.last?.reviewKey) return m.last.paths;
         const previous=expectedReviewKey && m.acceptedReviews?.find(([key])=>key===expectedReviewKey);
         if (previous) return previous[1];

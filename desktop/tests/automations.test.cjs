@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {Store} = require('../core/store.cjs');
 const {Automations} = require('../core/automations.cjs');
+const {saveAutomationOverviewSummary} = require('../core/automation-overview-summary.cjs');
 
 const project=fs.realpathSync(path.join(__dirname,'../sample'));
 const morning=+new Date(2026,11,2,8,0);
@@ -120,8 +121,70 @@ test('legacy quota skips preserve the saved generic reason in rule history and o
   const entry={occurrence:'manual:legacy',at:morning,trigger:'manual',state:'skipped',error,threadId:'',runId:''};
   store.set(prefs,[{...rules.get(rule.id),history:[entry]}]);
   assert.deepEqual(rules.snapshot().rules[0].history,[entry]);
-  assert.equal(rules.readOverview({category:'skipped'}).entries[0].error,error);
+  const before=rules.readOverview({project,category:'skipped'}).entries;
+  assert.equal(before[0].error,error);
+  const otherProject=path.dirname(project);
+  await rules.save({...rule,project:otherProject});
+  assert.deepEqual(rules.get(rule.id).history,[{...entry,project}]);
+  assert.deepEqual(rules.readOverview({project,category:'skipped'}).entries,before);
+  assert.equal(rules.readOverview({project:otherProject}).total,0);
   assert.equal(calls.length,0);
+});
+
+test('unlinked occurrences keep their project after editing the rule, reopening and exporting',async t=>{
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'agentdeck-automation-project-')));
+  const dbFile=path.join(root,'workspace.sqlite');
+  let store=new Store(dbFile);
+  t.after(()=>{
+    store?.close();
+    fs.rmSync(root,{recursive:true,force:true});
+  });
+  let remaining=15,preparationFailed=false;
+  const options={readCodexQuota:()=>quota(remaining),resolveCommand:()=>{
+    if (preparationFailed) throw new Error('项目甲派发准备失败');
+    return {text:task.text};
+  }};
+  const before=memory(t,{...options,store});
+  const rule=await before.rules.save({...task,command:{pluginId:'check',commandId:'read'},codexReservePercent:60});
+  assert.equal(await before.rules.run(rule.id),null);
+  before.clock.at+=minute;
+  preparationFailed=true;
+  await assert.rejects(before.rules.run(rule.id),/项目甲派发准备失败/);
+  preparationFailed=false;
+  const original=before.rules.readOverview({project});
+  assert.equal(original.counts.skipped,1);
+  assert.equal(original.counts.attention,1);
+  assert.equal(before.calls.length,0);
+  await before.rules.save({...rule,project:root});
+  store.close();
+  store=null;
+  store=new Store(dbFile);
+  const after=memory(t,{...options,store});
+  after.clock.at=before.clock.at;
+  assert.deepEqual(after.rules.readOverview({project}).entries,original.entries);
+  assert.equal(after.rules.readOverview({project:root}).total,0);
+
+  remaining=25;
+  after.clock.at+=minute;
+  assert.equal(await after.rules.run(rule.id),null);
+  assert.equal(after.calls.length,0);
+  const other=after.rules.readOverview({project:root});
+  assert.equal(other.total,1);
+  assert.equal(other.counts.skipped,1);
+  for (const [folder,filename,count,reasons,excluded] of [
+    [project,'original.md',2,['剩余额度 15%','项目甲派发准备失败'],['剩余额度 25%']],
+    [root,'new.md',1,['剩余额度 25%'],['剩余额度 15%','项目甲派发准备失败']],
+  ]) {
+    const filePath=path.join(root,filename);
+    assert.equal(await saveAutomationOverviewSummary(store,after.rules,{range:'week',project:folder,category:'all'},()=>({filePath})),true);
+    const markdown=fs.readFileSync(filePath,'utf8').replaceAll('\\%','%');
+    assert.ok(markdown.includes(`匹配记录 · ${count} 条`));
+    for (const reason of reasons) assert.ok(markdown.includes(reason),reason);
+    for (const reason of excluded) assert.ok(!markdown.includes(reason),reason);
+  }
+  after.rules.remove(rule.id);
+  assert.deepEqual(after.rules.readOverview({project}).entries.map(row=>({...row,ruleAvailable:true})),original.entries);
+  assert.equal(after.rules.readOverview({project:root}).total,1);
 });
 
 test('preparation precedes a fresh quota read, and a receipt during preparation bypasses it',async t=>{

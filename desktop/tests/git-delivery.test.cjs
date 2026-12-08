@@ -236,3 +236,56 @@ test('engine delivery reports real task bytes and verification, then reopens its
     finally {restarted.close();}
   } finally {await engine.stop();store.close();}
 });
+
+test('unrelated verification passes cannot unlock a Git preview or submit a previously reviewed diff',async t=>{
+  const {project,delivery}=await fixture(t,{'search.js':'old\n','unselected.txt':'original\n'});
+  await fs.writeFile(path.join(project,'search.js'),'new\n');
+  await fs.writeFile(path.join(project,'unselected.txt'),'also changed\n');
+  const store=new Store(path.join(path.dirname(project),'workspace.sqlite'));
+  const engine=new Engine(store,{});
+  engine.gitDelivery=delivery;
+  try {
+    const thread=await engine.prepareThread('','Git 交付验证',undefined,project);
+    const run={id:'git-verification',state:'completed',steps:[
+      {id:'write',roleId:'developer',access:'write',state:'completed',finishedAt:1},
+      {id:'review',roleId:'reviewer',kind:'review',access:'read',state:'completed',verdict:'pass'},
+    ],taskChanges:[change('search.js','old\n','new\n'),change('unselected.txt','original\n','also changed\n')],verifications:[]};
+    thread.runs.push(run);
+    store.save(thread);
+    const options={threadId:thread.id,runId:run.id,files:['search.js']};
+    const record=fields=>{
+      const sequence=run.verifications.length+1;
+      run.verifications.push({id:'check-'+sequence,startedAt:sequence*2,finishedAt:sequence*2+1,...fields});
+    };
+    const url='http://localhost:8000/search.html';
+    const steps=[{action:'fill',selector:'#query',value:'sample'},{action:'assertText',selector:'#results',value:'No results'}];
+    const searchCheck=state=>record({kind:'browser',url,steps,state,results:[{state:'passed'},{state}]});
+    const failure=/search\.html · 步骤 2 #results.*失败/;
+
+    searchCheck('failed');
+    record({kind:'test',scriptId:'npm:test',command:'npm test',state:'passed',exitCode:0});
+    const blocked=await engine.gitDeliveryPreview(options);
+    assert.equal(blocked.state,'blocked');
+    assert.match(blocked.reason,failure);
+    assert.equal(blocked.reviewKey,undefined);
+
+    searchCheck('passed');
+    const preview=await engine.gitDeliveryPreview(options);
+    assert.equal(preview.state,'ready',preview.reason);
+    searchCheck('failed');
+    record({kind:'browser',url:'http://localhost:8000/other.html',steps,state:'passed'});
+    const submit={...options,reviewKey:preview.reviewKey,message:'交付搜索改动'};
+    await assert.rejects(engine.gitDeliveryAction('commit',submit),failure);
+    assert.equal(run.gitDelivery,undefined);
+    assert.equal(await git(project,'for-each-ref','--format=%(refname)','refs/heads/'+preview.branch),'');
+
+    searchCheck('passed');
+    const refreshed=await engine.gitDeliveryPreview(options);
+    assert.equal(refreshed.state,'ready',refreshed.reason);
+    assert.match(refreshed.diff,/-old\n\+new/);
+    assert.doesNotMatch(refreshed.diff,/unselected\.txt/);
+    const receipt=await engine.gitDeliveryAction('commit',{...submit,reviewKey:refreshed.reviewKey});
+    assert.equal((await git(project,'diff-tree','--no-commit-id','--name-only','-r',receipt.commit)).trim(),'search.js');
+    assert.equal(await fs.readFile(path.join(project,'unselected.txt'),'utf8'),'also changed\n');
+  } finally {await engine.stop();store.close();}
+});

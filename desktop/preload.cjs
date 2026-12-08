@@ -31,20 +31,21 @@ if (process.isMainFrame) {
   ipcRenderer.on('deck:workspace',(_event,frame)=>updateAppearance(frame?.globals?.appearance));
   ipcRenderer.on('deck:snapshot',(_event,state)=>updateAppearance(state?.appearance));
 }
-for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','visualDiff','visualDiscard','cancel','retry',
-  'chooseDirectory','taskBoard','saveProjectTeam','projectTeamVerification','projectTeamDraft','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
+for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','acceptNamedDraft','visualDiff','visualDiscard','cancel','retry',
+  'chooseDirectory','switchProject','pinProject','removeProject','taskBoard','saveProjectTeam','projectTeamVerification','projectTeamDraft','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
   'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','transferRunStep','recheckRequiredTest',
   'reviewDiff','gitDeliveryPreview','gitDeliveryCommit','gitDeliveryPush','gitDeliveryPullRequest','gitDeliveryStatus','gitDeliveryFailure','gitDeliveryRepair','gitDeliveryOpenArtifact',
   'copyDelivery','saveDeliveryRecord','openAutomationDeliveryRecord','retryAutomationDeliveryRecord',
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow',
-  'automationOverview','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits',
-  'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage','verificationContinueReview',
+  'automationOverview','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus',
+  'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verificationCancel','verificationImage','verificationRecord','verificationContinueReview','verificationReReview',
   'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
   'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',
   'previewPlugin','installPlugin','togglePlugin','removePlugin','resolvePluginCommand','exportPluginExample',
   'previewProvider','previewBundledProvider','installProvider','removeProvider','exportProviderExample']){
   api[method]=(...args)=>ipcRenderer.invoke('deck:'+method,...args);
 }
+api.taskBoardDelivery=(threadId,runId)=>ipcRenderer.invoke('deck:taskBoardDelivery',threadId,runId);
 api.subscribeWorkspace=callback=>{
   if(typeof callback!=='function') return ()=>{};
   const listener=(_event,frame)=>callback(frame);

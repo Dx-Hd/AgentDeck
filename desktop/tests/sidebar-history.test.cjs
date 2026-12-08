@@ -55,3 +55,105 @@ test('search reaches older runs by historic name, project, time and failure stat
   assert.equal(time.full, '2026-12-02 09:01:12');
   assert.equal(historyTime(at(1), new Date(2027, 0, 1)).short, '2026-12-02 09:01:12');
 });
+
+test('sidebar search matches the first automation state and only the latest followup state', async () => {
+  const {filterProjectGroups, historyBlocks} = await historyApi;
+  const {HistoryProjection} = require('../core/history-projection.cjs');
+  const projection = new HistoryProjection({threads:new Map()});
+  const thread = {...run('daily', 1, 'daily'), title:'数据核对'};
+  thread.runs[0].source.name = '日报核对';
+  thread.runs.push({state:'failed'});
+  const stateName = state => ({completed:'已完成', failed:'失败', interrupted:'已中断'}[state]);
+  const search = (entry, query) => {
+    const group = {name:'示例商城', path:thread.project, history:historyBlocks([entry])};
+    return filterProjectGroups([group], query, stateName).flatMap(match => match.history.flatMap(block => ids(block.items)));
+  };
+
+  for (const entry of [thread, projection.remember(thread)]) {
+    assert.deepEqual(search(entry, '日报 失败'), ['daily']);
+    assert.deepEqual(search(entry, '日报 已完成'), ['daily']);
+    assert.deepEqual(search(entry, '日报 09:01 失败'), ['daily']);
+  }
+  thread.runs.push({state:'interrupted'});
+  for (const entry of [thread, projection.remember(thread)]) {
+    assert.deepEqual(search(entry, '日报 已中断'), ['daily']);
+    assert.deepEqual(search(entry, '日报 失败'), []);
+    assert.deepEqual(search(entry, '日报 已完成'), ['daily']);
+  }
+});
+
+test('sidebar project search returns the same project before and after its first conversation', async () => {
+  const {filterProjectGroups} = await historyApi;
+  const {projectGroups} = await import('../ui/project-groups.mjs');
+  const portal = 'D:\\Atlas\\Portal';
+  const otherPortal = 'D:\\Other\\Portal';
+  const thread = {id:'portal-task', title:'上线清单', project:portal};
+  const search = (groups, query) => filterProjectGroups(groups, query, state => state);
+  const paths = groups => groups.map(group => group.path);
+  const emptyProjects = projectGroups([], otherPortal, [portal, otherPortal]);
+  const projectsWithHistory = projectGroups([thread], otherPortal, [portal, otherPortal]);
+
+  for (const groups of [emptyProjects, projectsWithHistory]) {
+    for (const query of ['atlas portal', 'PORTAL   ATLAS', portal, 'D:/Atlas/Portal', 'D:/Atlas\\Portal']) {
+      assert.deepEqual(paths(search(groups, query)), [portal], query);
+    }
+    assert.deepEqual(paths(search(groups, 'Portal')), [portal, otherPortal]);
+    assert.deepEqual(search(groups, 'atlas missing'), []);
+  }
+  assert.deepEqual(search(emptyProjects, thread.title), []);
+  const titleResults = search(projectsWithHistory, thread.title);
+  assert.deepEqual(paths(titleResults), [portal]);
+  assert.deepEqual(titleResults[0].history.flatMap(block => ids(block.items)), [thread.id]);
+});
+
+test('sidebar search matches a quoted Windows project path exactly before and after its first conversation', async () => {
+  const {filterProjectGroups} = await historyApi;
+  const {projectGroups} = await import('../ui/project-groups.mjs');
+  const portal = 'D:\\Work Space\\Portal';
+  const archive = 'D:\\Archive\\Portal';
+  const oldPortal = 'D:\\Work Space\\Portal-old';
+  const thread = {id:'work-portal-task', title:'部署确认清单', project:portal};
+  const search = (groups, query) => filterProjectGroups(groups, query, state => state);
+
+  for (const threads of [[], [thread]]) {
+    const groups = projectGroups(threads, archive, [portal, archive]);
+    assert.deepEqual(search(groups, 'Portal').map(group => group.path), [portal, archive]);
+    for (const query of [portal, 'd:/work space/portal', 'Work Portal']) {
+      assert.deepEqual(search(groups, query).map(group => group.path), [portal], query);
+    }
+
+    const withOldPortal = projectGroups(threads, archive, [portal, archive, oldPortal]);
+    const target = withOldPortal.find(group => group.path === portal);
+    for (const query of [`"${portal}"`, '"d:/work space/portal"']) {
+      const matches = search(withOldPortal, query);
+      assert.equal(matches.length, 1, query);
+      assert.equal(matches[0], target, query);
+    }
+    assert.deepEqual(search(withOldPortal, '"d:/work space/porta"'), []);
+  }
+});
+
+test('sidebar search distinguishes project matches from history matches in each project', async () => {
+  const {filterProjectGroups, historyBlocks} = await historyApi;
+  const latest = run('latest', 25);
+  const older = {...run('older', 1, 'nightly', 'failed'), title:'旧任务独有标题'};
+  const history = historyBlocks([latest, older]);
+  const portal = {name:'Portal', path:'D:/Atlas/Portal', history};
+  const admin = {name:'Admin', path:'D:/Atlas/Admin', history:historyBlocks([{...latest, title:'Portal'}])};
+  const search = query => filterProjectGroups([portal, admin], query, state => state === 'failed' ? '失败' : '已完成');
+
+  for (const query of ['Portal', 'atlas portal']) {
+    const [projectMatch, historyMatch] = search(query);
+    assert.equal(projectMatch, portal);
+    assert.equal(historyMatch.path, admin.path);
+    assert.equal(historyMatch.historyFiltered, true);
+  }
+  for (const query of ['Portal 旧任务独有标题', 'Atlas\\Portal 旧任务独有标题', 'Portal 失败', 'Portal 09:01']) {
+    const [match] = search(query);
+    assert.equal(match.historyFiltered, true);
+    assert.deepEqual(ids(match.history[0].items), ['older']);
+  }
+  const [ruleMatch] = search('Portal 夜间检查');
+  assert.equal(ruleMatch.historyFiltered, true);
+  assert.deepEqual(ids(ruleMatch.history[0].items), ['latest', 'older']);
+});

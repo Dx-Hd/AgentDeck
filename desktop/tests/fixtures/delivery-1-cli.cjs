@@ -5,11 +5,26 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
+const {setTimeout:delay}=require('node:timers/promises');
 const protocol='agentdeck-cli-v1';
 const id='receipt-fixture';
 const model='receipt-local';
 
-function run(request) {
+async function waitForStageGate(cfg,scenario,stage,invocation) {
+  const gates=Array.isArray(cfg.stageGates)?cfg.stageGates:[];
+  const gate=gates.find(item=>item && item.scenario===scenario &&
+    (!item.stage || item.stage===stage) && (!item.invocation || item.invocation===invocation));
+  if(!gate || !gate.file) return;
+  const gatePath=path.isAbsolute(gate.file)?gate.file:path.join(__dirname,gate.file);
+  const timeoutMs=Number.isFinite(cfg.gateTimeoutMs)?cfg.gateTimeoutMs:20000;
+  const deadline=Date.now()+timeoutMs;
+  while(fs.existsSync(gatePath)) {
+    if(Date.now()>=deadline) throw Error(`Stage gate timeout (${scenario}/${stage}#${invocation}): ${gate.file}`);
+    await delay(20);
+  }
+}
+
+async function run(request) {
   if(request.protocol!==protocol) throw Error('Unexpected CLI protocol');
   const cfg=JSON.parse(fs.readFileSync(path.join(__dirname,'case.json'),'utf8'));
   if(request.method==='describe') return {id,access:['read','write'],defaultModel:model,models:[
@@ -87,13 +102,16 @@ function run(request) {
     }
   }
   if(!text) throw Error('Unexpected role '+role+' in '+scenario);
+  await waitForStageGate(cfg,scenario,stage,invocation);
   const replyHash=crypto.createHash('sha256').update(text).digest('hex');
   fs.appendFileSync(journal,JSON.stringify({scenario,role,stage,invocation,access:p.access,files,replyHash,at:new Date().toISOString()})+'\n');
   return {text,model:p.model,access:p.access,files};
 }
-try {
-  const result=run(JSON.parse(fs.readFileSync(0,'utf8')));
-  process.stdout.write(JSON.stringify({protocol,ok:true,result})+'\n');
-} catch(error) {
-  process.stdout.write(JSON.stringify({protocol,ok:false,error:String(error.message)})+'\n');
-}
+(async()=>{
+  try {
+    const result=await run(JSON.parse(fs.readFileSync(0,'utf8')));
+    process.stdout.write(JSON.stringify({protocol,ok:true,result})+'\n');
+  } catch(error) {
+    process.stdout.write(JSON.stringify({protocol,ok:false,error:String(error.message)})+'\n');
+  }
+})();

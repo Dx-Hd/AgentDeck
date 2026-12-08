@@ -111,6 +111,29 @@ function installHistoryRevisions(db) {
   }
 }
 
+function clearRemovedCommitBackups(run) {
+  if (process.platform!=='win32') return false;
+  let changed=false;
+  for (const step of run.steps) {
+    for (const attempt of [step,...(step.attemptHistory || [])]) {
+      for (const receipt of attempt.unverifiedFileChanges || []) {
+        const recoveryPath=receipt?.recoveryPath;
+        if (receipt?.committed!==true || receipt.recoveryPending!==true || typeof recoveryPath!=='string' ||
+            !/^[a-z]:\\/i.test(recoveryPath) ||
+            !/^\.agentdeck-acp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(path.basename(recoveryPath))) continue;
+        try { fs.lstatSync(recoveryPath); }
+        catch(error) {
+          if (!['ENOENT','ENOTDIR'].includes(error.code)) continue;
+          delete receipt.recoveryPath;
+          delete receipt.recoveryPending;
+          changed=true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 // The sidebar can detect also the import and recovery paths that write to
 // this Map directly. SQLite changes to settings or indexes do not affect it.
 class ThreadRecords extends Map {
@@ -148,6 +171,7 @@ class Store {
     for (const thread of this.threads.values()) {
       let changed = recoverCompactions(thread);
       for (const run of thread.runs) {
+        if (clearRemovedCommitBackups(run)) changed = true;
         if (!['running', 'queued'].includes(run.state)) continue;
         delete run.waitingForProject;
         run.state = 'interrupted';
@@ -188,6 +212,43 @@ class Store {
   set(key, value) {
     this.putSetting.run(key, JSON.stringify(value));
     this.settings.set(key, value);
+  }
+  setMany(entries) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [key,value] of entries) this.putSetting.run(key,JSON.stringify(value));
+      this.db.exec('COMMIT');
+    } catch(error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+    for (const [key,value] of entries) this.settings.set(key,value);
+  }
+  get removedProjects() { return this.settings.get('removedProjectsV1') || []; }
+  get pinnedProjects() {
+    const saved=this.settings.get('pinnedProjectsV1');
+    if (!Array.isArray(saved)) return [];
+    const removed=new Set(this.removedProjects);
+    const seen=new Set();
+    const result=[];
+    for (const item of saved) {
+      const key=projectTeamKey(item);
+      if (!key || removed.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      result.push(key);
+    }
+    return result;
+  }
+  get selectedProjects() {
+    const saved=this.settings.get('selectedProjectsV1');
+    if (Array.isArray(saved)) return saved;
+    // Older profiles only saved the current project.
+    const current=this.settings.get('project');
+    return projectKey(current) && !this.isProjectRemoved(current) ? [current] : [];
+  }
+  isProjectRemoved(project) { return this.removedProjects.includes(projectKey(project)); }
+  assertProjectAvailable(project) {
+    if (this.isProjectRemoved(project)) throw new Error('该项目已从工作台删除，请重新选择项目文件夹。');
   }
   save(thread) {
     this.putThread.run(thread.id, JSON.stringify(thread));

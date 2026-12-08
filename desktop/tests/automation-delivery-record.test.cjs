@@ -277,8 +277,10 @@ test('opening requires the original saved round and a readable ordinary Markdown
   t.after(()=>store?.close());
   const {project,destination,other,database}=await setup(t);
   store=new Store(database);
+  const browserId='17b67038-fe00-4ec0-b4b2-7c7af7d3b879';
   const run={id:'original',state:'completed',finishedAt:Date.now(),source:{kind:'automation',deliveryDirectory:destination},
-    steps:[{id:'answer',state:'completed',output:reply}]};
+    steps:[{id:'answer',state:'completed',output:reply}],
+    verifications:[{id:browserId,kind:'browser',state:'passed',results:[{state:'passed'},{state:'passed'}]}]};
   const thread={id:'task',project,runs:[run,{...run,id:'other-round'},{...run,id:'failed',deliveryRecord:{state:'failed'}}]};
   const ids={threadId:thread.id,runId:run.id};
   const plan=automationDeliveryPlan(thread,run);
@@ -286,6 +288,9 @@ test('opening requires the original saved round and a readable ordinary Markdown
   assert.equal(run.deliveryRecord.state,'saved');
   store.save(thread);
   const file=path.join(destination,plan.filename);
+  const [metadata,finalReply]=(await fs.readFile(file,'utf8')).split('## 最终回复原文\n\n');
+  assert.ok(metadata.split('\n').includes('- 浏览器验证 · 通过 · 2 项通过 · 回执 ID ` '+browserId+' `'));
+  assert.equal(finalReply,reply);
   const calls=[];
   const openPath=async value=>{calls.push(value);return '';};
   await openAutomationDeliveryRecord(store,{...ids,path:path.join(other,'renderer.md')},openPath);

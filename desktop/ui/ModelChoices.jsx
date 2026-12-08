@@ -13,7 +13,7 @@ export function matchingCheck(tool,check) {
   return normalize(check.binary)===normalize(tool.path);
 }
 
-export function useModelCatalogs(api,project,threadId,tools) {
+export function useModelCatalogs(api,project,threadId,tools,scopeToProject=false) {
   const cache=useRef(new Map());
   const [,redraw]=useState(0);
   const providers=providerOptions(tools);
@@ -22,16 +22,19 @@ export function useModelCatalogs(api,project,threadId,tools) {
     (project || '').toLowerCase().replaceAll('/','\\'),id,binary,config
   ])])),[project,signature]);
 
-  const load=useCallback(async (provider,retry=false)=>{
+  const load=useCallback(async (provider,retry=false,refresh=false)=>{
     const key=keys[provider];
-    if(!key || (!retry && cache.current.has(key))) return;
-    const request={...idle,provider,status:'loading'};
+    const previous=cache.current.get(key);
+    if(!key || previous?.loading || (!retry && !refresh && previous)) return;
+    const request={...(refresh && previous?.status==='ready' ? previous : {...idle,provider,status:'loading'}),loading:true};
     cache.current.set(key,request);
     redraw(n=>n+1);
     let result;
     try {
       if(!api?.listModels) throw new Error('模型目录连接未就绪。');
-      const data=await api.listModels(provider,threadId || '');
+      const data=scopeToProject
+        ? await api.listModels(provider,'',project)
+        : await api.listModels(provider,threadId || '');
       if(!Array.isArray(data?.models)) throw new Error('CLI 返回的模型目录无效。');
       result={...idle,provider,status:'ready',models:data.models.filter(m=>m && typeof m.id==='string' && m.id),
         defaultModel:data.defaultModel || '',defaultEffort:data.defaultEffort || ''};
@@ -44,7 +47,7 @@ export function useModelCatalogs(api,project,threadId,tools) {
       redraw(n=>n+1);
     }
     return result;
-  },[api,keys,threadId]);
+  },[api,keys,threadId,project,scopeToProject]);
   const invalidate=useCallback(provider=>{
     for(const [key,entry] of cache.current) if(!provider || entry.provider===provider) cache.current.delete(key);
     redraw(n=>n+1);
@@ -114,6 +117,11 @@ export function RoundModels({roles,role,overrides,onRole,onProfile,catalogs}) {
   const provider=profile?.provider;
   const entry=catalogs.entries[provider] || idle;
   useVisibleCatalogs(catalogs,[provider]);
+  const {load}=catalogs;
+  useEffect(()=>{
+    // Model lookup can recover a Codex path after the last tool probe failed.
+    if(open && provider==='codex') load(provider,false,true);
+  },[open,provider,load]);
   const {efforts,defaultEffort}=strength(entry,profile?.model);
   const label=modelName(entry,profile?.model);
   const chosenEffort=effortName(profile?.effort || defaultEffort);

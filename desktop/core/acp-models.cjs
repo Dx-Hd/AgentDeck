@@ -1,5 +1,11 @@
 'use strict';
 
+const LOCAL_MODEL_WRITE = Symbol('localModelWrite');
+
+function nonEmptyString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 // ACP select options may be flat or nested in named groups.
 function choices(option) {
   const seen = new Map();
@@ -26,39 +32,169 @@ function stateOf(session) {
     effort: effortConfig?.currentValue || '', efforts: choices(effortConfig).map(option => option.id) };
 }
 
-async function changeOption(rpc, session, control, value) {
-  if (control.currentValue === value) return session;
-  const changed = await rpc.request('session/set_config_option', { sessionId: session.sessionId, configId: control.id, value });
-  if (!Array.isArray(changed.configOptions) || !changed.configOptions.some(option => option.id === control.id && option.currentValue === value)) {
-    throw new Error('Antigravity 未确认所选模型或推理档位。');
-  }
-  return { ...session, configOptions: changed.configOptions };
+function confirmedStateOf(session) {
+  const modelConfig = config(session, 'model'), effortConfig = config(session, 'effort');
+  const modernModel = nonEmptyString(modelConfig?.currentValue);
+  const legacyModel = !session?.[LOCAL_MODEL_WRITE] ? nonEmptyString(session?.models?.currentModelId) : '';
+  return {
+    model: modernModel || legacyModel,
+    effort: nonEmptyString(effortConfig?.currentValue),
+  };
 }
 
-async function selectModel(rpc, session, requestedModel, requestedEffort) {
+function confirmedModelOf(session, modelConfig) {
+  const modern = typeof modelConfig?.currentValue === 'string' ? modelConfig.currentValue : '';
+  if (modern) return modern;
+  return typeof session.models?.currentModelId === 'string' ? session.models.currentModelId : '';
+}
+
+function attachModelSelectionFailure(error, failure) {
+  return Object.assign(error, { modelSelectionFailure: failure });
+}
+
+function unavailableModelError(target, confirmedModel, available) {
+  const failure = {
+    category: target && available.length ? 'model-not-in-catalog' : 'session-model-unconfirmed',
+    requestedModel: target || '',
+    confirmedModel: confirmedModel || '',
+    catalogReturned: available.length > 0,
+    catalogCount: available.length,
+  };
+  if (!target) {
+    return attachModelSelectionFailure(
+      new Error('Antigravity 当前会话未确认当前模型，无法设置推理档位。'),
+      failure,
+    );
+  }
+  if (!available.length) {
+    if (confirmedModel) {
+      return attachModelSelectionFailure(
+        new Error(`Antigravity 当前会话仅确认当前模型为 ${confirmedModel}，未返回可选模型目录，请求的模型 ${target} 不可用。`),
+        failure,
+      );
+    }
+    return attachModelSelectionFailure(
+      new Error(`Antigravity 当前会话未返回可选模型目录，且未确认当前模型，请求的模型 ${target} 不可用。`),
+      failure,
+    );
+  }
+  return attachModelSelectionFailure(new Error(`Antigravity 当前会话中模型 ${target} 不可用。`), failure);
+}
+
+function unavailableEffortError(target, effort, effortConfig, availableEfforts) {
+  const currentEffort = typeof effortConfig?.currentValue === 'string' ? effortConfig.currentValue : '';
+  const failure = {
+    category: availableEfforts.length ? 'effort-not-in-catalog' : 'effort-unconfirmed',
+    requestedModel: target || '',
+    confirmedModel: target || '',
+    requestedEffort: effort || '',
+    confirmedEffort: currentEffort,
+    effortCatalogReturned: availableEfforts.length > 0,
+    effortCatalogCount: availableEfforts.length,
+  };
+  if (!effortConfig) {
+    return attachModelSelectionFailure(new Error(`Antigravity 模型 ${target} 不支持推理档位 ${effort}。`), failure);
+  }
+  if (!availableEfforts.length) {
+    if (currentEffort) {
+      return attachModelSelectionFailure(
+        new Error(`Antigravity 模型 ${target} 当前仅确认推理档位为 ${currentEffort}，未返回可选档位目录，不支持切换为 ${effort}。`),
+        failure,
+      );
+    }
+    return attachModelSelectionFailure(
+      new Error(`Antigravity 模型 ${target} 的推理档位目录为空且未确认当前档位，不支持切换为 ${effort}。`),
+      failure,
+    );
+  }
+  return attachModelSelectionFailure(new Error(`Antigravity 模型 ${target} 不支持推理档位 ${effort}。`), failure);
+}
+
+async function changeOption(rpc, session, control, value, onConfigResponse, context = {}) {
+  if (control.currentValue === value) return session;
+  let confirmConfig;
+  const changed = await rpc.request('session/set_config_option', { sessionId: session.sessionId, configId: control.id, value },
+    undefined, undefined, onConfigResponse && (() => { confirmConfig = onConfigResponse(); }));
+  if (!Array.isArray(changed?.configOptions) || !changed.configOptions.some(option => option.id === control.id && option.currentValue === value)) {
+    const nextSession = Array.isArray(changed?.configOptions) ? { ...session, configOptions: changed.configOptions } : session;
+    const confirmed = confirmedStateOf(nextSession);
+    if (context.kind === 'effort') {
+      throw attachModelSelectionFailure(new Error('Antigravity 未确认所选模型或推理档位。'), {
+        category: 'effort-unconfirmed',
+        requestedModel: context.target || '',
+        confirmedModel: confirmed.model || context.target || '',
+        requestedEffort: value || '',
+        confirmedEffort: confirmed.effort || '',
+        effortCatalogReturned: (context.availableEfforts?.length || 0) > 0,
+        effortCatalogCount: context.availableEfforts?.length || 0,
+      });
+    }
+    throw attachModelSelectionFailure(new Error('Antigravity 未确认所选模型或推理档位。'), {
+      category: 'session-model-unconfirmed',
+      requestedModel: value || '',
+      confirmedModel: confirmed.model || '',
+      catalogReturned: (context.availableModels?.length || 0) > 0,
+      catalogCount: context.availableModels?.length || 0,
+    });
+  }
+  const updated = { ...session, configOptions: changed.configOptions };
+  confirmConfig?.(updated);
+  return updated;
+}
+
+async function selectModel(rpc, session, requestedModel, requestedEffort, onConfigResponse) {
   const start = stateOf(session), modelConfig = config(session, 'model');
   if (!requestedModel && !requestedEffort && !start.available.length) return session;
-  let target = requestedModel || start.model, effort = requestedEffort || '';
+  const confirmedModel = confirmedModelOf(session, modelConfig);
+  let target = requestedModel || confirmedModel, effort = requestedEffort || '';
+  if (!target) throw unavailableModelError('', confirmedModel, start.available);
   const legacy = (session.models?.availableModels || []).find(option => option.modelId === target);
-  if (!start.available.some(option => option.id === target)) {
+  if (confirmedModel !== target && !start.available.some(option => option.id === target)) {
     // Older AgentDeck roles may store a full variant such as gemini-4-neon-high.
     // Resolve it only when both the variant and base occur in this account's list.
     const base = legacy && modelConfig && start.available.filter(option => target.startsWith(option.id + '-')).sort((a, b) => b.id.length - a.id.length)[0];
-    if (!base) throw new Error(`Antigravity 当前账户没有模型 ${target}。`);
+    if (!base) throw unavailableModelError(target, confirmedModel, start.available);
     const variantEffort = target.slice(base.id.length + 1);
-    if (effort && effort !== variantEffort) throw new Error('所选推理档位与该历史模型变体不一致。');
+    if (effort && effort !== variantEffort) {
+      throw attachModelSelectionFailure(new Error('所选推理档位与该历史模型变体不一致。'), {
+        category: 'variant-effort-mismatch',
+        requestedModel: target,
+        confirmedModel: confirmedModel || '',
+        requestedEffort: effort,
+        confirmedEffort: variantEffort,
+        effortCatalogReturned: true,
+        effortCatalogCount: 1,
+      });
+    }
     target = base.id;
     effort = variantEffort;
   }
-  if (modelConfig) session = await changeOption(rpc, session, modelConfig, target);
-  else if (start.model !== target) {
-    await rpc.request('session/set_model', { sessionId: session.sessionId, modelId: target });
-    session = { ...session, models: { ...session.models, currentModelId: target } };
+  if (confirmedModel !== target) {
+    if (modelConfig) session = await changeOption(rpc, session, modelConfig, target, onConfigResponse, { kind: 'model', availableModels: start.available });
+    else {
+      await rpc.request('session/set_model', { sessionId: session.sessionId, modelId: target });
+      session = { ...session, models: { ...session.models, currentModelId: target }, [LOCAL_MODEL_WRITE]: true };
+    }
   }
   if (effort) {
     const effortConfig = config(session, 'effort');
-    if (!choices(effortConfig).some(option => option.id === effort)) throw new Error(`Antigravity 模型 ${target} 不支持推理档位 ${effort}。`);
-    session = await changeOption(rpc, session, effortConfig, effort);
+    const effortConfirmed = typeof effortConfig?.currentValue === 'string' && effortConfig.currentValue === effort;
+    if (!effortConfirmed) {
+      const availableEfforts = choices(effortConfig).map(option => option.id);
+      if (!availableEfforts.includes(effort)) throw unavailableEffortError(target, effort, effortConfig, availableEfforts);
+      session = await changeOption(rpc, session, effortConfig, effort, onConfigResponse, { kind: 'effort', target, availableEfforts });
+    }
+  }
+  const finalConfirmedModel = confirmedModelOf(session, config(session, 'model'));
+  if (finalConfirmedModel !== target) {
+    const finalAvailable = stateOf(session).available;
+    throw attachModelSelectionFailure(new Error('Antigravity 未确认所选模型或推理档位。'), {
+      category: 'session-model-unconfirmed',
+      requestedModel: target,
+      confirmedModel: finalConfirmedModel || '',
+      catalogReturned: finalAvailable.length > 0,
+      catalogCount: finalAvailable.length,
+    });
   }
   return session;
 }
@@ -83,4 +219,4 @@ async function catalogue(rpc, session) {
   return { provider: 'antigravity', defaultModel: initial.model, defaultEffort: initial.effort, models };
 }
 
-module.exports = { catalogue, selectModel, stateOf };
+module.exports = { catalogue, selectModel, stateOf, confirmedStateOf };

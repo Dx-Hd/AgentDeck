@@ -4,10 +4,12 @@ const fs=require('node:fs');
 const path=require('node:path');
 const net=require('node:net');
 const {spawn,execFile}=require('node:child_process');
+const {randomUUID}=require('node:crypto');
 const {stripVTControlCharacters}=require('node:util');
 const {directory,within}=require('./workspace.cjs');
 const {testName,isProjectTestScriptId}=require('./project-test-script.cjs');
-const {maxLog,collectTestLog}=require('./project-test-log.cjs');
+const {maxLog,maxStderrLog,stderrHeadLimit,collectTestLog}=require('./project-test-log.cjs');
+const {reviewStageTokenEnv,observeReviewStages}=require('./review-stage-progress.cjs');
 
 const windows=process.platform==='win32';
 const testLogInterval=500;
@@ -177,11 +179,14 @@ class ProjectCommands {
     },job.probes?400:100);
     job.probeTimer.unref?.();
   }
-  launch(root,entry,server,signal,onLog) {
+  launch(root,entry,server,signal,onLog,execution,onReviewStage) {
     if(this.closed) throw new Error('验证服务正在关闭。');
-    const {binary,args,env}=runtime(root,entry);
-    const child=commandProcess(binary,args,root,env);
+    const {binary,args,env}=execution || runtime(root,entry);
+    // Match events from this invocation directly on stdout, before log truncation.
+    const stageToken=onReviewStage && randomUUID();
+    const child=commandProcess(binary,args,root,stageToken?{...env,[reviewStageTokenEnv]:stageToken}:env);
     const testLog=server?null:collectTestLog();
+    const stderrLog=server?null:collectTestLog({maxLength:maxStderrLog,headLength:stderrHeadLimit});
     const state={project:root,scriptId:entry.id,command:entry.command,state:'running',log:'',startedAt:Date.now(),pid:child.pid};
     const job={root,child,state,server,done:false,ending:'',probes:0};
     this.active.add(job);
@@ -211,8 +216,15 @@ class ProjectCommands {
       if(!job.notification) job.notification=setTimeout(()=>this.publish(job),100);
       if(!state.url) this.scheduleURL(job);
     };
-    child.stdout.setEncoding('utf8').on('data',append);
-    child.stderr.setEncoding('utf8').on('data',append);
+    const stages=stageToken && observeReviewStages(stageToken,onReviewStage);
+    child.stdout.setEncoding('utf8').on('data',value=>{
+      if(stages && !job.done && !job.ending && !this.closed && !signal?.aborted) stages.push(value);
+      append(value);
+    });
+    child.stderr.setEncoding('utf8').on('data',value=>{
+      stderrLog?.append(value);
+      append(value);
+    });
     child.once('spawn',()=>{started();if(server)this.publish(job);});
     child.once('error',error=>{spawnError=error;started();});
     const abort=()=>{void this.stop(job,'cancel');};
@@ -225,14 +237,20 @@ class ProjectCommands {
       clearTimeout(job.timer);clearTimeout(job.probeTimer);clearTimeout(job.notification);clearTimeout(job.stopTimer);
       signal?.removeEventListener('abort',abort);
       state.exitCode=Number.isInteger(code)?code:null;state.finishedAt=Date.now();
-      if(job.ending==='timeout') {state.state='failed';state.error='测试已超时并停止。';}
+      if(job.ending==='timeout') {state.state='failed';state.error='测试已超时并停止。';state.timedOut=true;}
       else if(job.ending) {state.state=server?'stopped':'interrupted';if(!server) state.error='测试已停止。';}
       else if(spawnError || code!==0) {
         state.state='failed';state.error=spawnError?.message || (exitSignal?'进程被信号 '+exitSignal+' 终止。':'进程退出码为 '+code+'。');
       } else state.state=server?'stopped':'passed';
       delete state.pid;
       if(server) {delete state.url;this.publish(job);}
-      else state.log=testLog.read();
+      else {
+        state.log=testLog.read();
+        if(!job.ending && !spawnError && !exitSignal && Number.isInteger(code) && code!==0 && testLog.truncated()) {
+          const stderrExcerpt=stderrLog.read();
+          if(stderrExcerpt) state.stderrExcerpt=stderrExcerpt;
+        }
+      }
       const result={...state};
       if(!server && !spawnError && Number.isInteger(code)) testProcessResults.add(result);
       started();ended(result);
@@ -255,13 +273,25 @@ class ProjectCommands {
     }
     return job.finished;
   }
-  async runTest(project,scriptId,{signal,onLog}={}) {
+  async runTest(project,scriptId,{signal,onLog,onReviewStage}={}) {
     const root=await this.root(project),entry=await this.entry(root,scriptId,'tests');
     if(signal?.aborted) {
       const stamp=Date.now();
       return {state:'interrupted',command:entry.command,log:'',exitCode:null,startedAt:stamp,finishedAt:stamp,error:'测试已停止。'};
     }
-    return this.launch(root,entry,false,signal,onLog).finished;
+    return this.launch(root,entry,false,signal,onLog,undefined,scriptId==='npm:test:review'?onReviewStage:undefined).finished;
+  }
+  async runNamedTest(project,scriptId,tests,{signal,onLog}={}) {
+    const root=await this.root(project), entry=await this.entry(root,scriptId,'tests');
+    signal?.throwIfAborted();
+    const {binary,env:inherited}=runtime(root,{kind:'node'});
+    // Use the exact Node test list from the trusted npm script. Bypass npm
+    // lifecycle scripts and deny ordinary filesystem writes by the test process.
+    const env=Object.fromEntries(Object.entries(inherited)
+      .filter(([name])=>/^(?:SYSTEMROOT|SYSTEMDRIVE|WINDIR|ELECTRON_RUN_AS_NODE)$/i.test(name)));
+    const args=['--permission','--allow-fs-read='+root,'--test','--test-isolation=none','--',...tests.map(file=>'./'+file)];
+    return this.launch(root,{...entry,command:'node '+args.map(arg=>/\s/u.test(arg)?'"'+arg+'"':arg).join(' ')},
+      false,signal,onLog,{binary,args,env}).finished;
   }
   async startServer(project,scriptId) {
     const root=await this.root(project),entry=await this.entry(root,scriptId,'servers'),key=keyOf(root);

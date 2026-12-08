@@ -17,7 +17,10 @@ const file='src/search.js';
 const patch=['--- a/'+file,'+++ b/'+file,'@@ -4,2 +4,3 @@',' previous context','-old search','+new search','+retain state'].join('\n');
 const tasks=[{id:'shop',project:'C:/shop',runs:[
   {id:'queued',prompt:'等待任务',state:'queued'},
-  {id:'validating',prompt:'校验任务',state:'completed',verifications:[{id:'failed-test',kind:'test',scriptId:'test',state:'failed'}]},
+  {id:'validating',runId:'queued',prompt:'校验任务',state:'completed',verifications:[
+    {id:'failed-test',kind:'test',scriptId:'test',state:'failed',workbenchTest:true,exitCode:1,log:'FAILED_TEST_RAW_LOG'},
+    {id:'other-test',kind:'test',scriptId:'other',state:'passed',workbenchTest:true,exitCode:0},
+  ]},
 ]},{id:'portal',project:'C:/portal',runs:[{id:'failed',prompt:'失败任务',state:'interrupted',steps:[{id:'role-step',state:'interrupted'}]}]}];
 
 function historyFixture() {
@@ -83,7 +86,7 @@ async function launch() {
   fs.writeFileSync(owner,marker,{flag:'wx'});
   try {
     const contents=`
-      import React from 'react';
+      import React,{useState} from 'react';
       import {createRoot} from 'react-dom/client';
       import DiffPatch from './desktop/ui/DiffPatch.jsx';
       import TaskBoard from './desktop/ui/TaskBoard.jsx';
@@ -94,9 +97,21 @@ async function launch() {
         window.calls.push(input);
         if(window.calls.length===1) throw new Error('差异已更新');
       }};
-      const board={taskBoard:async()=>${JSON.stringify(getTaskBoard(tasks))}};
+      const rows=${JSON.stringify(getTaskBoard(tasks))};
+      const board={taskBoard:async()=>rows.filter(row=>row.runId!==window.removedBoardRun)};
+      function BoardFixture() {
+        const [project,setProject]=useState('');
+        const [status,setStatus]=useState('');
+        const [previews,setPreviews]=useState({});
+        const [revision,setRevision]=useState(0);
+        window.removeBoardRun=runId=>{window.removedBoardRun=runId;setRevision(value=>value+1);};
+        return <TaskBoard api={board} onOpen={row=>window.opened=row}
+          previews={previews} onPreviewsChange={setPreviews}
+          onOpenReceipt={(row,recordId)=>window.openedReceipt={runId:row.runId,recordId}}
+          project={project} onProjectChange={setProject} status={status} onStatusChange={setStatus} revision={revision}/>;
+      }
       createRoot(document.querySelector('#root')).render(<><DiffPatch text={${JSON.stringify(patch)}} review={review}/>
-        <TaskBoard api={board} onOpen={row=>window.opened=row}/></>);
+        <BoardFixture/></>);
     `;
     require('esbuild').buildSync({stdin:{contents,loader:'jsx',resolveDir:path.join(__dirname,'../..')},bundle:true,outfile:path.join(dir,'fixture.js')});
     fs.writeFileSync(path.join(dir,'index.html'),'<meta charset="utf-8"><link rel="stylesheet" href="fixture.css"><div id="root"></div><script src="fixture.js"></script>');
@@ -169,12 +184,36 @@ async function exercise() {
       note:'核对搜索结果。',patchKey:createHash('sha256').update(patch).digest('hex')});
 
     await wait('看板已载入',()=>read('[data-testid="task-board-row-failed"]'));
+    const boardPreview=()=>dom(()=>document.querySelector('[data-testid="task-board-preview"]')?.dataset.runId);
+    assert.equal(await boardPreview(),'failed');
+    assert.match(await read('[data-testid="task-board-receipt"]'),/暂无验证回执/);
+    win.webContents.debugger.attach('1.3');
+    try {
+      const cdp=(method,params)=>win.webContents.debugger.sendCommand(method,params);
+      await cdp('Emulation.setFocusEmulationEnabled',{enabled:true});
+      await dom(()=>document.querySelector('[data-testid="task-board-preview-validating"]').focus());
+      const enter={key:'Enter',code:'Enter',windowsVirtualKeyCode:13};
+      await cdp('Input.dispatchKeyEvent',{...enter,type:'keyDown',text:'\r',unmodifiedText:'\r'});
+      await cdp('Input.dispatchKeyEvent',{...enter,type:'keyUp'});
+      await wait('键盘预览验证任务',async()=>await boardPreview()==='validating');
+      assert.equal(await dom(()=>document.activeElement.dataset.testid),'task-board-preview-validating');
+    } finally { win.webContents.debugger.detach(); }
+    assert.equal(await dom(()=>window.opened?.runId),undefined);
     await click('[data-testid="task-board-status-action"]');
     assert.equal(await read('[data-testid="task-board-row-queued"]'),undefined);
+    assert.equal(await boardPreview(),'validating');
     await click('[data-testid="task-board-row-failed"]');
     assert.equal(await dom(()=>window.opened.stepId),'role-step');
+    assert.equal(await dom(()=>window.opened.runId),'failed');
+    assert.match(await read('[data-testid="task-board-receipt"]'),/失败.*退出码 1/);
+    assert.doesNotMatch(await read('[data-testid="task-board-receipt"]'),/FAILED_TEST_RAW_LOG/);
+    await click('[data-testid="task-board-open-receipt"]');
+    assert.deepEqual(await dom(()=>window.openedReceipt),{runId:'validating',recordId:'failed-test'});
     await click('[data-testid="task-board-row-validating"]');
     assert.equal(await dom(()=>window.opened.recordId),'failed-test');
+    await dom(()=>window.removeBoardRun('validating'));
+    await wait('处理后预览回退到剩余任务',async()=>await boardPreview()==='failed');
+    assert.equal(await read('[data-testid="task-board-open-receipt"]','tagName'),undefined);
 
     await win.loadFile(path.join(dir,'history','index.html'));
     const testId=id=>'[data-testid="'+id+'"]';

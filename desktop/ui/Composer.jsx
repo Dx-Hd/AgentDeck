@@ -1,18 +1,59 @@
-import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Avatar, Icon, projectName, useProviderName} from './components.jsx';
+import {Button} from './affectui/index.jsx';
 import {RoundModels, draftContext, modelName, roleProfile, useVisibleCatalogs} from './ModelChoices.jsx';
 import {ChatConditions} from './DeliveryConditions.jsx';
 import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
+import {mentions,isReviewRole} from '../core/permission-policy.cjs';
+import {resolveDispatchPermissions,canPrepareNamedDraft} from '../core/dispatch-permissions.cjs';
+import {buildReuseQuickDraftText,resolveReuseQuickDispatch} from '../core/reuse-quick-dispatch.cjs';
 
 const developThenReview={id:'develop-then-review',label:'开发后审查'};
+const quickDevelopReviewChoice={id:'quick-develop-review',label:'快速开发后审查'};
 export const developThenReviewLine='分工顺序：开发完成后再审查。';
 export const hasDevelopThenReviewLine=text=>text.split('\n').some(line=>line.trim()===developThenReviewLine);
 
-const reviewRoleNames=new Set(['审查员','审查角色','审查同事','验收员','验收角色','验收同事','质检员','质检角色','质检同事','reviewer']);
-export function isReviewRole(role) {
-  if(!role || typeof role!=='object') return false;
-  if(role.id==='reviewer') return true;
-  return reviewRoleNames.has(String(role.name || '').trim().toLowerCase());
+export {isReviewRole};
+
+function draftPermissions(text,roles,allRoles,team,overrides,acceptance,hasPluginCommands,continuesNamedDraft) {
+  const prompt=text.trim();
+  if(!prompt || prompt.length>24000) return null;
+  const permission=resolveDispatchPermissions(prompt,roles,{source:hasPluginCommands?{kind:'plugin'}:null,continuesNamedDraft});
+  const request=permission.namedRequest;
+  if(request) {
+    let canPrepare=false;
+    if(request.eligible) {
+      try {
+        const named=mentions(prompt,allRoles || roles);
+        if(named.every(id=>roles.some(role=>role.id===id))) {
+          const executionRoles=roles.map(role=>({...role,provider:roleProfile(role,overrides).provider}));
+          canPrepare=canPrepareNamedDraft(request,named.filter(id=>id!=='manager'),executionRoles,team,acceptance);
+        }
+      } catch {
+        // The existing send flow reports invalid mentions.
+      }
+    }
+    return {kind:'named-files',canPrepare,request};
+  }
+  if(permission.reviewOnly) return {kind:'round-read-only'};
+  if(permission.restrictedRoleIds.length) {
+    return {kind:'reviewer-only',roles:roles.filter(role=>permission.restrictedRoleIds.includes(role.id))};
+  }
+  return null;
+}
+
+function PermissionPreview({preview}) {
+  return <div className="compose-permissions" id="task-permissions" data-testid="dispatch-permission-preview"
+    data-scope={preview.kind} role="status">
+    {preview.kind==='round-read-only' && <><strong>整轮只读</strong><span>所有职位仅可查看和分析。</span></>}
+    {preview.kind==='reviewer-only' && <><strong>{preview.roles.map(role=>role.name).join('、')}只读</strong><span>其余职位沿用项目权限。</span></>}
+    {preview.kind==='named-files' && <>
+      <strong>具名文件保护</strong>
+      <span>{preview.canPrepare?'仅可在隔离草稿中修改授权文件。':'当前条件下整轮只读。'}</span>
+      {preview.request.protected.length>0 && <div><b>保护文件</b> {preview.request.protected.map(file=>file.path).join('、')}</div>}
+      {preview.canPrepare && <div><b>草稿授权文件</b> {preview.request.allowed.map(file=>file.path).join('、')}</div>}
+    </>}
+  </div>;
 }
 
 function mentionAt(text,caret) {
@@ -25,8 +66,14 @@ function mentionAt(text,caret) {
 }
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer}) {
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false}) {
   const providerName=useProviderName();
+  const permissionPreview=useMemo(()=>project && !activeRun?
+    draftPermissions(text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft):null,
+  [project,activeRun,text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft]);
+  const reuseQuick=useMemo(()=>project?
+    resolveReuseQuickDispatch({thread,text,roles,allRoles:mentionRoles || roles,mentionRoles:mentionRoles || roles,tools,overrides,activeRun,pending,hasPluginCommands,continuesNamedDraft}):null,
+  [project,thread,text,roles,mentionRoles,tools,overrides,activeRun,pending,hasPluginCommands,continuesNamedDraft]);
   const input=useRef(null);
   const composer=useRef(null);
   const caretAfterEdit=useRef(null);
@@ -64,6 +111,19 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     :[];
   const ambiguousReviewers=!unavailableMentionedReviewers.length && !mentionedReviewers.length && availableReviewers.length>1 && !builtInReviewer;
   const members=selectedReviewers.length && developerRole?[developerRole,...selectedReviewers]:[];
+  const allowedQuickIds=new Set([developerRole?.id,...selectedReviewers.map(role=>role.id)].filter(Boolean));
+  const extraQuickMentions=[...draftMentionIds].filter(id=>!allowedQuickIds.has(id));
+  const quickMatchesQuery=!query || quickDevelopReviewChoice.label.toLocaleLowerCase().startsWith(query);
+  if(project && mention && quickMatchesQuery && isToolAvailable(developerRole) &&
+      (availableReviewers.length || unavailableMentionedReviewers.length)) {
+    if(hasPluginCommands) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'草稿含插件命令，请用普通入口'});
+    else if(unavailableMentionedReviewers.length) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'所选审查职位不可用'});
+    else if(ambiguousReviewers) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'请先 @ 点名审查职位'});
+    else if(developerRole.access!=='write') choices.push({...quickDevelopReviewChoice,disabled:true,hint:'需要开发职位具备写入权限'});
+    else if(selectedReviewers.length!==1) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'请仅选择一个审查职位'});
+    else if(extraQuickMentions.length) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'仅支持开发与单个审查职位'});
+    else choices.push({...quickDevelopReviewChoice,members,quick:true});
+  }
   if(project && mention && developThenReview.label.includes(query) && isToolAvailable(developerRole) &&
       (availableReviewers.length || unavailableMentionedReviewers.length)) {
     if(unavailableMentionedReviewers.length) choices.push({...developThenReview,disabled:true,hint:'所选审查职位不可用'});
@@ -150,8 +210,8 @@ export default function Composer({text, setText, roles, project, activeRun, pend
         next=names.length+1+before.length;
       }
     }
-    if(!hasDevelopThenReviewLine(value)) value+=(value.endsWith('\n')?'':'\n')+developThenReviewLine;
-    edit(value,next,true);
+    if(!choice.quick && !hasDevelopThenReviewLine(value)) value+=(value.endsWith('\n')?'':'\n')+developThenReviewLine;
+    edit(value,next,choice.quick?'quick':'ordered');
   }
   function insertMention() {
     const field=input.current;
@@ -160,6 +220,12 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     const from=field.selectionStart;
     const space=from>0 && /[a-z0-9_.+-]/i.test(text.charAt(from-1))?' ':'';
     replace(from,field.selectionEnd,space+'@');
+  }
+  function applyReuseQuick() {
+    if(!reuseQuick?.available || pending) return;
+    const {text:nextText,caret:nextCaret}=buildReuseQuickDraftText(text,reuseQuick.devRole,reuseQuick.revRole,mentionRoles || roles);
+    if(nextText.length>24000) return;
+    edit(nextText,nextCaret,'quick');
   }
   function keyDown(e) {
     if (e.nativeEvent.isComposing || composing.current || e.nativeEvent.keyCode===229) return;
@@ -193,29 +259,48 @@ export default function Composer({text, setText, roles, project, activeRun, pend
           return <button key={choice.id} id={'mention-item-'+i} role="option" type="button" tabIndex={-1} aria-selected={i===index} aria-disabled={choice.disabled || undefined} disabled={Boolean(choice.disabled)} className={i===index?'picked':''} data-testid={'mention-'+choice.id} onMouseDown={e=>e.preventDefault()} onMouseEnter={()=>setSelected(i)} onClick={()=>pick(choice)}>
             {choice.role?<Avatar role={choice.role} small/>:<Icon name="route" size={16}/>}<strong>{choice.label}</strong>
             {profile?<><span className="mention-model" title={model}>{model}</span><span className="mention-tool">· {providerName(profile.provider)}</span></>
-              :<span className="mention-model">{choice.hint || (choice.members || members).map(role=>role.name).join(' → ')}</span>}
+              :<span className="mention-model">{choice.hint || (choice.members || members).map(role=>role.name).join(' → ')+(choice.quick?' · 跳过规划':'')}</span>}
           </button>;
         })}
       </div>}
-      <textarea ref={input} id="task-prompt" data-testid="prompt" rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined}
+      <textarea ref={input} id="task-prompt" data-testid="prompt" rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={permissionPreview?'task-permissions':undefined}
         onChange={e=>{setText(e.target.value);setCaret(e.target.selectionStart);setDismissed('');}}
         onSelect={e=>setCaret(e.currentTarget.selectionStart)} onFocus={()=>setFocused(true)} onBlur={()=>setFocused(false)}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;compositionEnded.current=performance.now();}} onKeyDown={keyDown}/>
+      {permissionPreview && <PermissionPreview preview={permissionPreview}/>}
+      {project && reuseQuick && !quickDevelopReview && <div className={'quick-develop-review-bar reuse-quick-bar'+(reuseQuick.available?'':' is-unavailable')} data-testid="reuse-quick-develop-review-bar" role="status">
+        <span className="quick-develop-review-label" title={reuseQuick.available?`上轮快速分工：${reuseQuick.devRole.name} → ${reuseQuick.revRole.name}`:reuseQuick.reason}>
+          <Icon name="route" size={14}/>
+          {reuseQuick.available
+            ?`上轮快速分工：${reuseQuick.devRole.name} → ${reuseQuick.revRole.name}`
+            :`上轮快速分工：${reuseQuick.devName} → ${reuseQuick.revName} · ${reuseQuick.reason}`}
+        </span>
+        <button type="button" className="quick-develop-review-reset reuse-quick-button" data-testid="reuse-quick-develop-review"
+          disabled={!reuseQuick.available || pending}
+          title={reuseQuick.available?`点击沿用 ${reuseQuick.devRole.name} → ${reuseQuick.revRole.name} 快速开发后审查`:reuseQuick.reason}
+          onMouseDown={e=>e.preventDefault()} onClick={applyReuseQuick}>沿用上轮分工</button>
+      </div>}
+      {!supplementing && quickDevelopReview && <div className="quick-develop-review-bar" data-testid="quick-develop-review-active" role="status">
+        <span className="quick-develop-review-label"><Icon name="route" size={14}/>{preReviewConfigured?'已选快速开发后审查 · 跳过规划（开发 → 工作台测试 → 只读审查 → 汇总）':'已选快速开发后审查 · 跳过规划（开发 → 只读审查 → 汇总 · 未配置审查前测试）'}</span>
+        <button type="button" className="quick-develop-review-reset" data-testid="quick-develop-review-reset" onMouseDown={e=>e.preventDefault()} onClick={()=>{onClearQuickDevelopReview?.();input.current?.focus();}}>恢复普通入口</button>
+      </div>}
       <div className={'composer-tools'+(supplementing?' composer-tools-supplement':'')}>
         {supplementing ? <>
           <span className="compose-supplement-hint">接下来的步骤会收到</span>
           {target && steerSteps.length>1 && <select className="supplement-target" aria-label="选择当前执行步骤" value={target.id} onChange={e=>setSteerTarget(e.target.value)}>{steerSteps.map(item=><option value={item.id} key={item.id}>{item.roleName}</option>)}</select>}
-          {target && <button className="subtle small-button compose-supplement" type="button" data-testid="steer-supplement" disabled={disabled} onClick={()=>onSteer(target.id)}>发给当前步骤</button>}
-          {onQueue && <button className="subtle small-button compose-supplement" type="button" data-testid="queue-supplement" disabled={disabled} onClick={onQueue}>排到下一轮</button>}
-          <button className="primary small-button compose-supplement" type="button" data-testid="send-supplement" disabled={disabled} onClick={()=>onSupplement()}>补充要求</button>
+          {target && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="steer-supplement" disabled={disabled} onClick={()=>onSteer(target.id)}>发给当前步骤</Button>}
+          {onQueue && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="queue-supplement" disabled={disabled} onClick={onQueue}>排到下一轮</Button>}
+          <Button className="compose-supplement" size="sm" data-testid="send-supplement" disabled={disabled} onClick={()=>onSupplement()}>补充要求</Button>
         </> : <><div className="composer-left">
           <button className="compose-mention" type="button" aria-label="插入职位" title="插入职位" data-testid="insert-mention" onMouseDown={e=>e.preventDefault()} onClick={insertMention}>@</button>
           {modelRole && <span className="divider-v"/>}
           <RoundModels key={resetKey} roles={roles} role={modelRole} overrides={overrides} onRole={onModelRole} onProfile={onProfile} catalogs={catalogs}/>
         </div>
         <ChatConditions key={resetKey} acceptance={acceptance} onChange={onAcceptance} pending={pending}/></>}
-        {activeRun ? <button type="button" className="send cancel" disabled={pending} aria-label="停止任务" title="停止任务" data-testid="stop" onClick={onCancel}><Icon name="stop" size={17}/></button>
-          : <button type="button" className="send" disabled={disabled} aria-label="发送任务" title={!project?'先选择项目文件夹':'发送任务'} data-testid="send" onClick={onSend}><Icon name="arrow" size={19}/></button>}
+        {activeRun ? <Button className="send cancel" size="sm" variant="destructive" disabled={pending} aria-label="停止任务" title="停止任务"
+          data-testid="stop" onClick={onCancel} icon={<Icon name="stop" size={17}/>}/>
+          : <Button className="send" size="sm" disabled={disabled} aria-label="发送任务" title={!project?'先选择项目文件夹':'发送任务'}
+            data-testid="send" onClick={onSend} icon={<Icon name="arrow" size={19}/>}/>}
       </div>
     </div>
     <div className="composer-footer">

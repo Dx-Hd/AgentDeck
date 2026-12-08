@@ -1,4 +1,5 @@
 import React from 'react';
+import {Badge} from './affectui/index.jsx';
 
 const shapes = {
   stack: <><path d="m3 8 9-5 9 5-9 5-9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></>,
@@ -31,6 +32,7 @@ const shapes = {
   clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.5 2"/></>,
   search: <><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5"/></>,
   more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
+  pin: <><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></>,
 };
 
 export function Icon({name,size=18,className=''}) {
@@ -67,8 +69,11 @@ export function Avatar({role,small=false}) {
   return <span aria-hidden="true" className={'role-avatar '+roleTone(role)+(small?' small':'')}>{Array.from(text)[0]}</span>;
 }
 
+const stateTones={running:'info',completed:'success',failed:'danger',interrupted:'danger',
+  queued:'warning',waiting:'warning',blocked:'warning'};
+
 export function StateLabel({state}) {
-  return <span className={'state state-'+state}><i aria-hidden="true"/>{stateName(state)}</span>;
+  return <Badge className={'state state-'+state} tone={stateTones[state] || 'neutral'} dot>{stateName(state)}</Badge>;
 }
 
 export function timeText(value) {

@@ -9,6 +9,10 @@ const {finalDeliveryView,finalChanges,taskTitle,verificationKind,verificationSta
 const {isProjectTestScriptId}=require('./project-commands.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {requiredTestError}=require('./project-verification.cjs');
+const {formatReviewWindowsCounts,reviewReceiptSummary}=require('./project-test-log.cjs');
+const {savedVerificationId}=require('./history-search-content.cjs');
+const {formatReviewStageTiming,reviewInterruptionReason,reviewStageTimings}=require('./verification-results.cjs');
+const {browserStepActionLabel}=require('./browser-steps.cjs');
 
 const timestamp=value=>Number.isFinite(value) && value>0 && Number.isFinite(new Date(value).getTime())
   ?new Date(value).toISOString():'';
@@ -20,6 +24,22 @@ function suggestedFilename(title) {
   let name=Array.from(title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_')).slice(0,120).join('').replace(/^[. ]+|[. ]+$/g,'');
   if(/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])\s*(?:\.|$)/i.test(name)) name='_'+name;
   return (name || '交付记录')+'.md';
+}
+
+function manualDeliveryFilename(thread,runIndex) {
+  const used=new Set();
+  let filename;
+  for(let index=0;index<=runIndex;index++) {
+    filename=suggestedFilename(taskTitle(thread,thread.runs[index]));
+    if(used.has(filename)) {
+      const stem=filename.slice(0,-3);
+      const suffix='-第'+(index+1)+'轮.md';
+      filename=stem+suffix;
+      for(let number=2;used.has(filename);number++) filename=stem+'-'+number+suffix;
+    }
+    used.add(filename);
+  }
+  return filename;
 }
 
 function changedFiles(thread,run) {
@@ -37,9 +57,25 @@ function codeSpan(value) {
   return delimiter+' '+value+' '+delimiter;
 }
 
+function reviewStageLines(record) {
+  const summary=reviewReceiptSummary(record);
+  if(!summary) return [];
+  const {node,windowsUi}=summary;
+  const nodeStats=node.completeStats
+    ?' · 总数 '+node.completeStats.tests+' · 通过 '+node.completeStats.pass+
+      ' · 失败 '+node.completeStats.fail+' · 跳过 '+node.completeStats.skipped
+    :'';
+  const winExit=Number.isInteger(windowsUi.exitCode)?' · 退出码 '+windowsUi.exitCode:'';
+  const winCounts=formatReviewWindowsCounts(windowsUi);
+  return [
+    '  - Node（'+node.label+'） · '+(verificationStatus[node.state] || '未执行')+' · 退出码 '+node.exitCode+nodeStats,
+    '  - Windows UI（'+windowsUi.label+'） · '+(verificationStatus[windowsUi.state] || '未执行')+winExit+(winCounts?' · '+winCounts:''),
+  ];
+}
+
 function verificationLines(run) {
   const rows=[];
-  const append=(text,at)=>rows.push('- '+text+(at?' · '+at:''));
+  const append=(text,at,id)=>rows.push('- '+text+(at?' · '+at:'')+(id?' · 回执 ID '+codeSpan(id):''));
   for(const record of run.verifications || []) {
     if(!record || !['test','browser'].includes(record.kind) || !['passed','failed','interrupted'].includes(record.state)) continue;
     const exit=Number.isInteger(record.exitCode)?record.exitCode:null;
@@ -56,7 +92,21 @@ function verificationLines(run) {
     }
     const outcome=record.kind==='test' && exit!==null?' · 退出码 '+exit:
       record.kind==='browser' && record.state==='passed' && results.length?' · '+results.length+' 项通过':'';
-    append(verificationKind(record)+script+' · '+verificationStatus[record.state]+outcome,timestamp(record.finishedAt));
+    append(verificationKind(record)+script+' · '+verificationStatus[record.state]+outcome,
+      timestamp(record.finishedAt),savedVerificationId(record));
+    const interruptionReason=reviewInterruptionReason(record);
+    if(interruptionReason) rows.push('  - 中断原因：'+interruptionReason);
+    if(record.kind==='browser' && record.state==='failed') {
+      const steps=Array.isArray(record.steps)?record.steps:[];
+      results.forEach((result,index)=>{
+        if(result?.state==='failed') {
+          const label=browserStepActionLabel(result.action || steps[index]?.action);
+          rows.push('  - 第 '+(index+1)+' 步 · '+label);
+        }
+      });
+    }
+    rows.push(...reviewStageLines(record));
+    for(const timing of reviewStageTimings(record)) rows.push('  - '+formatReviewStageTiming(timing));
   }
   if(run.acceptance || run.source?.acceptance) {
     for(const record of run.deliveryChecks || []) {
@@ -71,12 +121,12 @@ const plain=(value,fallback)=>{
   return text?markdownText(Array.from(text).slice(0,80).join('')):fallback;
 };
 
-// Only values recorded on the step or its attempt history are used; current role or project settings never fill gaps.
-function actualField(ran,value,requested) {
-  if(!ran || typeof requested!=='string' || typeof value!=='string') return '未确认';
-  const text=plain(value,'');
-  if(!text || value===requested) return '未确认';
-  return text+'（工具回报）';
+// Only explicit tool-reported confirmation recorded on the step or its attempt history is used;
+// initial request values, legacy records without confirmation fields, or current settings never fill gaps.
+function actualField(ran,confirmedValue) {
+  if(!ran || typeof confirmedValue!=='string') return '未确认';
+  const text=plain(confirmedValue,'');
+  return text?text+'（工具回报）':'未确认';
 }
 
 function attemptLine(role,number,kind,item,request) {
@@ -87,8 +137,8 @@ function attemptLine(role,number,kind,item,request) {
   const provider=plain(item.provider || requested.provider,'未提供');
   const requestedModel=plain(requested.model,'未提供');
   const requestedEffort=plain(requested.effort,'未提供');
-  const actualModel=actualField(ran,item.model,requested.model);
-  const actualEffort=actualField(ran,item.effort,requested.effort);
+  const actualModel=actualField(ran,item.confirmedModel);
+  const actualEffort=actualField(ran,item.confirmedEffort);
   return '- '+role+' · 第 '+number+' 次（'+kind+'） · 工具 '+provider+
     ' · 请求模型 '+requestedModel+' · 请求思考程度 '+requestedEffort+
     ' · 实际模型 '+actualModel+' · 实际思考程度 '+actualEffort+' · '+state;
@@ -121,7 +171,8 @@ function executionLines(run) {
 }
 
 function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
-  const run=thread?.runs.find(item=>item.id===runId);
+  const runIndex=thread?.runs.findIndex(item=>item.id===runId);
+  const run=thread?.runs[runIndex];
   const result=run && finalDeliveryView(run).saveableReply;
   if(!result?.id || result.id!==stepId || (result.attempt || 1)!==attempt) {
     throw new Error('这轮最终交付已变化或不可保存，请重新打开任务。');
@@ -137,10 +188,11 @@ function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
   const {commit,pr}=run.gitDelivery || {};
   if(typeof commit==='string' && /^[a-f\d]{40}(?:[a-f\d]{24})?$/i.test(commit)) {
     git.push('- 提交 '+commit);
-    if(pr?.isDraft===true && Number.isSafeInteger(pr.number) && pr.number>0) {
+    if(Number.isSafeInteger(pr?.number) && pr.number>0) {
       const url=typeof pr.url==='string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/i.test(pr.url) &&
         pr.url.endsWith('/'+pr.number)?' · <'+pr.url+'>':'';
-      git.push('- 草稿 PR #'+pr.number+url);
+      const label=pr.isDraft===true?'草稿 PR':'PR';
+      git.push('- '+label+' #'+pr.number+url);
     }
   }
   if(files.length) sections.push('## 改动文件\n\n'+files.map(file=>'- '+codeSpan(file)).join('\n'));
@@ -149,14 +201,16 @@ function buildDeliveryRecord(thread,{runId,stepId,attempt}) {
   const execution=executionLines(run);
   if(execution.length) sections.push('## 职位执行信息\n\n'+execution.join('\n'));
   sections.push('## 最终回复原文');
-  return {defaultPath:suggestedFilename(title),body:sections.join('\n\n')+'\n\n'+result.output};
+  return {runIndex,body:sections.join('\n\n')+'\n\n'+result.output};
 }
 
 async function saveDeliveryRecord(store,ref,choosePath) {
   if(!ref || typeof ref.threadId!=='string' || typeof ref.runId!=='string' || typeof ref.stepId!=='string' ||
     !Number.isSafeInteger(ref.attempt) || ref.attempt<1) throw new Error('请选择要保存的最终交付。');
-  const record=buildDeliveryRecord(store.readArchivedThread(ref.threadId),ref);
-  return saveMarkdownFile({...record,title:'保存交付记录'},choosePath);
+  const thread=store.readArchivedThread(ref.threadId);
+  const {runIndex,body}=buildDeliveryRecord(thread,ref);
+  const defaultPath=manualDeliveryFilename(thread,runIndex);
+  return saveMarkdownFile({title:'保存交付记录',defaultPath,body},choosePath);
 }
 
 async function saveMarkdownFile({title,defaultPath,body},choosePath) {

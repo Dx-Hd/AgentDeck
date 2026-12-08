@@ -1,7 +1,7 @@
 'use strict';
 
 const {codeSpan,saveMarkdownFile,resolveAutomationDeliveryPath}=require('./delivery-record.cjs');
-const {preReviewTestLabels,originalReviewLabels}=require('./verification-results.cjs');
+const {automaticReviewLabels,preReviewTestLabels,originalReviewLabels}=require('./verification-results.cjs');
 
 const ranges={today:'今天',day:'最近 24 小时',week:'最近 7 天'};
 const categories={all:'全部',delivered:'已交付',recovered:'已自动恢复',attention:'需要处理',running:'执行中',skipped:'已跳过'};
@@ -25,16 +25,21 @@ function summaryRow(entry,store) {
   const receipt=entry.deliveryRecord;
   const state=entry.category==='attention' && entry.state==='completed'?'已完成':
     Object.hasOwn(states,entry.state)?states[entry.state]:'';
-  const result=[categories[entry.category],state].filter(Boolean).join(' · ');
+  const result=entry.state==='queued' && entry.waitingForProject===true?'已派出，等待同项目执行结束':
+    [categories[entry.category],state].filter(Boolean).join(' · ');
   const lines=['## '+markdownText(entry.ruleName || '原自动化'),'',
     '- 项目 · '+(entry.project?code(entry.project):'项目未记录'),
-    '- 结果 · '+result,'- 时间 · '+time(entry.at)];
+    '- 结果 · '+result];
+  if(entry.category==='running' && entry.progress) lines.push('- 当前阶段 · '+markdownText(entry.progress));
+  lines.push('- 时间 · '+time(entry.at),'- 触发方式 · '+(entry.trigger==='schedule'?'定时':'手动'));
   const stopReason=entry.category==='attention' || entry.category==='skipped'?entry.recovery?.lastStop?.detail:'';
   const testLabel=preReviewTestLabels[entry.preReviewTest?.state];
   const testAttention=entry.preReviewTest && entry.preReviewTest.recordId===entry.deliveryAttentionRecordId;
   const reasons=new Set([entry.error,testAttention?'':entry.deliveryAttention,stopReason,receipt?.error,receipt?.originalError,receipt?.retryError].filter(Boolean));
   if(reasons.size) lines.push('- 原因 · '+[...reasons].map(markdownText).join(' · '));
   if(entry.deliveryPreview) lines.push('- 交付预览 · '+markdownText(entry.deliveryPreview));
+  const automaticReview=entry.autoReview?.state;
+  if(Object.hasOwn(automaticReviewLabels,automaticReview)) lines.push('- '+automaticReviewLabels[automaticReview]);
   const originalReview=originalReviewLabels[entry.originalReview?.state];
   if(originalReview) lines.push('- '+originalReview);
   if(testLabel) {

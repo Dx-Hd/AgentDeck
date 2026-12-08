@@ -45,8 +45,11 @@ const legacyId = 'legacy-quota-rule';
 const legacy = {occurrence:'manual:legacy-quota', state:'skipped', trigger:'manual', error:genericReason(60), runId:'', threadId:''};
 const modelCalls = [];
 const releaseModel = transport.deferred();
+const releaseSummaryRun = transport.deferred();
+let smokeStore;
 let nextAutomationRead;
 providers.createProviders = store => {
+  smokeStore = store;
   const selected = () => store.settings.get('tools')?.codex || initial;
   const adapters = createProviders(store);
   const project = core('workspace.cjs').ensureSample(process.env.AGENTDECK_SAMPLE_ROOT, path.join(bundle, 'desktop/sample'));
@@ -64,9 +67,9 @@ providers.createProviders = store => {
     findBinary: id => id === 'codex' ? selected() : null,
     async runStep({role, project}) {
       modelCalls.push({role:role.id, project});
-      assert.equal(modelCalls.length, 1);
-      await releaseModel.promise;
-      return {text:'占用项目槽位的职位已完成'};
+      assert.ok(modelCalls.length <= 2);
+      await (modelCalls.length === 1 ? releaseModel : releaseSummaryRun).promise;
+      return {text:'自动化职位已完成'};
     },
     async listModels({provider}) {return {provider, models:[]};},
     async probeTools() {
@@ -78,7 +81,7 @@ providers.createProviders = store => {
   };
 };
 dialog.showOpenDialog = async () => ({canceled:false, filePaths:[next]});
-const summaryFile = path.join(profile, 'quota-summary.md');
+let summaryFile = path.join(profile, 'quota-summary.md');
 dialog.showSaveDialog = async () => ({canceled:false, filePath:summaryFile});
 app.on('browser-window-created', (_event, window) => {window.show = () => {};});
 require(path.join(bundle, 'desktop/main.cjs'));
@@ -274,15 +277,17 @@ async function verify() {
 
   win.showInactive();
   await wait('实际 Electron 窗口可见', () => win.isVisible());
-  const saveRule = async (name, prompt) => {
+  const saveRule = async (name, prompt, reserve = true) => {
     await click('automation-new');
     await wait('新规则编辑窗口', () => read('automation-editor', 'open'));
     await input('automation-name', name);
     await input('automation-text', prompt);
     await input('automation-role', 'developer');
-    await click('automation-codex-reserve-toggle');
-    await wait('新规则保留输入', () => read('automation-codex-reserve-percent', 'tagName'));
-    await input('automation-codex-reserve-percent', '60');
+    if (reserve) {
+      await click('automation-codex-reserve-toggle');
+      await wait('新规则保留输入', () => read('automation-codex-reserve-percent', 'tagName'));
+      await input('automation-codex-reserve-percent', '60');
+    }
     await click('automation-save');
     const saved = await wait(name, async () => (await snapshot()).automations.rules.find(item => item.name === name));
     await wait('规则详情已就绪', () => read('automation-run-'+saved.id, 'tagName'));
@@ -319,6 +324,20 @@ async function verify() {
     const entry = await ruleHistory(failureRule.id);
     return entry?.state === 'queued' && entry.waitingForProject && entry;
   });
+  const summaryRule = await saveRule('摘要排队回归', '项目空闲后开始执行。', false);
+  const ordinaryRuns = [
+    {id:'ordinary-false', name:'普通排队标记为假', details:{waitingForProject:false}},
+    {id:'ordinary-missing', name:'普通排队无标记', details:{}},
+  ];
+  const at = Date.now();
+  smokeStore.save({id:'ordinary-queues', title:'普通排队记录', project, createdAt:at, updatedAt:at,
+    runs:ordinaryRuns.map(({id,name,details}) => ({id, createdAt:at, state:'queued', steps:[], ...details,
+      source:{kind:'automation', id, name, occurrence:'manual:'+id}}))});
+  await click('automation-run-'+summaryRule.id);
+  const queuedSummary = await wait('摘要规则因占用项目槽位而排队', async () => {
+    const entry = await ruleHistory(summaryRule.id);
+    return entry?.state === 'queued' && entry.waitingForProject === true && entry;
+  });
   await click('automation-overview-tab');
   const queuedState = 'overview-state-'+queued.runId;
   await wait('总览说明等待原因', async () => (await read(queuedState, 'textContent')) === waitingLabel);
@@ -326,6 +345,36 @@ async function verify() {
   await wait('等待时可以打开本轮任务', () => read('run-'+queued.runId, 'tagName'));
   await click('return-automation-overview');
   await wait('返回本轮总览记录', async () => (await read(queuedState, 'textContent')) === waitingLabel);
+  await input('automation-overview-range', 'day');
+  await input('automation-overview-project', project);
+  await click('automation-overview-running');
+  async function checkQueueSummary(filename, total, expected) {
+    const count = await wait('总览匹配数更新', () => dom(total => {
+      const filter = document.querySelector('[data-testid="automation-overview-running"]');
+      const value = Number(filter?.querySelector('span')?.textContent);
+      return filter?.getAttribute('aria-pressed') === 'true' && value === total && value;
+    }, total));
+    summaryFile = path.join(profile, filename);
+    await click('automation-overview-save-summary');
+    await wait('保存本阶段运行摘要', async () => fs.existsSync(summaryFile) &&
+      (await read('automation-overview-summary-status', 'textContent')) === '运行摘要已保存。');
+    const summary = fs.readFileSync(summaryFile, 'utf8');
+    const countLine = summary.match(/^- 匹配记录 · .+$/m)?.[0];
+    assert.equal(countLine, '- 匹配记录 · '+count+' 条');
+    assert.equal([...summary.matchAll(/^## /gm)].length, count);
+    const rows = new Map([...summary.matchAll(/^## (.+)\r?\n\r?\n- 项目 · .*\r?\n(- 结果 · .+)$/gm)]
+      .map(([,name,line]) => [name,line]));
+    for (const [name,result] of [[summaryRule.name,expected], ...ordinaryRuns.map(({name}) => [name,'执行中 · 等待中'])]) {
+      const line = rows.get(name);
+      assert.equal(line, '- 结果 · '+result);
+      console.log(`PASS ${filename} · ${countLine} · ## ${name} · ${line}`);
+    }
+  }
+  await wait('总览展示同项目排队和两条普通排队', async () =>
+    (await read('overview-state-'+queuedSummary.runId, 'textContent')) === waitingLabel &&
+    (await Promise.all(ordinaryRuns.map(({id}) => read('overview-state-'+id, 'textContent')))).every(label => label === '等待执行'));
+  await checkQueueSummary('排队时.md', 6, waitingLabel);
+  await click('automation-overview-all');
   releaseModel.resolve();
   const recheck = await wait('项目槽位释放后重新读取额度', () => requests[blockerIndex+3]);
   assert.equal(recheck.binary, next);
@@ -338,6 +387,13 @@ async function verify() {
   failedRecheck.response.reject(new Error('Service unavailable: private@example.test'));
   const failureReason = '无法确认 Codex 剩余额度（保留 60%）。Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。';
   await wait('总览推送显示复查失败已跳过', async () => (await read('overview-state-'+queuedFailure.runId, 'textContent')) === '已跳过');
+  await wait('摘要规则已开始执行', async () => modelCalls.length === 2 && (await ruleHistory(summaryRule.id))?.state === 'running');
+  await click('automation-overview-running');
+  await checkQueueSummary('开始执行后.md', 3, '执行中');
+  releaseSummaryRun.resolve();
+  await wait('摘要规则已完成', async () => (await ruleHistory(summaryRule.id))?.state === 'completed');
+  await click('automation-overview-all');
+  await wait('恢复全部状态后可查看跳过记录', () => read('automation-entry-rule-'+queuedFailure.runId, 'tagName'));
   await click('automation-entry-rule-'+queuedFailure.runId);
   await wait('规则历史显示复查失败说明', () => historyReason(failureRule.id, failureReason));
   const afterFailure = await ruleHistory(failureRule.id);
@@ -353,7 +409,7 @@ async function verify() {
   assert.deepEqual([afterQueue.state, afterQueue.error, afterQueue.threadId, afterQueue.runId],
     ['skipped', queuedReason, queued.threadId, queued.runId]);
   assert.equal((await ruleHistory(blocker.id)).state, 'completed');
-  assert.equal(modelCalls.length, 1);
+  assert.equal(modelCalls.length, 2);
 
   await click('automation-overview-tab');
   await wait('运行总览筛选器', () => read('automation-overview-project', 'tagName'));
@@ -369,13 +425,14 @@ async function verify() {
   for (const entry of skips) {
     assert.equal(await wait('筛选后回看本次记录', () => readOverviewReason(entry)), entry.error);
   }
+  summaryFile = path.join(profile, 'quota-summary.md');
   await click('automation-overview-save-summary');
   await wait('运行摘要保存成功', async () => (await read('automation-overview-summary-status','textContent')) === '运行摘要已保存。');
   const summary = fs.readFileSync(summaryFile,'utf8').replace(/\\([^\r\n])/g,'$1');
   for (const entry of skips) assert.ok(summary.includes(entry.error), entry.error);
   await click('automation-entry-rule-'+overviewId(afterQueue));
   await wait('总览返回规则重新显示原说明', async () => (await read(waitingHistory,'textContent'))?.includes(queuedReason));
-  assert.deepEqual([requests.length, modelCalls.length, (await snapshot()).threads.length], [blockerIndex+5,1,3]);
+  assert.deepEqual([requests.length, modelCalls.length, (await snapshot()).threads.length], [blockerIndex+5,2,5]);
 
   await click('automation-open-'+queued.runId);
   const queuedRun = 'run-'+queued.runId;
@@ -429,7 +486,7 @@ async function verify() {
         initialSkips.slice().reverse().map(entry => [entry.occurrence,entry.error]));
       assert.deepEqual(saved.history.at(-1).codexQuota.windows,
         [{kind:'primary',windowDurationMins:300,resetsAt:firstReset,remainingPercentText:'78'}]);
-      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 3);
+      assert.equal(db.prepare('SELECT COUNT(*) AS total FROM threads').get().total, 5);
       const archived = JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(queued.threadId).body).runs[0];
       assert.equal(archived.error, queuedReason);
       assert.deepEqual(archived.codexQuota.windows,
@@ -437,7 +494,7 @@ async function verify() {
       return true;
     });
   } finally {db.close();}
-  assert.equal(modelCalls.length, 1);
+  assert.equal(modelCalls.length, 2);
   console.log('PASS Codex quota card: idle with the default project, manual and duplicate clicks, loading, window labels and reset, login error and retry, stale navigation and CLI responses, window close.');
   console.log('PASS 自动化额度保留：预约跳过覆盖有效重置时间、缺失时间、两个触线窗口和已到期时间；同项目排队后按复查结果跳过；历史、总览筛选、导出和原对话保留本次说明；退出取消未完成的预约读取。');
   console.log('PASS 自动化额度读取说明：六种已知状态、未知状态、读取抛错、旧记录和排队复查失败均核对规则历史与总览的文本，跳过和取消均无额外模型调用。');

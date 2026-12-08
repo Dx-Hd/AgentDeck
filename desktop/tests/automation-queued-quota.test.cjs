@@ -35,6 +35,11 @@ const {saveAutomationOverviewSummary}=require('../core/automation-overview-summa
 const {WorkspaceFeed}=require('../core/workspace-feed.cjs');
 
 const usage=usedPercent=>({rateLimits:{primary:{usedPercent:5},secondary:{usedPercent}}});
+async function archivedStatus(store,threadId) {
+  const {runStatusView}=await import('../ui/run-status-view.mjs');
+  return runStatusView(store.readArchivedThread(threadId));
+}
+
 async function waitFor(read) {
   for(let count=0;count<500;count++) {
     const value=read();
@@ -152,6 +157,11 @@ test('same-project rules use the original reserve, preserve the skipped receipt,
   const archived=f.store.readArchivedThread(second.threadId).runs[0];
   assert.equal(archived.error,reason);
   assert.deepEqual(archived.codexQuota,skipped.codexQuota);
+  const status=await archivedStatus(f.store,second.threadId);
+  assert.equal(status.runId,second.runId);
+  assert.equal(status.stageLabel,'已跳过');
+  assert.deepEqual([status.completedSteps,status.totalSteps],[0,1]);
+  assert.equal(status.receiptLabel,'暂无回执');
   assert.equal(f.latest(guarded).error,reason);
   assert.deepEqual([f.latest(guarded).state,f.latest(guarded).threadId,f.latest(guarded).runId],['skipped',second.threadId,second.runId]);
   const filters={range:'day',project:f.project,category:'skipped'};
@@ -223,6 +233,7 @@ test('a scheduled rule in another project still starts directly while the first 
   assert.equal(f.latest(failing).waitingForProject,undefined);
   const failedRow=f.automations.readOverview({category:'attention'}).entries.find(entry=>entry.runId===failure.runId);
   assert.deepEqual([failedRow.state,failedRow.error,failedRow.waitingForProject],['failed','受控职位失败',undefined]);
+  assert.equal((await archivedStatus(f.store,failure.threadId)).stageLabel,'待处理 · 执行失败');
   assert.deepEqual(f.models,[f.project,other,f.project,f.project]);
 });
 
@@ -297,6 +308,7 @@ test('cancelling in the queue, cancelling a pending recheck, and exiting cannot 
     await waitFor(()=>[first,ids,next].every(task=>f.engine.resolve(task).run.finishedAt) && f.engine.busyProjects.size===0);
     assert.equal(f.latest(rule).state,'cancelled');
     assert.equal(f.latest(rule).error,'已停止派活。');
+    if(action!=='exit during recheck') assert.equal((await archivedStatus(f.store,ids.threadId)).stageLabel,'已停止');
     assert.equal(f.automations.readOverview({category:'skipped'}).entries.find(entry=>entry.runId===ids.runId).error,'已停止派活。');
     assert.equal(f.latest(rule).waitingForProject,undefined);
     assert.equal(f.engine.resolve(ids).run.verifications,undefined);

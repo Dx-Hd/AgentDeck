@@ -1,6 +1,7 @@
 'use strict';
 
 const {modelSettings} = require('./store.cjs');
+const {projectConflictFallbackFor} = require('./provider-errors.cjs');
 
 function requestedProfile(step) {
   const {provider, model = '', effort = ''} = step.role || step;
@@ -27,12 +28,20 @@ function requeueStep(step, replacement) {
   const attempt = step.attempt || 1;
   const attempted = Boolean(step.startedAt || step.state === 'failed' || step.output || step.rawOutput);
   if (attempted) {
+    const projectConflictFallback=projectConflictFallbackFor(step);
     (step.attemptHistory ||= []).push({
       attempt, state:step.state, provider:step.provider, model:step.model, effort:step.effort,
+      ...(step.confirmedModel?{confirmedModel:step.confirmedModel}:{}),
+      ...(step.confirmedEffort?{confirmedEffort:step.confirmedEffort}:{}),
       requested:requestedProfile(step), startedAt:step.startedAt, finishedAt:step.finishedAt,
       error:step.error || step.detail || '', files:[...(step.files || [])],
+      ...(step.unverifiedFileChanges?.length?{unverifiedFileChanges:step.unverifiedFileChanges}:{}),
       ...(step.verdict?{verdict:step.verdict}:{}),
       ...(step.preReviewVerificationId?{preReviewVerificationId:step.preReviewVerificationId}:{}),
+      ...(step.namedBrowserVerificationId?{namedBrowserVerificationId:step.namedBrowserVerificationId}:{}),
+      ...(step.namedBrowserReview?{namedBrowserReview:step.namedBrowserReview}:{}),
+      ...(projectConflictFallback?{projectConflictFallback:structuredClone(projectConflictFallback)}:{}),
+      ...(step.executionScope?{executionScope:step.executionScope}:{}),
       ...(step.reviewSessionRecovery?{reviewSessionRecovery:{...step.reviewSessionRecovery}}:{}),
       ...(step.summarySessionRecovery?{summarySessionRecovery:{...step.summarySessionRecovery}}:{}),
       ...(step.failure?{failure:{...step.failure}}:{}),...(step.sessionId?{sessionId:step.sessionId}:{}),
@@ -40,12 +49,21 @@ function requeueStep(step, replacement) {
     });
   }
   step.attempt = attempted ? attempt + 1 : attempt;
+  delete step.projectConflictFallback;
   delete step.reviewVerificationId;
   delete step.savedReviewQuota;
   delete step.preReviewVerificationId;
+  delete step.preReviewModelSwitch;
+  delete step.preReviewEvidenceReuse;
+  delete step.namedBrowserVerificationId;
+  delete step.namedBrowserReview;
+  delete step.executionScope;
   delete step.reviewSessionRecovery;
   delete step.summarySessionRecovery;
   delete step.handoffUnsafe;
+  delete step.unverifiedFileChanges;
+  delete step.confirmedModel;
+  delete step.confirmedEffort;
   if (replacement) {
     // This is the step's run-time snapshot. A new delegation can resume the
     // same assignment with it. Other scheduled steps keep their own snapshot.

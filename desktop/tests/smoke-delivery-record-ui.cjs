@@ -5,7 +5,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
-const {app,BrowserWindow,clipboard,dialog}=require('electron');
+const {app,BrowserWindow,clipboard,dialog,screen}=require('electron');
 
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-delivery-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
@@ -25,9 +25,17 @@ for(const folder of [project,exportsDir]) fs.mkdirSync(folder);
 fs.copyFileSync(path.join(__dirname,'fixtures/copy-delivery-cli.cjs'),adapter);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const store=new Store(path.join(profile,'workspace.sqlite'));
-const now=Date.now(),threadId='delivery-chat',title='首轮界面交付',reply='  中文原话 🧭\r\n\r\n- 可打开的 Markdown  \r\n';
-const directTitle='单职位旧轮交付',directReply='  开发工程师直接完成 🧭\r\n\r\n- 保留原文  \r\n';
+const now=Date.now(),threadId='delivery-chat',title='复核交付',reply='  中文原话 🧭\r\n\r\n- 可打开的 Markdown  \r\n';
+const directTitle='整理清单',directReply='  开发工程师直接完成 🧭\r\n\r\n- 保留原文  \r\n';
 const commit='a'.repeat(40);
+const prUrl='https://github.com/example/app/pull/22';
+const formalPrRuns=['OPEN','MERGED','CLOSED'].map(state=>({
+  state,id:'formal-pr-'+state.toLowerCase(),title:'正式 PR '+state,reply:'  正式评审 '+state+' 🧭\r\n\r\n- 保留原文  \r\n',
+}));
+const history=[
+  {commit:'abcdef12'+'34567890'.repeat(4),failure:{name:'原任务检查',excerpt:'第一次失败日志\n构建退出码 1'}},
+  {commit:'def12345'+'6789abcd'.repeat(7),failure:{name:'返工检查',excerpt:'第二次失败日志\n测试断言失败'}},
+];
 const round=(id,prompt,output,properties={})=>({id,prompt,createdAt:now-5000,finishedAt:now-1000,state:'completed',steps:[
   {id:id+'-work',roleId:'developer',roleName:'开发工程师',access:'write',state:'completed',output:'实施过程',
     diff:'--- a/docs/记录.md\n+++ b/docs/记录.md\n@@ -1 +1 @@\n-旧\n+新'},
@@ -49,11 +57,11 @@ try {
         startedAt:now-3000,finishedAt:now-2000,log:'运行日志内容'},
       {id:'early-browser',kind:'browser',state:'passed',results:[{state:'passed'}]},
     ],
-    gitDelivery:{commit,pr:{number:22,isDraft:true,url:'https://github.com/example/app/pull/22'}}}),
+    gitDelivery:{commit,history,pr:{number:22,isDraft:true,url:prUrl}}}),
     {id:'direct',prompt:directTitle,createdAt:now-4200,finishedAt:now-2100,state:'completed',steps:[
       {id:'direct-work',roleId:'developer',roleName:'开发工程师',kind:'work',access:'write',state:'completed',attempt:1,output:directReply},
     ]},
-    round('later','后续界面交付','后续回复'),
+    round('later',title,'后续回复'),
     round('unfinished','未完成','未交付',{state:'failed'}),
     round('attention','仍需处理','有正文但审查未通过',{deliveryChecks:[{state:'failed'}]}),
     singleVerificationFailure('direct-test-failed'),
@@ -63,6 +71,9 @@ try {
     ]}),
     round('parallel','并行待采纳','待采纳',{parallel:{state:'ready',branches:[],checks:[]}}),
     round('proposal','网页草稿','草稿回复',{proposalId:'draft'}),
+    ...formalPrRuns.map(({state,id,title,reply})=>round(id,title,reply,{
+      gitDelivery:{commit,pr:{number:22,state,isDraft:false,url:prUrl}},
+    })),
   ]});
 } finally {store.close();}
 
@@ -87,6 +98,76 @@ async function wait(label,read) {
     await delay(40);
   }
   throw new Error('等待超时：'+label);
+}
+
+const displayId=process.env.AGENTDECK_UI_TEST_DISPLAY_ID?.trim();
+const inactive=process.env.AGENTDECK_UI_TEST_PRESERVE_FOCUS==='1' && process.env.AGENTDECK_UI_TEST_NATIVE_FOCUS!=='1';
+
+function checkWindow(win) {
+  assert.equal(win.isVisible(),true);
+  if(inactive) assert.equal(win.isFocused(),false,'Git 交付专项窗口应保持未激活');
+  if(displayId) {
+    const display=screen.getDisplayMatching(win.getBounds());
+    assert.equal(display.id,Number(displayId));
+    if(inactive) assert.ok(display.bounds.x>screen.getPrimaryDisplay().bounds.x,'Git 交付专项窗口应位于右侧副屏');
+  }
+}
+
+async function verifyGitHistory(win,dom,read,click) {
+  const wasVisible=win.isVisible();
+  const rows='[data-testid="git-delivery"] details.git-ci-log';
+  const rowAt=(index,tag)=>dom((rows,index,tag)=>{
+    const row=document.querySelectorAll(rows)[index];
+    const element=row.querySelector(tag);
+    return {open:row.open,text:element.textContent,visible:element.checkVisibility()};
+  },rows,index,tag);
+  async function clickHistoryControl(index,tag) {
+    const clicked=await dom((rows,index,tag)=>{
+      const node=document.querySelectorAll(rows)[index].querySelector(tag);
+      if(!node.checkVisibility() || node.disabled) return false;
+      node.click();
+      return true;
+    },rows,index,tag);
+    assert.ok(clicked,tag+' 应可点击');
+  }
+  await wait('本轮 Git 交付入口',()=>read('open-git-early'));
+  await click('open-git-early');
+  await wait('Git 交付面板',()=>read('git-delivery-sha'));
+  if(!wasVisible) win.showInactive();
+  try {
+    await wait('Git 交付专项窗口可见',()=>win.isVisible());
+    checkWindow(win);
+    const expectedLengths=[40,64];
+    const summaries=history.map(({commit,failure})=>'上次提交 '+commit.slice(0,8)+' · '+failure.name);
+    assert.equal(await dom(rows=>document.querySelectorAll(rows).length,rows),history.length);
+    for(const [index,previous] of history.entries()) {
+      assert.deepEqual(await rowAt(index,'summary'),{open:false,text:summaries[index],visible:true});
+      assert.equal((await rowAt(index,'button')).visible,false);
+      await clickHistoryControl(index,'summary');
+      assert.deepEqual(await rowAt(index,'code'),{open:true,text:previous.commit,visible:true});
+      assert.deepEqual(await rowAt(index,'button'),{open:true,text:'复制完整提交号',visible:true});
+      const before=clipboardWrites.length;
+      await clickHistoryControl(index,'button');
+      await wait('历史提交复制反馈 '+expectedLengths[index],async()=>(await rowAt(index,'[role="status"]')).text==='已复制');
+      assert.deepEqual(clipboardWrites.slice(before),[previous.commit]);
+      assert.equal(clipboardWrites[before].length,expectedLengths[index]);
+      assert.equal(await read('git-delivery-sha'),commit);
+      for(let checked=0;checked<=index;checked++) {
+        assert.deepEqual(await rowAt(checked,'summary'),{open:true,text:summaries[checked],visible:true});
+        assert.deepEqual(await rowAt(checked,'pre'),{open:true,text:history[checked].failure.excerpt,visible:true});
+      }
+      checkWindow(win);
+    }
+    for(const [index,summary] of summaries.entries()) {
+      await clickHistoryControl(index,'summary');
+      assert.deepEqual(await rowAt(index,'summary'),{open:false,text:summary,visible:true});
+    }
+    checkWindow(win);
+    console.log('PASS Git 交付历史：DOM 点击经原复制 IPC，逐字核对隔离剪贴板中的 40 位、64 位提交号；两条 8 位短号、对应失败日志及顶部当前提交号正确。'+
+      (displayId && inactive?'右侧副屏 '+displayId+' 可见且未激活。':''));
+  } finally {
+    if(!wasVisible) win.hide();
+  }
 }
 
 async function verify() {
@@ -140,7 +221,7 @@ async function verify() {
   }
 
   try {
-    await chooseSavePath(1,{canceled:true,filePath:''});
+    await chooseSavePath(1,{canceled:true,filePath:''},'save-delivery-later',title+'-第3轮');
     assert.deepEqual(fs.readdirSync(exportsDir),[]);
     assert.equal(await dom(()=>document.querySelector('.notice')?.textContent),undefined);
     assert.equal(await read(entry),'保存交付记录');
@@ -149,6 +230,32 @@ async function verify() {
     await chooseSavePath(2,{canceled:false,filePath:destination});
     await wait('保存成功提示',()=>dom(()=>document.querySelector('.notice[role="status"]')?.textContent==='交付记录已保存。'));
     await chooseSavePath(3,{canceled:false,filePath:directDestination},directEntry,directTitle);
+
+    const wasVisible=win.isVisible();
+    if(!wasVisible) win.showInactive();
+    try {
+      await wait('正式 PR 保存窗口可见',()=>win.isVisible());
+      checkWindow(win);
+      for(const [index,{state,id,title,reply}] of formalPrRuns.entries()) {
+        const button='save-delivery-'+id;
+        assert.equal(await dom((id,button)=>document.querySelector(
+          '[data-testid="final-result-'+id+'"] [data-testid="'+button+'"]')?.textContent,id,button),'保存交付记录');
+        const filePath=path.join(exportsDir,state+'.md');
+        await chooseSavePath(4+index,{canceled:false,filePath},button,title);
+        const bytes=fs.readFileSync(filePath);
+        const [meta,raw]=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes).split('## 最终回复原文\n\n');
+        assert.ok(meta.startsWith('# '+title+'\n\n'),state);
+        assert.equal(meta.split('## Git 交付\n\n')[1]?.split('\n\n')[0],'- 提交 '+commit+'\n- PR #22 · <'+prUrl+'>',state);
+        assert.equal(raw,reply,state);
+        assert.deepEqual(bytes.subarray(-Buffer.byteLength(reply)),Buffer.from(reply,'utf8'),state);
+        checkWindow(win);
+      }
+      console.log('PASS · 正式 PR 交付记录专项：'+
+        (displayId && inactive?'右侧副屏 '+displayId+' 可见且未激活；':'')+
+        'OPEN、MERGED、CLOSED 均从任务对话保存，已核对 PR #22 及链接、完整提交号和最终回复字节。');
+    } finally {
+      if(!wasVisible) win.hide();
+    }
   } finally {
     dialog.showSaveDialog=originalShowSaveDialog;
   }
@@ -164,9 +271,12 @@ async function verify() {
   assert.doesNotMatch(content,/后续回复|内部原文|实施过程|运行日志内容/);
   assert.deepEqual(fs.readFileSync(directDestination),Buffer.from(
     '# '+directTitle+'\n\n完成时间 · '+new Date(now-2100).toISOString()+'\n\n## 最终回复原文\n\n'+directReply,'utf8'));
-  assert.deepEqual(fs.readdirSync(exportsDir).sort(),[path.basename(destination),path.basename(directDestination)].sort());
+  assert.deepEqual(fs.readdirSync(exportsDir).sort(),[
+    path.basename(destination),path.basename(directDestination),...formalPrRuns.map(({state})=>state+'.md'),
+  ].sort());
   console.log('PASS 单职位旧轮最终正文仅显示一个保存按钮，DOM 点击经 IPC 实际写入完整 UTF-8 Markdown。');
-  console.log('PASS Electron 交付记录 DOM 点击与 IPC，保存对话框参数、取消无写入、隔离目录实际写入、旧轮 UTF-8 原文及证据、成功反馈。');
+  console.log('PASS Electron 交付记录 DOM 点击与 IPC，按第 3、1、2 轮顺序核对建议名 '+
+    title+'-第3轮.md、'+title+'.md、'+directTitle+'.md；取消无写入，改名后实际保存并核对 UTF-8 原文及证据。');
 
   const send=text=>dom((threadId,text)=>window.agentDeck.send({threadId,text}),threadId,text);
   const readRun=runId=>dom(async (threadId,runId)=>{
@@ -232,6 +342,7 @@ async function verify() {
   assert.deepEqual(clipboardWrites,[summary.output,direct.output]);
   assert.equal(await status(multiId),'已复制');
   console.log('PASS Electron 隔离剪贴板：执行中、待处理、无正文无复制入口。多职位长回复和普通单职位回复与实际 CLI 回执正文逐字一致，保留换行，逐轮提示成功、失败和重试结果。');
+  await verifyGitHistory(win,dom,read,click);
 }
 
 verify().finally(()=>{clipboard.writeText=originalWriteText;})

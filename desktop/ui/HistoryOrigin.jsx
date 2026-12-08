@@ -1,5 +1,5 @@
 import React,{createContext,useContext,useLayoutEffect,useRef} from 'react';
-import {receiptId} from '../core/history-search-content.cjs';
+import {receiptId,searchableWriteConflictPaths} from '../core/history-search-content.cjs';
 import {attemptDisplayError,summaryRecoveryVisibleErrors} from '../core/summary-recovery-view.cjs';
 
 export const HistoryHitContext=createContext(null);
@@ -28,6 +28,13 @@ export function hasHistoryOrigin(hit,thread) {
     if((anchor==='step' || anchor==='attempt') && path?.length===2 && path[0]==='summarySessionRecovery') {
       const visible=summaryRecoveryVisibleErrors(record.summarySessionRecovery,record.state,anchor==='attempt'?attemptDisplayError(record):record.error);
       if(!Object.hasOwn(visible,path[1])) return false;
+    }
+    if((anchor==='step' || anchor==='attempt') && path?.[0]==='unverifiedFileChanges') {
+      if(hit.field!=='file' || path.length!==4 || path[2]!=='paths' ||
+        !searchableWriteConflictPaths(record,thread.project).some(({recordIndex,pathIndex})=>recordIndex===path[1] && pathIndex===path[3])) return false;
+    }
+    if(anchor==='verification' && path?.length===1 && path[0]==='stderrExcerpt') {
+      if(!(record.kind==='test' && record.workbenchTest && record.state==='failed')) return false;
     }
     return matchInSource(hit,sourceValue(hit,record,anchor))>=0;
   };

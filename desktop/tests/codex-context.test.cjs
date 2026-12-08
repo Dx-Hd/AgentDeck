@@ -155,6 +155,19 @@ test('Codex reports current sandbox blockers across model, service, and tool res
   }
 });
 
+test('Codex does not submit a named draft prompt when the runtime sandbox cannot start',async t=>{
+  const client=adapter(t,(method,params)=>{
+    if(method!=='command/exec') return;
+    assert.equal(params.cwd,project);
+    assert.deepEqual(params.sandboxPolicy,{type:'readOnly',networkAccess:false});
+    return {exitCode:1,stdout:'',stderr:'app runtime provisioning service is unavailable'};
+  });
+  await assert.rejects(client.runCodex({...options,prompt:'review',namedScope:{directory:project},onUpdate:()=>{}}),
+    /app runtime provisioning service is unavailable/u);
+  assert.ok(client.methods.includes('command/exec'));
+  assert.ok(!client.methods.includes('turn/start'));
+});
+
 test('Codex steers the active turn by ID and requires a matching acknowledgment',async t=>{
   const active=Promise.withResolvers();
   let registered;

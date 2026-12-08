@@ -18,5 +18,8 @@
 .git-delivery .small-button { justify-self: start; }
 .git-ci-log { min-width: 0; font-size: 12px; }
 .git-ci-log pre { max-height: 200px; overflow: auto; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-history-commit { justify-content: flex-start; margin-top: 7px; }
+.git-history-commit code { min-width: 0; overflow-wrap: anywhere; }
+.git-history-commit [role="status"] { color: var(--text-secondary); }
 .git-delivery-run { display: flex; align-items: center; gap: 8px; margin: 12px 14px 0; font-size: 12px; }
 .git-delivery-run select { min-width: 0; }

@@ -1,0 +1,424 @@
+:root {
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --surface: light-dark(#f4f6fa, #12151e);
+  --sidebar: light-dark(#e9eef6, #141924);
+  --raised: light-dark(#fcfdff, #1e2533);
+  --hover: light-dark(#e4eaf5, #263042);
+  --selected: light-dark(#dbe7fa, #233551);
+  --border: light-dark(#cbd5e5, #333e51);
+  --border-subtle: light-dark(#dce3ee, #272f3f);
+  --border-strong: light-dark(#9fadc3, #5a6a85);
+  --text: light-dark(#192233, #eef2fb);
+  --text-secondary: light-dark(#414e63, #c0cadd);
+  --text-muted: light-dark(#526178, #9eacc3);
+  --disabled-bg: light-dark(#e0e7f1, #283345);
+  --disabled-text: light-dark(#5d6c81, #a1abc1);
+  --message-bg: light-dark(#e1ebf8, #23324a);
+  --code-bg: light-dark(#e9eff7, #171f2f);
+  --scroll-thumb: light-dark(#b2c0d5, #536683);
+
+  --glass-blue: light-dark(#345da7, #a8c4ff);
+  --glass-highlight: light-dark(#fffffff0, #bed0fa19);
+  --glass-edge: light-dark(#a2b1ca85, #91a6d32e);
+  --glass-ambient: light-dark(#acbef259, #4268a745);
+  --glass-depth: light-dark(#a9bdd63b, #354f842c);
+  --glass-panel: light-dark(#f9fbfff0, #1c2331f2);
+  --glass-frame: light-dark(#f7f9fce3, #141922e8);
+  --glass-inset: light-dark(#f7f9fdd9, #151b26ee);
+  --glass-shadow: light-dark(#34456515, #070a125c);
+  --glass-radius: 16px;
+  --glass-control-radius: 9px;
+
+  --aui-font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --aui-ink: var(--text);
+  --aui-muted: var(--text-secondary);
+  --aui-surface: var(--raised);
+  --aui-subtle: var(--hover);
+  --aui-border: var(--border);
+  --aui-border-strong: var(--border-strong);
+  --aui-primary: var(--accent);
+  --aui-on-primary: var(--on-accent);
+  --aui-focus: var(--focus);
+  --aui-radius: var(--glass-control-radius);
+  --aui-radius-lg: var(--glass-radius);
+  --aui-danger: var(--danger);
+  --aui-danger-soft: var(--danger-bg);
+  --aui-success: var(--success);
+  --aui-success-soft: var(--success-bg);
+  --aui-warning: var(--warning);
+  --aui-warning-soft: var(--warning-bg);
+  --aui-info: var(--info);
+  --aui-info-soft: var(--info-bg);
+}
+
+:root:is([data-accent="blue"], [data-accent="teal"], [data-accent="violet"]) {
+  --glass-blue: var(--accent);
+}
+
+.app-layout {
+  gap: 10px;
+  padding: 10px;
+  background:
+    radial-gradient(ellipse at 70% -38%, var(--glass-ambient), transparent 66%),
+    radial-gradient(ellipse at 100% 112%, var(--glass-depth), transparent 59%),
+    var(--surface);
+}
+
+.app-layout > :is(.sidebar, .main-pane, .project-panel) {
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--glass-radius);
+  box-shadow: inset 0 1px var(--glass-highlight), 0 6px 22px var(--glass-shadow);
+}
+
+.app-layout > .sidebar {
+  background: linear-gradient(155deg, var(--glass-panel), var(--sidebar) 70%);
+}
+
+.app-layout > .main-pane {
+  background: linear-gradient(155deg, var(--glass-frame), var(--surface) 73%);
+}
+
+.app-layout > .project-panel {
+  background: var(--glass-panel);
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -.25px;
+}
+
+.brand .deck-mark {
+  color: var(--glass-blue);
+  background: color-mix(in srgb, var(--glass-blue) 13%, var(--raised));
+  box-shadow: inset 0 1px var(--glass-highlight), inset 0 0 0 1px var(--glass-edge);
+}
+
+.new-task.ui-buttonc {
+  height: 36px;
+  justify-content: flex-start;
+  border-radius: var(--glass-control-radius);
+}
+
+.new-task.ui-buttonc .ui-buttonc__label {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 8px;
+}
+
+.new-task.ui-buttonc kbd {
+  color: inherit;
+  border-color: color-mix(in srgb, currentColor 24%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.side-nav button.active,
+.sidebar-settings.active,
+.history-item.active {
+  color: var(--text);
+  background: linear-gradient(105deg, color-mix(in srgb, var(--glass-blue) 21%, transparent), var(--selected));
+  box-shadow: inset 0 0 0 1px var(--glass-edge);
+}
+
+.side-nav button.active {
+  box-shadow: inset 2px 0 var(--glass-blue), inset 0 0 0 1px var(--glass-edge);
+}
+
+:is(.side-nav button.active, .sidebar-settings.active, .history-item.active) .icon {
+  color: var(--glass-blue);
+}
+
+.sidebar-bottom {
+  border-color: var(--border-subtle);
+}
+
+.topbar,
+.project-panel-bar {
+  border-color: var(--glass-edge);
+  background: linear-gradient(110deg, var(--glass-panel), var(--glass-frame));
+  border-radius: calc(var(--glass-radius) - 1px) calc(var(--glass-radius) - 1px) 0 0;
+  backdrop-filter: blur(16px);
+}
+
+.topbar {
+  min-height: 62px;
+}
+
+.topbar h1 {
+  font-size: clamp(16px, 1.5vw, 21px);
+  font-weight: 670;
+  letter-spacing: -.025em;
+}
+
+.topbar .breadcrumb {
+  font-size: 12px;
+}
+
+.project-panel-bar .project-tabs {
+  background: transparent;
+  gap: 3px;
+  padding: 0;
+}
+
+.project-tabs button[aria-selected="true"] {
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--glass-edge);
+}
+
+.project-panel-actions .ui-buttonc {
+  width: 26px;
+  height: 28px;
+}
+
+.inspector-btn,
+.round-trigger,
+.effort-trigger,
+.overview-back.subtle {
+  border-radius: var(--glass-control-radius);
+}
+
+.composer,
+.round-panel,
+.mention-picker {
+  border-color: var(--glass-edge);
+  background: var(--glass-panel);
+  box-shadow: inset 0 1px var(--glass-highlight), 0 8px 24px var(--glass-shadow);
+}
+
+.composer:focus-within {
+  border-color: var(--accent-line);
+  box-shadow: inset 0 1px var(--glass-highlight), 0 0 0 2px var(--focus-glow), 0 14px 35px var(--glass-shadow);
+}
+
+.composer .ui-buttonc {
+  --aui-surface: var(--glass-panel);
+}
+
+.composer .send.ui-buttonc {
+  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+}
+
+.is-empty .welcome .deck-mark.large {
+  box-shadow: inset 0 0 0 1px var(--glass-edge), 0 10px 24px var(--glass-shadow);
+}
+
+.user-bubble {
+  border: 1px solid var(--glass-edge);
+  background: linear-gradient(145deg, var(--message-bg), var(--glass-panel));
+  box-shadow: inset 0 1px var(--glass-highlight);
+}
+
+.appearance-page {
+  background:
+    radial-gradient(ellipse at 83% 0%, var(--glass-ambient), transparent 52%),
+    linear-gradient(155deg, var(--glass-frame), var(--surface) 76%);
+  border-radius: 0 0 calc(var(--glass-radius) - 1px) calc(var(--glass-radius) - 1px);
+}
+
+.appearance-content {
+  max-width: 900px;
+  padding-top: clamp(21px, 3.8vw, 40px);
+}
+
+.appearance-header {
+  margin-bottom: 23px;
+}
+
+.appearance-header h2 {
+  font-size: 26px;
+  font-weight: 670;
+}
+
+.appearance-theme-grid {
+  padding: clamp(8px, 1.6cqi, 13px);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--glass-radius);
+  background:
+    radial-gradient(ellipse at 92% -20%, var(--glass-ambient), transparent 60%),
+    linear-gradient(150deg, var(--glass-panel), var(--glass-inset));
+  box-shadow: inset 0 1px var(--glass-highlight), 0 8px 22px var(--glass-shadow);
+}
+
+.appearance-theme-face {
+  border-color: var(--glass-edge);
+  background: var(--glass-inset);
+}
+
+.appearance-thumbnail {
+  border-radius: 7px;
+}
+
+.appearance-mini-window {
+  background: linear-gradient(148deg, var(--mini-surface), var(--mini-message));
+}
+
+.appearance-mini-window.mini-light {
+  --mini-surface: #eff4fe;
+  --mini-side: #e1e9f7;
+  --mini-border: #bdcde7;
+  --mini-message: #cfddf5;
+  --mini-line: #a2b5d1;
+  --mini-ink: #47618a;
+}
+
+.appearance-mini-window.mini-dark {
+  --mini-surface: #172335;
+  --mini-side: #131d30;
+  --mini-border: #395578;
+  --mini-message: #31476a;
+  --mini-line: #7088ad;
+  --mini-ink: #afc9f6;
+}
+
+.appearance-row {
+  padding: 15px 17px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--glass-radius) var(--glass-radius) 0 0;
+  background: var(--glass-panel);
+  box-shadow: inset 0 1px var(--glass-highlight);
+}
+
+.appearance-row + .appearance-row {
+  border-top: 0;
+  border-radius: 0 0 var(--glass-radius) var(--glass-radius);
+  box-shadow: none;
+}
+
+.appearance-type-preview {
+  margin-top: 13px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--glass-radius);
+  background: var(--glass-inset);
+}
+
+.tool-card,
+.role-card,
+.editor-dialog {
+  border-color: var(--glass-edge);
+  background: var(--glass-panel);
+}
+
+.tool-card,
+.role-card {
+  box-shadow: inset 0 1px var(--glass-highlight), 0 8px 25px var(--glass-shadow);
+}
+
+.tool-card .connection-check[data-state] {
+  padding: clamp(14px, 2vw, 22px);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--glass-radius);
+  background:
+    radial-gradient(ellipse at 100% 0%, var(--glass-ambient), transparent 61%),
+    linear-gradient(151deg, var(--glass-panel), var(--glass-inset));
+  box-shadow: inset 0 1px var(--glass-highlight), 0 9px 20px var(--glass-shadow);
+  container-type: inline-size;
+}
+
+.tool-card .connection-check[data-state] h3 {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.tool-card .connection-check[data-state] .connection-heading button {
+  padding-inline: 11px;
+  border-color: var(--glass-edge);
+  border-radius: 999px;
+  background: var(--glass-inset);
+  white-space: nowrap;
+}
+
+.tool-card .connection-check[data-state] .connection-heading button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.codex-rate-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 178px), 1fr));
+  gap: 10px;
+  margin: 13px 0 0;
+  padding: 0;
+  background: none;
+}
+
+.codex-rate-windows li {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--glass-edge);
+  border-radius: calc(var(--glass-radius) - 3px);
+  background: var(--glass-inset);
+  box-shadow: inset 0 1px var(--glass-highlight);
+}
+
+.codex-rate-windows li + li {
+  margin-top: 0;
+}
+
+.codex-rate-windows li strong {
+  color: var(--text-secondary);
+}
+
+.codex-rate-windows li > span {
+  font-size: clamp(19px, 4cqi, 27px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 660;
+  line-height: 1.26;
+  letter-spacing: -.025em;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.codex-rate-windows time {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 730px) {
+  .app-layout {
+    gap: 0;
+    padding: 0;
+  }
+
+  .app-layout > :is(.sidebar, .main-pane, .project-panel) {
+    border-radius: 0;
+  }
+
+  .topbar { min-height: 54px; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .app-layout,
+  .app-layout > :is(.sidebar, .main-pane, .project-panel),
+  :is(.topbar, .project-panel-bar, .appearance-page, .appearance-theme-grid,
+      .tool-card .connection-check[data-state]) {
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .app-layout,
+  .app-layout > :is(.sidebar, .main-pane, .project-panel),
+  :is(.topbar, .project-panel-bar, .appearance-page, .appearance-theme-grid,
+      .tool-card .connection-check[data-state]) {
+    background: Canvas;
+    backdrop-filter: none;
+  }
+
+  :is(.side-nav button.active, .sidebar-settings.active, .history-item.active) {
+    color: HighlightText;
+    background: Highlight;
+  }
+
+  :is(.side-nav button.active, .sidebar-settings.active, .history-item.active) .icon {
+    color: inherit;
+  }
+}

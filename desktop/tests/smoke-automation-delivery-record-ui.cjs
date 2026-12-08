@@ -3,10 +3,12 @@
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
 const fs=require('node:fs');
+const http=require('node:http');
 const os=require('node:os');
 const path=require('node:path');
+const {DatabaseSync}=require('node:sqlite');
 const {setTimeout:delay}=require('node:timers/promises');
-const {app,BrowserWindow,dialog,shell}=require('electron');
+const {app,BrowserWindow,dialog,screen,shell}=require('electron');
 
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-automation-delivery-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
@@ -24,10 +26,30 @@ const fixture=path.join(root,'adapter.cjs'),journal=path.join(root,'invocations.
 const codexPath=path.join(root,'no-codex.exe'),testMarker='Windows 后台 Node 证据';
 const reply='已按旧规则核对已有的登记表。';
 const scenario='ARCH-R24';
+const legacyGate=path.join(root,'gate-legacy-save.flag');
+const autoPassGate=path.join(root,'gate-auto-pass.flag');
+const fallbackGates={
+  '正在拆分':path.join(root,'gate-fallback-plan.flag'),
+  '正在开发':path.join(root,'gate-fallback-developer.flag'),
+  '正在审查':path.join(root,'gate-fallback-reviewer-1.flag'),
+  '正在审查（备用）':path.join(root,'gate-fallback-reviewer-2.flag'),
+  '正在汇总':path.join(root,'gate-fallback-summary.flag'),
+};
+const inactiveDisplayId=process.env.AGENTDECK_UI_TEST_PRESERVE_FOCUS==='1' &&
+  process.env.AGENTDECK_UI_TEST_NATIVE_FOCUS!=='1'?process.env.AGENTDECK_UI_TEST_DISPLAY_ID?.trim():undefined;
 fs.copyFileSync(path.join(__dirname,'fixtures/delivery-1-cli.cjs'),path.join(root,'receipt-fixture.cjs'));
-fs.writeFileSync(fixture,"setTimeout(()=>require('./receipt-fixture.cjs'),750);\n");
+fs.writeFileSync(fixture,"require('./receipt-fixture.cjs');\n");
 fs.writeFileSync(path.join(root,'case.json'),JSON.stringify({project,file:'delivery.txt',
-  cases:{legacy:scenario,autoPass:'ARCH-R26-PASS',autoFail:'ARCH-R26-FAIL',fallback:'ARCH-R43-BACKUP'}}));
+  cases:{legacy:scenario,autoPass:'ARCH-R26-PASS',autoFail:'ARCH-R26-FAIL',fallback:'ARCH-R43-BACKUP'},
+  stageGates:[
+    {scenario:'legacy',stage:'reviewer',invocation:1,file:legacyGate},
+    {scenario:'autoPass',stage:'plan',invocation:1,file:autoPassGate},
+    {scenario:'fallback',stage:'plan',invocation:1,file:fallbackGates['正在拆分']},
+    {scenario:'fallback',stage:'developer',invocation:1,file:fallbackGates['正在开发']},
+    {scenario:'fallback',stage:'reviewer',invocation:1,file:fallbackGates['正在审查']},
+    {scenario:'fallback',stage:'reviewer',invocation:2,file:fallbackGates['正在审查（备用）']},
+    {scenario:'fallback',stage:'summary',invocation:1,file:fallbackGates['正在汇总']},
+  ]}));
 fs.writeFileSync(path.join(project,'delivery.test.cjs'),`
 const fs=require('node:fs');
 require('node:test')(${JSON.stringify(testMarker)},async()=>{
@@ -40,7 +62,7 @@ require('node:test')(${JSON.stringify(testMarker)},async()=>{
     console.error('PRE-REVIEW-LIVE-BLOCK');
     while(fs.existsSync('pre-review-finish')) await setTimeout(30);
     console.log('PRE-REVIEW-FINAL-TAIL');
-  } else await setTimeout(1200);
+  }
 });
 `);
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
@@ -90,6 +112,45 @@ async function wait(label,read) {
   throw new Error('等待超时：'+label);
 }
 
+async function verifyDeliveryBrowserSteps(dom,round) {
+  let message='内容未就绪';
+  const server=http.createServer((_request,response)=>{
+    response.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+    response.end(`<!doctype html><button id="start" onclick="document.querySelector('#result').textContent='${message}'">显示结果</button>
+      <p id="result">尚未点击</p><span class="item"></span><span class="item"></span><span class="item"></span>`);
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  try {
+    const steps=[
+      {action:'click',selector:'#start'},
+      {action:'assertText',selector:'#result',value:'内容已确认'},
+      {action:'assertCount',selector:'.item',value:3},
+    ];
+    const input={threadId:round.threadId,runId:round.runId,kind:'browser',url:`http://127.0.0.1:${server.address().port}/`,steps};
+    const run=()=>dom(input=>window.agentDeck.verifyProject(input),input);
+    const first=await run();
+    assert.equal(first.state,'failed');
+    assert.deepEqual(first.results.map(({action,state})=>[action,state]),[['click','passed'],['assertText','failed']]);
+    assert.match(first.results[1].detail,/内容未就绪/);
+    message='内容已确认';
+    const second=await run();
+    assert.equal(second.state,'passed');
+    assert.deepEqual(second.results.map(({action,state})=>[action,state]),steps.map(({action})=>[action,'passed']));
+    assert.notEqual(first.id,second.id);
+    return [first.id,second.id];
+  } finally {
+    await new Promise(resolve=>server.close(resolve));
+  }
+}
+
+function readArchivedRun({threadId,runId}) {
+  const db=new DatabaseSync(path.join(profile,'workspace.sqlite'),{readOnly:true});
+  try {
+    const row=db.prepare('SELECT body FROM threads WHERE id=?').get(threadId);
+    return JSON.parse(row.body).runs.find(run=>run.id===runId);
+  } finally {db.close();}
+}
+
 async function verify() {
   await app.whenReady();
   const win=await wait('Electron 工作台',()=>BrowserWindow.getAllWindows().find(item=>item.webContents.getURL().endsWith('/compiled/index.html')));
@@ -119,7 +180,18 @@ async function verify() {
       await wait('保存目录显示在编辑器',async()=>await read('automation-delivery-directory','value')===directory);
     } finally {dialog.showOpenDialog=showOpenDialog;}
   };
-  const readRule=async()=> (await snapshot()).automations.rules[0];
+  const readRule=async id=>{
+    const {rules}=(await snapshot()).automations;
+    return id?rules.find(rule=>rule.id===id):rules[0];
+  };
+  const checkInactiveDisplay=()=>{
+    if(!inactiveDisplayId) return;
+    assert.equal(win.isVisible(),true);
+    const display=screen.getDisplayMatching(win.getBounds());
+    assert.equal(display.id,Number(inactiveDisplayId));
+    assert.ok(display.bounds.x>screen.getPrimaryDisplay().bounds.x,'专项窗口应位于右侧副屏');
+    assert.equal(win.isFocused(),false,'专项窗口应保持未激活');
+  };
 
   await click('nav-automations');
   await click('automation-new');
@@ -134,12 +206,22 @@ async function verify() {
   const rule=await wait('保存规则',readRule);
   assert.equal(rule.deliveryDirectory,exportsDir);
 
-  win.showInactive();
-  await wait('工作台可见',()=>win.isVisible());
-  await click('automation-run-'+rule.id);
-  win.close();
-  await wait('工作台收纳到托盘',()=>!win.isDestroyed() && !win.isVisible());
-  assert.deepEqual(fs.readdirSync(exportsDir),[]);
+  let browserIds;
+  fs.writeFileSync(legacyGate,'');
+  try {
+    win.showInactive();
+    await wait('工作台可见',()=>win.isVisible());
+    checkInactiveDisplay();
+    await click('automation-run-'+rule.id);
+    const round=await wait('自动化已分配原轮次',async()=> (await readRule()).history.find(entry=>entry.threadId && entry.runId));
+    browserIds=await verifyDeliveryBrowserSteps(dom,round);
+    checkInactiveDisplay();
+    win.close();
+    await wait('工作台收纳到托盘',()=>!win.isDestroyed() && !win.isVisible());
+    assert.deepEqual(fs.readdirSync(exportsDir),[]);
+  } finally {
+    fs.rmSync(legacyGate,{force:true});
+  }
   await wait('窗口隐藏时写入隔离目录',()=>fs.readdirSync(exportsDir).find(file=>file.endsWith('.md')));
   assert.equal(win.isVisible(),false);
   const saved=await wait('运行记录保存成功',async()=> (await readRule()).history.find(entry=>entry.deliveryRecord?.state==='saved'));
@@ -155,6 +237,50 @@ async function verify() {
   const status=await wait('界面显示保存回执',()=>read('automation-history-delivery-record-'+saved.runId));
   assert.equal(status,'交付记录已保存 · '+filename);
 
+  const archived=readArchivedRun(saved);
+  const receipts=archived.verifications.filter(record=>record.kind==='browser');
+  assert.deepEqual(receipts.map(record=>record.id),browserIds);
+  assert.equal(archived.deliveryRecord.filename,filename);
+  assert.equal(archived.steps.find(step=>step.state==='completed' && step.output)?.output,reply);
+  const manualPath=path.join(root,'手动交付记录.md');
+  await click('automation-open-'+saved.runId);
+  const originalSaveDialog=dialog.showSaveDialog;
+  let saveRequests=0;
+  dialog.showSaveDialog=async (parent,options)=>{
+    assert.equal(parent,win);
+    assert.equal(options.title,'保存交付记录');
+    assert.equal(options.defaultPath,title+'.md');
+    saveRequests++;
+    return {canceled:false,filePath:manualPath};
+  };
+  try {
+    checkInactiveDisplay();
+    await click('save-delivery-'+saved.runId);
+    await wait('手动交付记录保存成功',()=>dom(()=>document.querySelector('.notice[role="status"]')?.textContent==='交付记录已保存。'));
+    assert.equal(saveRequests,1);
+    checkInactiveDisplay();
+  } finally {dialog.showSaveDialog=originalSaveDialog;}
+  const manualBytes=fs.readFileSync(manualPath);
+  assert.deepEqual(manualBytes,bytes);
+  const [metadata,rawReply]=markdown.split('## 最终回复原文\n\n');
+  assert.equal(rawReply,reply);
+  const browserLines=metadata.split('\n').filter(line=>line.startsWith('- 浏览器验证') || line.startsWith('  - 第 '));
+  assert.deepEqual(browserLines,[
+    '- 浏览器验证 · 失败 · '+new Date(receipts[0].finishedAt).toISOString()+' · 回执 ID ` '+receipts[0].id+' `',
+    '  - 第 2 步 · 断言文字',
+    '- 浏览器验证 · 通过 · 3 项通过 · '+new Date(receipts[1].finishedAt).toISOString()+' · 回执 ID ` '+receipts[1].id+' `',
+  ]);
+  if(inactiveDisplayId) {
+    const evidenceDir=path.join(root,'delivery-evidence');
+    fs.mkdirSync(evidenceDir);
+    fs.copyFileSync(manualPath,path.join(evidenceDir,'手动交付记录.md'));
+    fs.copyFileSync(path.join(exportsDir,filename),path.join(evidenceDir,'自动交付记录.md'));
+  }
+  const displayEvidence=inactiveDisplayId?`右侧副屏 ${inactiveDisplayId} 可见未激活；`:'';
+  console.log(`PASS · 浏览器交付记录专项：${displayEvidence}手动与自动化 Markdown 逐字节一致；${browserLines[1].trim().slice(2)}；3 项通过；回执 ID ${browserIds.join('、')}；最终回复 ${JSON.stringify(rawReply)}`);
+
+  await click('nav-automations');
+  await click('automation-rules-tab');
   await click('automation-edit-'+rule.id);
   assert.equal(await read('automation-save-delivery-toggle','checked'),true);
   assert.equal(await read('automation-delivery-directory','value'),exportsDir);
@@ -324,9 +450,14 @@ async function verify() {
   assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
 
   usedPercent=20;
-  await click(runButton);
-  win.close();
-  await wait('协作自动化收纳到托盘',()=>!win.isDestroyed() && !win.isVisible());
+  fs.writeFileSync(autoPassGate,'');
+  try {
+    await click(runButton);
+    win.close();
+    await wait('协作自动化收纳到托盘',()=>!win.isDestroyed() && !win.isVisible());
+  } finally {
+    fs.rmSync(autoPassGate,{force:true});
+  }
   const completed=await wait('后台补测、复审和保存完成',async()=> (await readRule()).history.find(entry=>entry.deliveryRecord?.state==='saved'));
   assert.equal(win.isVisible(),false);
   assert.equal(completed.autoReview.state,'resumed');
@@ -387,60 +518,93 @@ async function verify() {
   await wait('保存备用审查场景',async()=> (await readRule()).text.includes('ARCH-R43-BACKUP'));
   await dom(project=>window.agentDeck.saveProjectTeam({project,team:{roleIds:['manager','developer','reviewer'],
     autoReviewTest:'node:test',autoReviewTiming:'before-review',reviewFallback:{provider:'receipt-fixture',model:'receipt-backup'}}}),project);
+  await click('automation-new');
+  await type('automation-name','排队额度复查');
+  await type('automation-role','developer');
+  await type('automation-text','检查排队后的额度复查。');
+  await type('automation-type','manual');
+  await click('automation-codex-reserve-toggle');
+  await type('automation-codex-reserve-percent','25');
+  await click('automation-save');
+  const queuedRule=await wait('保存排队额度规则',async()=>
+    (await snapshot()).automations.rules.find(rule=>rule.name==='排队额度复查'));
+  assert.equal(queuedRule.project,autoRule.project);
   await click('automation-overview-tab');
   await click('automation-overview-all');
   await click('automation-rules-tab');
+  await click('automation-rule-'+autoRule.id);
   const nextBlock=path.join(project,'pre-review-next'),finishTest=path.join(project,'pre-review-finish');
   fs.writeFileSync(nextBlock,'');
   fs.writeFileSync(finishTest,'');
-  await click(runButton);
-  await click('automation-overview-tab');
-  const live=await wait('备用审查场景的本轮任务',async()=>{
-    const entry=(await readRule()).history[0];
-    return ['queued','running'].includes(entry.state) && entry.runId && entry;
-  });
-  const checkPhase=async phase=>{
-    await wait('打开的总览显示'+phase,async()=>(await read('overview-state-'+live.runId))===phase);
-    assert.doesNotMatch(await read('automation-entry-'+live.runId),/项目经理/);
-    if(phase==='正在审查') assert.match(await read('overview-pre-review-test-'+live.runId),/^审查前测试通过/);
-  };
-  let liveId;
+  for(const gate of Object.values(fallbackGates)) fs.writeFileSync(gate,'');
+  let liveId,queuedRun,quotaReadsBeforeQueue;
   try {
-    for(const phase of ['正在拆分','正在开发','审查前正在测试']) await checkPhase(phase);
-    liveId=await wait('运行中的审查前测试已产生输出',async()=>{
-      const test=(await readRule()).history[0].preReviewTest;
-      return test?.state==='running' && test.hasLog && test.recordId;
-    });
-    const liveLog='verification-log-'+liveId;
-    const assertRunningLog=async marker=>{
-      await wait('同一条审查前测试记录显示 '+marker,async()=>String(await read(liveLog)).includes(marker));
-      assert.equal(await read('verification-status-'+liveId),'执行中');
-      assert.doesNotMatch(await read('verification-record-'+liveId),/退出码|通过/);
-    };
-    await click('overview-pre-review-test-'+live.runId+'-log');
-    await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
-    await click('nav-automations');
-    await click('automation-rules-tab');
-    await click('automation-history-pre-review-test-'+live.runId+'-log');
-    await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
-    fs.unlinkSync(nextBlock);
-    await assertRunningLog('PRE-REVIEW-LIVE-BLOCK');
-    assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
-    await click('nav-automations');
+    await click(runButton);
     await click('automation-overview-tab');
+    const live=await wait('备用审查场景的本轮任务',async()=>{
+      const entry=(await readRule(autoRule.id)).history[0];
+      return ['queued','running'].includes(entry.state) && entry.runId && entry;
+    });
+    await wait('第一条规则占用项目',async()=>await read('overview-state-'+live.runId)==='正在拆分');
+    quotaReadsBeforeQueue=quotaReads;
+    await click('automation-rules-tab');
+    await click('automation-rule-'+queuedRule.id);
+    await click('automation-run-'+queuedRule.id);
+    queuedRun=await wait('第二条规则通过首次额度检查并排队',async()=>{
+      const entry=(await readRule(queuedRule.id)).history[0];
+      return entry?.state==='queued' && entry.waitingForProject && entry.runId && entry;
+    });
+    assert.equal(quotaReads,quotaReadsBeforeQueue+1);
+    usedPercent=75;
+    await click('automation-overview-tab');
+    const checkPhase=async phase=>{
+      await wait('打开的总览显示'+phase,async()=>(await read('overview-state-'+live.runId))===phase);
+      assert.doesNotMatch(await read('automation-entry-'+live.runId),/项目经理/);
+      if(phase==='正在审查') assert.match(await read('overview-pre-review-test-'+live.runId),/^审查前测试通过/);
+      if(fallbackGates[phase]) fs.rmSync(fallbackGates[phase],{force:true});
+    };
+    try {
+      for(const phase of ['正在拆分','正在开发','审查前正在测试']) await checkPhase(phase);
+      liveId=await wait('运行中的审查前测试已产生输出',async()=>{
+        const test=(await readRule(autoRule.id)).history[0].preReviewTest;
+        return test?.state==='running' && test.hasLog && test.recordId;
+      });
+      const liveLog='verification-log-'+liveId;
+      const assertRunningLog=async marker=>{
+        await wait('同一条审查前测试记录显示 '+marker,async()=>String(await read(liveLog)).includes(marker));
+        assert.equal(await read('verification-status-'+liveId),'执行中');
+        assert.doesNotMatch(await read('verification-record-'+liveId),/退出码|通过/);
+      };
+      await click('overview-pre-review-test-'+live.runId+'-log');
+      await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
+      await click('nav-automations');
+      await click('automation-rules-tab');
+      await click('automation-rule-'+autoRule.id);
+      await click('automation-history-pre-review-test-'+live.runId+'-log');
+      await assertRunningLog('PRE-REVIEW-LIVE-HEAD');
+      fs.unlinkSync(nextBlock);
+      await assertRunningLog('PRE-REVIEW-LIVE-BLOCK');
+      assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
+      await click('nav-automations');
+      await click('automation-overview-tab');
+    } finally {
+      fs.rmSync(nextBlock,{force:true});
+      fs.rmSync(finishTest,{force:true});
+    }
+    for(const phase of ['正在审查','正在审查（备用）','正在汇总']) await checkPhase(phase);
+    var backup=await wait('备用审查实际完成并保存',async()=> (await readRule(autoRule.id)).history.find(entry=>
+      entry.deliveryPreview?.startsWith('备用审查完成') && entry.deliveryRecord?.state==='saved'));
+    var liveRunId=live.runId;
   } finally {
-    fs.rmSync(nextBlock,{force:true});
-    fs.rmSync(finishTest,{force:true});
+    for(const gate of Object.values(fallbackGates)) fs.rmSync(gate,{force:true});
   }
-  for(const phase of ['正在审查','正在审查（备用）','正在汇总']) await checkPhase(phase);
-  const backup=await wait('备用审查实际完成并保存',async()=> (await readRule()).history.find(entry=>
-    entry.deliveryPreview?.startsWith('备用审查完成') && entry.deliveryRecord?.state==='saved'));
-  assert.equal(backup.runId,live.runId);
+  assert.equal(backup.runId,liveRunId);
   assert.equal(backup.preReviewTest.state,'passed');
   assert.equal(backup.preReviewTest.recordId,liveId);
   assert.equal(fs.readFileSync(path.join(project,'test-count.txt'),'utf8'),'111');
   const preview='备用审查完成，本轮交付已汇总。…';
   await click('automation-rules-tab');
+  await click('automation-rule-'+autoRule.id);
   await wait('规则历史单次预览',async()=> (await read('automation-history-delivery-preview-'+backup.runId))===preview);
   await click('automation-history-pre-review-test-'+backup.runId+'-log');
   await wait('同一条审查前测试记录显示真实通过',async()=>(await read('verification-status-'+liveId))==='通过');
@@ -456,6 +620,32 @@ async function verify() {
   assert.deepEqual(results.map(item=>item.stage),['plan','developer','reviewer','reviewer','summary']);
   console.log('PASS Electron 非分页总览跟随真实拆分、写入、审查前测试、首审、备用接手和汇总刷新。');
   console.log('PASS Electron 普通交付和备用审查完成均显示最终交付预览，可打开原任务查看全文。');
+
+  const quotaSkip=await wait('出队复查后保存跳过原因',async()=>{
+    const entry=(await readRule(queuedRule.id)).history.find(item=>item.runId===queuedRun.runId);
+    return entry?.state==='skipped' && entry;
+  });
+  assert.equal(quotaReads,quotaReadsBeforeQueue+2);
+  assert.match(quotaSkip.error,/最低剩余额度 25%，保留 25%/);
+  await click('nav-automations');
+  await click('automation-overview-tab');
+  await click('automation-overview-skipped');
+  assert.equal(await wait('总览显示出队跳过记录',()=>read('overview-state-'+quotaSkip.runId)),'已跳过');
+  const checkSkippedConversation=async()=>{
+    await wait('加载已跳过规则的原对话',()=>read('run-'+quotaSkip.runId,'tagName'));
+    assert.equal(await dom(()=>document.querySelector('[data-testid="run-status-bar"]')?.dataset.runId),quotaSkip.runId);
+    assert.equal(await read('run-status-stage'),'已跳过');
+    assert.match(await read('run-status-progress'),/^0\/1 步/);
+    assert.equal(await read('run-status-receipt-badge'),'暂无回执');
+    assert.equal(await dom(runId=>document.querySelector('[data-testid="run-'+runId+'"] .run-error')?.textContent,quotaSkip.runId),quotaSkip.error);
+  };
+  await click('automation-entry-task-'+quotaSkip.runId);
+  await checkSkippedConversation();
+  await click('new-thread');
+  await wait('离开已跳过的对话',async()=>!(await read('run-status-bar','tagName')));
+  await click('thread-'+quotaSkip.threadId);
+  await checkSkippedConversation();
+  console.log('PASS Electron 同项目任务出队复查额度等于保留值，从总览和历史打开原对话均显示已跳过、原原因、0/1 步和暂无回执。');
 }
 
 verify().then(()=>app.exit(0),error=>{console.error(error);app.exit(1);});

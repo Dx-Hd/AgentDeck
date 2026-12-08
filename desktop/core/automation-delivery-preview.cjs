@@ -8,7 +8,8 @@ const previewLimit=160;
 const graphemes=new Intl.Segmenter();
 
 function excerpt(output) {
-  const reply=output.trim();
+  const reply=typeof output==='string'?output.trim():'';
+  if(!reply) return '';
   const first=reply.split(/\r?\n[^\S\r\n]*\r?\n/u,1)[0];
   const paragraph=first.replace(/\s+/gu,' ').trimEnd();
   if(first===reply && paragraph.length<=previewLimit) return paragraph;
@@ -20,6 +21,49 @@ function excerpt(output) {
     if(/[\s。！？；.!?;]/u.test(segment)) boundary=end;
   }
   return end?paragraph.slice(0,boundary>=previewLimit/2?boundary:end).trimEnd()+'…':'';
+}
+
+function eligibleFinalDeliveryReply(thread,runId) {
+  if(!thread || typeof runId!=='string' || !runId) return null;
+  const runs=Array.isArray(thread.runs)?thread.runs:[];
+  const run=runs.find(item=>item?.id===runId);
+  if(!run || run.state!=='completed') return null;
+  if(completedVerificationFailure(run)) return null;
+  const receipt=run.deliveryChecks?.at(-1);
+  if(receipt?.state==='failed') return null;
+  if(run.deliveryCheckPending || acceptanceFor(run) && receipt?.state!=='passed') return null;
+  return finalDeliveryView(run).saveableReply || null;
+}
+
+function finalDeliveryExcerpt(thread,runId) {
+  return finalDeliveryPreview(thread,runId)?.deliveryExcerpt || '';
+}
+
+function deliveryIdentity(reply) {
+  return reply?.id?{
+    stepId:reply.id,
+    attempt:Number.isSafeInteger(reply.attempt) && reply.attempt>0?reply.attempt:1,
+  }:null;
+}
+
+function finalDeliveryPreview(thread,runId) {
+  const reply=eligibleFinalDeliveryReply(thread,runId);
+  const deliveryExcerpt=excerpt(reply?.output);
+  if(!deliveryExcerpt) return null;
+  const deliveryIdentityRef=deliveryIdentity(reply);
+  return {deliveryExcerpt,...(deliveryIdentityRef?{deliveryIdentity:deliveryIdentityRef}:{})};
+}
+
+function finalDeliveryCopy(thread,runId) {
+  const reply=eligibleFinalDeliveryReply(thread,runId);
+  const identity=deliveryIdentity(reply);
+  if(!identity || typeof reply.output!=='string' || !reply.output.trim()) return null;
+  return {
+    threadId:thread.id,
+    runId,
+    ...identity,
+    output:reply.output,
+  };
 }
 
 function automationDeliveryPreview(run,{canRetryDelivery=false}={}) {
@@ -36,4 +80,4 @@ function automationDeliveryPreview(run,{canRetryDelivery=false}={}) {
   return deliveryPreview?{deliveryPreview}:{};
 }
 
-module.exports={automationDeliveryPreview};
+module.exports={automationDeliveryPreview,excerpt,finalDeliveryExcerpt,finalDeliveryPreview,finalDeliveryCopy};

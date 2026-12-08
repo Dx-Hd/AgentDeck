@@ -295,7 +295,7 @@ function reportedSandboxFailure(text) {
   return '';
 }
 
-async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, quotaHandoff }) {
+async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, quotaHandoff, namedScope }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
     ? { type: 'workspaceWrite', writableRoots: [project], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
@@ -307,7 +307,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   const deniedApprovalTurns = new Set();
   const runtimeErrorsByItem = new Map();
   let sandboxFailure = '', successfulTool = false;
-  let threadId, turnId, model, effort, contextUsage, diff = '', lastError = '', awaitingTurn = false;
+  let threadId, turnId, model, effort, confirmedModel = '', confirmedEffort = '', contextUsage, diff = '', lastError = '', awaitingTurn = false;
   let turnFinished=false, sawReplyText=false, sawTurnError=false;
 
   function recordMessage(id, text, phase) {
@@ -353,10 +353,13 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       if (usage) { contextUsage = usage; onUpdate({ contextUsage }); }
       return;
     }
-    if (method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel) {
-      model = params.toModel;
-      effort = params.reasoningEffort || '';
-      onUpdate({ model, effort, detail: `Codex 已将本次请求转交给 ${model}。` });
+    if (method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel.trim()) {
+      model = params.toModel.trim();
+      effort = typeof params.reasoningEffort === 'string' ? params.reasoningEffort.trim() : '';
+      confirmedModel = model;
+      confirmedEffort = effort;
+      onUpdate({ model, effort, confirmedModel, confirmedEffort: confirmedEffort || null,
+        detail: `Codex 已将本次请求转交给 ${model}。` });
       return;
     }
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
@@ -398,7 +401,9 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       const issue = executionIssue || (answer && reportedSandboxFailure(answer.text));
       if (issue) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
       else if (!answer) completed.reject(new Error('Codex 已结束，但未返回最终答复。'));
-      else completed.resolve({ text: answer.text, sessionId: threadId, model, effort, files: [...files], diff,
+      else completed.resolve({ text: answer.text, sessionId: threadId, model, effort,
+        confirmedModel: confirmedModel || null, confirmedEffort: confirmedEffort || null,
+        files: [...files], diff,
         ...(contextUsage ? { contextUsage } : {}) });
     }
   }
@@ -442,7 +447,22 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     model = thread.model;
     effort = thread.reasoningEffort || '';
     verifySession(thread, role, project, requestedSession);
-    onUpdate({ sessionId: threadId, model, effort, detail: 'Codex 已连接。' });
+    confirmedModel = typeof thread.model === 'string' ? thread.model.trim() : '';
+    confirmedEffort = typeof thread.reasoningEffort === 'string' ? thread.reasoningEffort.trim() : '';
+    onUpdate({ sessionId: threadId, model, effort, confirmedModel: confirmedModel || null,
+      confirmedEffort: confirmedEffort || null, detail: 'Codex 已连接。' });
+    if(namedScope) {
+      const shell=path.join(process.env.SystemRoot || 'C:\\Windows','System32','cmd.exe');
+      const probe=await rpc.request('command/exec',{
+        cwd:project,command:[shell,'/d','/c','echo agentdeck-scoped-runtime'],
+        sandboxPolicy:turnSandbox,
+      },12000);
+      if(probe?.exitCode!==0 || probe.stdout?.trim()!=='agentdeck-scoped-runtime') {
+        throw new Error('Codex 未能在具名草稿的沙箱内启动命令。'+printable(probe?.stderr || '').slice(0,400));
+      }
+      signal?.throwIfAborted();
+      onUpdate({namedRuntimeStarted:true});
+    }
     if (quotaHandoff) {
       await quotaHandoff.verifyFiles();
       if (usesCliDefaults) {

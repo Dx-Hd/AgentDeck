@@ -33,6 +33,15 @@ function resolveTargetDisplay(screen, displayId) {
   return target;
 }
 
+function resolveInactiveDisplayId({ primary, displays }, configuredId) {
+  if (displays.some(display => display.id === configuredId)) return configuredId;
+  const rightEdge = primary.bounds.x + primary.bounds.width;
+  const right = displays.filter(display => display.id !== primary.id && display.bounds.x >= rightEdge);
+  if (right.length === 1) return right[0].id;
+  const available = displays.map(({ id, bounds }) => id + '（x=' + bounds.x + '）').join('、');
+  throw new Error(`测试显示器 ${configuredId} 已不可用，无法确定唯一的右侧副屏。可用显示器：${available}。`);
+}
+
 function computeDisplayBounds(windowBounds = {}, workArea = {}) {
   const areaX = Number.isFinite(workArea.x) ? workArea.x : 0;
   const areaY = Number.isFinite(workArea.y) ? workArea.y : 0;
@@ -206,6 +215,7 @@ if (process.versions?.electron && process.type === 'browser') {
 module.exports = {
   parseDisplayConfig,
   resolveTargetDisplay,
+  resolveInactiveDisplayId,
   computeDisplayBounds,
   applyWindowIsolation,
   installElectronDisplayHook,

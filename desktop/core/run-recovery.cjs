@@ -111,7 +111,7 @@ async function reserveRetry(engine,thread,run,step,signal,project) {
   const budget=run.recovery;
   if(!budget || isProjectScope(budget.scope)) {
     if(isAntigravityQuotaStep(step)) return reserveAntigravityQuota(engine,thread,run,step,reason,signal,project);
-    return reserveProjectReview(engine,thread,run,step,reason,signal);
+    return reserveProjectReview(engine,thread,run,step,reason,signal,project);
   }
   if(reason==='empty') return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
@@ -362,11 +362,12 @@ function projectReviewUsed(run) {
   return Boolean(run.recovery?.events.some(event=>eventScope(run,event)==='project-review'));
 }
 
-async function reserveProjectReview(engine,thread,run,step,reason,signal) {
+async function reserveProjectReview(engine,thread,run,step,reason,signal,project) {
   if(!isProjectReviewFailure(reason) || run.parallel || paused(engine,run)) return false;
   if(run.recovery && (!isProjectScope(run.recovery.scope) || projectReviewUsed(run))) return false;
   const input=projectReviewChoice(engine,thread,step);
-  const replacement=await fallbackFor(engine,thread,step,input,signal);
+  if(run.namedDraft && (input?.provider!=='codex' || !project || project!==run.namedDraft.directory)) return false;
+  const replacement=await fallbackFor(engine,thread,step,input,signal,project);
   if(!replacement || signal.aborted || engine.closing || paused(engine,run) ||
       (run.recovery && (!isProjectScope(run.recovery.scope) || projectReviewUsed(run))) ||
       !projectReviewPermitted(engine,thread,step,replacement)) return false;

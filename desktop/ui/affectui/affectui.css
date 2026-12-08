@@ -1,0 +1,696 @@
+/* affectUI (MIT), pinned to 9a1943bd1cc3a97ed97e04e3fce94d9931debc5a. Component CSS moved out of the React markup for the desktop Content Security Policy. */
+
+/* button-clean */
+/* Colors and motion as variables – override them on .ui-buttonc (see Theming in the docs) */
+.ui-buttonc {
+  --ui-btnc-title: var(--aui-ink, #000);
+  --ui-btnc-ink: var(--aui-ink, rgba(0, 0, 0, 0.88));
+  --ui-btnc-muted: var(--aui-muted, rgba(0, 0, 0, 0.61));
+  --ui-btnc-icon: var(--aui-muted, rgba(0, 0, 0, 0.447));
+  --ui-btnc-solid: var(--aui-primary, rgba(0, 0, 0, 0.88));
+  --ui-btnc-solid-hover: rgba(0, 0, 0, 0.8);
+  --ui-btnc-on-solid: var(--aui-on-primary, #fcfcfc);
+  --ui-btnc-surface: var(--aui-surface, #ffffff);
+  --ui-btnc-shadow: 0 0 0 0.5px var(--aui-border, rgba(0, 0, 0, 0.06)), 0 1px 1px -1px rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --ui-btnc-shadow-hover: 0 0 0 0.5px var(--aui-border-strong, rgba(0, 0, 0, 0.1)), 0 1px 1px -1px rgba(0, 0, 0, 0.12), 0 1px 3px 0 rgba(0, 0, 0, 0.07);
+  --ui-btnc-wash: rgba(0, 0, 0, 0.03);
+  --ui-btnc-danger: var(--aui-danger, #c4320a);
+  --ui-btnc-danger-bg: color-mix(in srgb, var(--aui-red, #f04438) 8%, transparent);
+  --ui-btnc-danger-bg-hover: color-mix(in srgb, var(--aui-red, #f04438) 12%, transparent);
+  --ui-btnc-shine: rgba(255, 255, 255, 0.82);
+  --ui-btnc-shine-on-solid: #ffffff;
+  --ui-btnc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));
+  --ui-btnc-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ui-btnc-load: 650ms;
+
+  --h: 28px;
+  --px: 10px;
+  --gap: 6px;
+  --fs: 13px;
+  --lh: 20px;
+  --icon: 16px;
+  --radius: var(--aui-radius, 6px);
+
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gap);
+  box-sizing: border-box;
+  height: var(--h);
+  padding: 0 var(--px);
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius);
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: var(--fs);
+  font-weight: 500;
+  line-height: var(--lh);
+  letter-spacing: 0;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease,
+    transform 160ms var(--ui-btnc-ease),
+    opacity 140ms ease;
+}
+
+/* Sizes: 24 · 28 · 32 high (taller on touch screens, see below) */
+.ui-buttonc[data-size="sm"] {
+  --h: 24px;
+  --px: 8px;
+  --gap: 4px;
+  --fs: 12px;
+  --lh: 16px;
+  --icon: 14px;
+  --radius: var(--aui-radius, 6px);
+}
+.ui-buttonc[data-size="lg"] {
+  --h: 32px;
+  --px: 12px;
+  --gap: 6px;
+  --fs: 13px;
+  --icon: 16px;
+  --radius: var(--aui-radius, 6px);
+}
+/* Touch screens: every size grows to a comfortable tap height – 32 · 34 · 36 – the look stays the same */
+@media (pointer: coarse) {
+  .ui-buttonc[data-size="sm"] { --h: 32px; }
+  .ui-buttonc[data-size="md"] { --h: 34px; }
+  .ui-buttonc[data-size="lg"] { --h: 36px; }
+}
+/* An icon sits closer to the edge than the text, so both look evenly spaced */
+.ui-buttonc[data-icon-left] {
+  padding-left: calc(var(--px) - 2px);
+}
+.ui-buttonc[data-icon-right] {
+  padding-right: calc(var(--px) - 2px);
+}
+.ui-buttonc[data-icon-only] {
+  width: var(--h);
+  padding: 0;
+}
+
+/* primary: a dark chip */
+.ui-buttonc[data-variant="primary"] {
+  background: var(--ui-btnc-solid);
+  color: var(--ui-btnc-on-solid);
+}
+.ui-buttonc[data-variant="primary"]:hover:not(:disabled) {
+  background: var(--ui-btnc-solid-hover);
+}
+
+/* secondary: white with the card's hairline shadow */
+.ui-buttonc[data-variant="secondary"] {
+  background: var(--ui-btnc-surface);
+  color: var(--ui-btnc-title);
+  box-shadow: var(--ui-btnc-shadow);
+}
+.ui-buttonc[data-variant="secondary"] .ui-buttonc__icon {
+  color: var(--ui-btnc-icon);
+}
+.ui-buttonc[data-variant="secondary"]:hover:not(:disabled) {
+  box-shadow: var(--ui-btnc-shadow-hover);
+}
+
+/* ghost: a muted label, a soft wash appears on hover */
+.ui-buttonc[data-variant="ghost"] {
+  background: transparent;
+  color: var(--ui-btnc-muted);
+}
+.ui-buttonc[data-variant="ghost"] .ui-buttonc__icon {
+  color: var(--ui-btnc-icon);
+}
+.ui-buttonc[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--ui-btnc-wash);
+  color: var(--ui-btnc-ink);
+}
+.ui-buttonc[data-variant="ghost"]:hover:not(:disabled) .ui-buttonc__icon {
+  color: var(--ui-btnc-ink);
+}
+
+/* destructive: red label on a minimal red fill, no stroke */
+.ui-buttonc[data-variant="destructive"] {
+  background: var(--ui-btnc-danger-bg);
+  color: var(--ui-btnc-danger);
+}
+.ui-buttonc[data-variant="destructive"]:hover:not(:disabled) {
+  background: var(--ui-btnc-danger-bg-hover);
+}
+
+.ui-buttonc .ui-buttonc__icon {
+  transition: color 140ms ease;
+}
+.ui-buttonc:active:not(:disabled):not([data-loading]) {
+  transform: scale(0.97);
+}
+.ui-buttonc:focus-visible {
+  outline: 2px solid var(--ui-btnc-focus);
+  outline-offset: 2px;
+}
+.ui-buttonc:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ui-buttonc[data-loading] {
+  cursor: default;
+}
+
+.ui-buttonc__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--icon);
+  height: var(--icon);
+}
+.ui-buttonc__icon {
+  overflow: hidden;
+}
+.ui-buttonc__icon > svg,
+.ui-buttonc__icon > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ui-buttonc__icon > img {
+  object-fit: contain;
+}
+
+/* Morph: the button clips while its width glides; changed parts blur in */
+.ui-buttonc {
+  overflow: clip;
+}
+.ui-buttonc[data-ready] .ui-buttonc__label {
+  animation: ui-buttonc-label-in 480ms cubic-bezier(0.25, 1, 0.5, 1) both;
+}
+.ui-buttonc[data-ready] .ui-buttonc__icon {
+  animation: ui-buttonc-icon-in 520ms cubic-bezier(0.25, 1, 0.5, 1) both;
+}
+
+/* Loading: a light band sweeps across a copy of the dimmed label */
+/* A label too long for its parent ends in "…" – the full text shows on hover */
+.ui-buttonc__label {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ui-buttonc__label::after {
+  content: attr(data-text);
+  content: attr(data-text) / "";
+  position: absolute;
+  inset: 0;
+  white-space: nowrap;
+  color: transparent;
+  background: linear-gradient(90deg, transparent 38%, var(--ui-btnc-shine) 50%, transparent 62%) 100% 0 / 300% 100%
+    no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  opacity: 0;
+  pointer-events: none;
+}
+.ui-buttonc[data-variant="primary"] .ui-buttonc__label::after {
+  --ui-btnc-shine: var(--ui-btnc-shine-on-solid);
+}
+.ui-buttonc[data-loading] .ui-buttonc__label {
+  color: color-mix(in srgb, currentColor 50%, transparent);
+}
+.ui-buttonc[data-loading] .ui-buttonc__label::after {
+  opacity: 1;
+  animation: ui-buttonc-sweep calc(var(--ui-btnc-load) * 1.6) linear infinite;
+}
+.ui-buttonc__spinner {
+  animation: ui-buttonc-spin 900ms linear infinite;
+}
+
+@keyframes ui-buttonc-label-in {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateY(25%);
+  }
+}
+@keyframes ui-buttonc-icon-in {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+    transform: scale(0.7);
+  }
+}
+
+@keyframes ui-buttonc-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes ui-buttonc-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-buttonc[data-ready] .ui-buttonc__label,
+  .ui-buttonc[data-ready] .ui-buttonc__icon {
+    animation: none;
+  }
+  .ui-buttonc {
+    transition-duration: 1ms;
+  }
+  .ui-buttonc[data-loading] .ui-buttonc__label::after {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-buttonc {
+  /* primary inverts: a light chip with dark text */
+  --ui-btnc-solid: var(--aui-primary, rgba(255, 255, 255, 0.9));
+  --ui-btnc-solid-hover: rgba(255, 255, 255, 0.82);
+  --ui-btnc-on-solid: var(--aui-on-primary, #161618);
+  --ui-btnc-shine-on-solid: #ffffff;
+
+  --ui-btnc-title: var(--aui-ink, rgba(255, 255, 255, 0.9));
+  --ui-btnc-ink: var(--aui-ink, rgba(255, 255, 255, 0.9));
+  --ui-btnc-muted: var(--aui-muted, rgba(255, 255, 255, 0.62));
+  --ui-btnc-icon: var(--aui-muted, rgba(255, 255, 255, 0.5));
+  --ui-btnc-surface: var(--aui-surface, #1c1c1e);
+  --ui-btnc-shadow: 0 0 0 0.5px var(--aui-border, rgba(255, 255, 255, 0.1)), 0 1px 2px 0 rgba(0, 0, 0, 0.4);
+  --ui-btnc-shadow-hover: 0 0 0 0.5px var(--aui-border-strong, rgba(255, 255, 255, 0.16)), 0 1px 2px 0 rgba(0, 0, 0, 0.4);
+  --ui-btnc-wash: rgba(255, 255, 255, 0.06);
+  --ui-btnc-danger: var(--aui-danger, #ff8a7a);
+  --ui-btnc-danger-bg: color-mix(in srgb, var(--aui-red, #ff6b5f) 14%, transparent);
+  --ui-btnc-danger-bg-hover: color-mix(in srgb, var(--aui-red, #ff6b5f) 20%, transparent);
+  --ui-btnc-shine: #ffffff;
+  --ui-btnc-focus: var(--aui-focus, rgba(77, 141, 255, 0.8));
+}
+
+/* Hover of the primary button follows its fill – also a brand color from --aui-primary. Browsers without
+   color-mix() (Safari before 16.2) keep the fixed hover above */
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  .ui-buttonc {
+    --ui-btnc-solid-hover: color-mix(in srgb, var(--ui-btnc-solid) 91%, transparent);
+  }
+}
+
+
+/* badge-clean */
+/* Colors as variables – override them on .ui-bdgc (see Theming in the docs) */
+.ui-bdgc {
+  --ui-bdgc-neutral-bg: var(--aui-subtle, rgba(0, 0, 0, 0.06));
+  --ui-bdgc-neutral-fg: rgba(0, 0, 0, 0.61);
+  --ui-bdgc-neutral-dot: rgba(0, 0, 0, 0.3);
+  --ui-bdgc-info-bg: var(--aui-info-soft, #008ff519);
+  --ui-bdgc-info-fg: var(--aui-info, #006dcbf2);
+  --ui-bdgc-success-bg: var(--aui-success-soft, #00a43319);
+  --ui-bdgc-success-fg: var(--aui-success, #007d2ee0);
+  --ui-bdgc-warning-bg: var(--aui-warning-soft, #ff9c0029);
+  --ui-bdgc-warning-fg: var(--aui-warning, #b25e00);
+  --ui-bdgc-danger-bg: var(--aui-danger-soft, #f52b0018);
+  --ui-bdgc-danger-fg: var(--aui-danger, #d72400da);
+  --ui-bdgc-purple-bg: color-mix(in srgb, var(--aui-purple, #a651f0) 11%, transparent);
+  --ui-bdgc-purple-fg: #8a35d6;
+
+  --bg: var(--ui-bdgc-neutral-bg);
+  --fg: var(--ui-bdgc-neutral-fg);
+  --dot: currentColor;
+  --h: 18px;
+  --pad: 6px;
+  --lead: 4px;
+  --mark: 12px;
+
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  max-width: 100%;
+  height: var(--h);
+  padding: 0 var(--pad);
+  border-radius: calc(var(--aui-radius-sm, 5px) - 1px);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: 0;
+  white-space: nowrap;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.ui-bdgc[data-size="md"] {
+  --h: 20px;
+  --pad: 7px;
+  --lead: 5px;
+  --mark: 13px;
+  gap: 5px;
+  border-radius: var(--aui-radius-sm, 5px);
+  font-size: 12px;
+}
+/* A dot or icon in front sits a little closer to the edge, so it looks as far in as the text on the other side */
+.ui-bdgc[data-lead] {
+  padding-inline-start: var(--lead);
+}
+
+.ui-bdgc[data-tone="neutral"] { --dot: var(--ui-bdgc-neutral-dot); }
+.ui-bdgc[data-tone="info"] { --bg: var(--ui-bdgc-info-bg); --fg: var(--ui-bdgc-info-fg); }
+.ui-bdgc[data-tone="success"] { --bg: var(--ui-bdgc-success-bg); --fg: var(--ui-bdgc-success-fg); }
+.ui-bdgc[data-tone="warning"] { --bg: var(--ui-bdgc-warning-bg); --fg: var(--ui-bdgc-warning-fg); }
+.ui-bdgc[data-tone="danger"] { --bg: var(--ui-bdgc-danger-bg); --fg: var(--ui-bdgc-danger-fg); }
+.ui-bdgc[data-tone="purple"] { --bg: var(--ui-bdgc-purple-bg); --fg: var(--ui-bdgc-purple-fg); }
+
+/* Long text ends in … instead of pushing the row wider */
+.ui-bdgc__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ui-bdgc__dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 1px;
+  border-radius: 50%;
+  background: var(--dot);
+}
+/* Live: a soft halo grows out of the dot and fades, over and over */
+.ui-bdgc__dot[data-live]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--dot);
+  animation: ui-bdgc-live 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+@keyframes ui-bdgc-live {
+  0% { transform: scale(1); opacity: 0.5; }
+  70%, 100% { transform: scale(2.6); opacity: 0; }
+}
+
+.ui-bdgc__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--mark);
+  height: var(--mark);
+}
+.ui-bdgc__icon > svg,
+.ui-bdgc__icon > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Count: round, at least as wide as it is high, the number centred */
+.ui-bdgc[data-count] {
+  justify-content: center;
+  min-width: var(--h);
+  padding: 0 5px;
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-bdgc__dot[data-live]::after {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-bdgc {
+  --ui-bdgc-neutral-bg: var(--aui-subtle, rgba(255, 255, 255, 0.08));
+  --ui-bdgc-neutral-fg: rgba(255, 255, 255, 0.62);
+  --ui-bdgc-neutral-dot: rgba(255, 255, 255, 0.34);
+  --ui-bdgc-info-bg: var(--aui-info-soft, #0077ff3a);
+  --ui-bdgc-info-fg: var(--aui-info, #70b8ff);
+  --ui-bdgc-success-bg: var(--aui-success-soft, #00f04a1f);
+  --ui-bdgc-success-fg: var(--aui-success, #5fc88a);
+  --ui-bdgc-warning-bg: var(--aui-warning-soft, #fb6a0025);
+  --ui-bdgc-warning-fg: var(--aui-warning, #ffb35c);
+  --ui-bdgc-danger-bg: var(--aui-danger-soft, #ff35232b);
+  --ui-bdgc-danger-fg: var(--aui-danger, #ff8a7a);
+  --ui-bdgc-purple-bg: color-mix(in srgb, var(--aui-purple, #b98af0) 16%, transparent);
+  --ui-bdgc-purple-fg: #c9a2f5;
+}
+
+
+/* toggle-group-clean */
+/* Colors as variables – override them on .ui-tglc (see Theming in the docs) */
+.ui-tglc {
+  --ui-tglc-ink: var(--aui-ink, rgba(0, 0, 0, 0.88));
+  --ui-tglc-text: var(--aui-muted, rgba(0, 0, 0, 0.61));
+  --ui-tglc-icon: var(--aui-muted, rgba(0, 0, 0, 0.447));
+  --ui-tglc-line: var(--aui-border, rgba(0, 0, 0, 0.06));
+  --ui-tglc-wash: var(--aui-subtle, rgba(0, 0, 0, 0.03));
+  --ui-tglc-fill: rgba(0, 0, 0, 0.06);
+  --ui-tglc-track: var(--aui-subtle, rgba(0, 0, 0, 0.04));
+  --ui-tglc-card: var(--aui-surface, #ffffff);
+  --ui-tglc-card-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 1px -1px rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --ui-tglc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));
+  --ui-tglc-ease: cubic-bezier(0.25, 0.9, 0.3, 1);
+  /* Size: md – 28px chips, 4px 10px */
+  --ui-tglc-h: 28px;
+  --ui-tglc-px: 10px;
+  --ui-tglc-fs: 13px;
+  --ui-tglc-lh: 20px;
+  --ui-tglc-icon-size: 16px;
+  --ui-tglc-gap: 8px;
+  --ui-tglc-pad: 2px;
+  --ui-tglc-r: var(--aui-radius, 6px);
+
+  box-sizing: border-box;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-tglc-gap);
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: var(--ui-tglc-fs);
+  font-weight: 500;
+  line-height: var(--ui-tglc-lh);
+  color: var(--ui-tglc-text);
+  -webkit-font-smoothing: antialiased;
+}
+.ui-tglc[data-size="sm"] { --ui-tglc-h: 24px; --ui-tglc-px: 8px; --ui-tglc-fs: 12px; --ui-tglc-lh: 16px; --ui-tglc-icon-size: 14px; --ui-tglc-gap: 6px; }
+.ui-tglc[data-size="lg"] { --ui-tglc-h: 32px; --ui-tglc-px: 12px; }
+.ui-tglc[data-disabled] { opacity: 0.5; }
+.ui-tglc *, .ui-tglc *::before, .ui-tglc *::after { box-sizing: border-box; }
+/* Nothing to show – no empty track */
+.ui-tglc:not(:has(> .ui-tglc__item)) { display: none; }
+
+/* An item: the fill is its own layer, so it can grow in from the middle */
+.ui-tglc__item {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: var(--ui-tglc-h);
+  height: var(--ui-tglc-h);
+  margin: 0;
+  padding: 0 var(--ui-tglc-px);
+  border: 0;
+  border-radius: var(--ui-tglc-r);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 90ms ease, background-color 90ms ease, transform 160ms var(--ui-tglc-ease);
+}
+.ui-tglc__item::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--ui-tglc-fill);
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+  transition: opacity 120ms ease, transform 200ms var(--ui-tglc-ease);
+}
+.ui-tglc__item[aria-pressed="true"] { color: var(--ui-tglc-ink); }
+.ui-tglc__item[aria-pressed="true"]::before { opacity: 1; transform: none; }
+.ui-tglc__item[data-icon-only] { padding: 0; width: var(--ui-tglc-h); }
+.ui-tglc__item:active:not(:disabled) { transform: scale(0.96); }
+.ui-tglc__item:disabled { opacity: 0.4; cursor: not-allowed; }
+.ui-tglc[data-disabled] .ui-tglc__item:disabled { opacity: 1; }
+.ui-tglc__item:focus-visible { outline: 2px solid var(--ui-tglc-focus); outline-offset: 2px; }
+@media (hover: hover) {
+  .ui-tglc__item:not([aria-pressed="true"]):not(:disabled):hover { background-color: var(--ui-tglc-wash); color: var(--ui-tglc-ink); }
+}
+
+.ui-tglc__icon, .ui-tglc__label { position: relative; z-index: 1; }
+.ui-tglc__icon { display: grid; flex: none; place-items: center; width: var(--ui-tglc-icon-size); height: var(--ui-tglc-icon-size); overflow: hidden; color: var(--ui-tglc-icon); transition: color 90ms ease; }
+.ui-tglc__icon svg, .ui-tglc__icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.ui-tglc__item[aria-pressed="true"] .ui-tglc__icon { color: var(--ui-tglc-ink); }
+@media (hover: hover) {
+  .ui-tglc__item:not(:disabled):hover .ui-tglc__icon { color: var(--ui-tglc-ink); }
+}
+/* Long labels end in … instead of pushing the row wider than its container */
+.ui-tglc__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* Buttons (default): separate chips with a hairline; many of them wrap onto the next line */
+.ui-tglc[data-variant="buttons"] .ui-tglc__item { box-shadow: inset 0 0 0 0.5px var(--ui-tglc-line); }
+
+/* Tray: a compact light-gray track; pressed items are raised in white */
+.ui-tglc[data-variant="tray"] {
+  flex-wrap: nowrap;
+  gap: 0;
+  padding: var(--ui-tglc-pad);
+  overflow-x: auto;
+  border-radius: calc(var(--ui-tglc-r) + var(--ui-tglc-pad));
+  background: var(--ui-tglc-track);
+  scrollbar-width: none;
+}
+.ui-tglc[data-variant="tray"]::-webkit-scrollbar { display: none; }
+.ui-tglc[data-variant="tray"] .ui-tglc__item { --ui-tglc-h-in: calc(var(--ui-tglc-h) - var(--ui-tglc-pad) * 2); height: var(--ui-tglc-h-in); min-width: var(--ui-tglc-h-in); }
+.ui-tglc[data-variant="tray"] .ui-tglc__item[data-icon-only] { width: var(--ui-tglc-h-in); }
+.ui-tglc[data-variant="tray"] .ui-tglc__item::before { background: var(--ui-tglc-card); box-shadow: var(--ui-tglc-card-shadow); }
+.ui-tglc[data-variant="tray"] .ui-tglc__item:focus-visible { outline-offset: -2px; }
+@media (hover: hover) {
+  .ui-tglc[data-variant="tray"] .ui-tglc__item:not([aria-pressed="true"]):not(:disabled):hover { background-color: transparent; }
+}
+
+/* Touch screens: every item at least 36px tall */
+@media (pointer: coarse) {
+  .ui-tglc[data-size] { --ui-tglc-h: 36px; }
+  .ui-tglc[data-size="lg"] { --ui-tglc-h: 40px; }
+  .ui-tglc[data-variant="tray"][data-size] { --ui-tglc-h: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-tglc__item, .ui-tglc__item::before, .ui-tglc__icon { transition: none; }
+  .ui-tglc__item:active:not(:disabled) { transform: none; }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-tglc {
+  --ui-tglc-ink: var(--aui-ink, rgba(255, 255, 255, 0.9));
+  --ui-tglc-text: var(--aui-muted, rgba(255, 255, 255, 0.62));
+  --ui-tglc-icon: var(--aui-muted, rgba(255, 255, 255, 0.46));
+  --ui-tglc-line: var(--aui-border, rgba(255, 255, 255, 0.08));
+  --ui-tglc-wash: var(--aui-subtle, rgba(255, 255, 255, 0.04));
+  --ui-tglc-fill: rgba(255, 255, 255, 0.08);
+  --ui-tglc-track: var(--aui-subtle, rgba(255, 255, 255, 0.05));
+  --ui-tglc-card: var(--aui-surface, #2c2c2f);
+  --ui-tglc-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --ui-tglc-focus: var(--aui-focus, rgba(77, 141, 255, 0.8));
+}
+
+
+/* empty-state-clean */
+/* Colors as variables – override them on .ui-estc (see Theming in the docs) */
+.ui-estc {
+  --ui-estc-title: var(--aui-ink, #000000);
+  --ui-estc-text: var(--aui-muted, rgba(0, 0, 0, 0.45));
+  --ui-estc-icon: var(--aui-muted, rgba(0, 0, 0, 0.45));
+  --ui-estc-tile: var(--aui-subtle, rgba(0, 0, 0, 0.04));
+  --ui-estc-frame: rgba(0, 0, 0, 0.02);
+  --ui-estc-line: var(--aui-border, rgba(0, 0, 0, 0.06));
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 48px 24px 52px;
+  border-radius: calc(var(--aui-radius-lg, 10px) + 2px);
+  background: var(--ui-estc-frame);
+  box-shadow: inset 0 0 0 0.5px var(--ui-estc-line);
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+  -webkit-font-smoothing: antialiased;
+}
+/* bare: no frame – the panel or page around it is the frame */
+.ui-estc[data-bare] {
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+/* tall: fills its parent's height, the content in the middle */
+.ui-estc[data-tall] {
+  justify-content: center;
+  min-height: 100%;
+}
+
+.ui-estc__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: var(--ui-estc-tile);
+  color: var(--ui-estc-icon);
+}
+.ui-estc__icon > svg,
+.ui-estc__icon > img {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+.ui-estc__title {
+  max-width: 100%;
+  margin: 0;
+  font-weight: 500;
+  color: var(--ui-estc-title);
+  overflow-wrap: anywhere;
+}
+.ui-estc__icon + .ui-estc__title { margin-top: 16px; }
+.ui-estc__text {
+  max-width: 430px;
+  margin: 4px 0 0;
+  color: var(--ui-estc-text);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.ui-estc__action {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+/* Small screens: a tighter frame */
+@media (max-width: 560px) {
+  .ui-estc:not([data-bare]) {
+    padding: 36px 18px 40px;
+  }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-estc {
+  --ui-estc-title: var(--aui-ink, #ffffff);
+  --ui-estc-text: var(--aui-muted, rgba(255, 255, 255, 0.45));
+  --ui-estc-icon: var(--aui-muted, rgba(255, 255, 255, 0.45));
+  --ui-estc-tile: var(--aui-subtle, rgba(255, 255, 255, 0.06));
+  --ui-estc-frame: rgba(255, 255, 255, 0.03);
+  --ui-estc-line: var(--aui-border, rgba(255, 255, 255, 0.08));
+}

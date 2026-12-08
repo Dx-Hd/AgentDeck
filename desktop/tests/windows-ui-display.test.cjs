@@ -5,6 +5,7 @@ const { test } = require('node:test');
 const {
   parseDisplayConfig,
   resolveTargetDisplay,
+  resolveInactiveDisplayId,
   computeDisplayBounds,
   applyWindowIsolation,
   installElectronDisplayHook,
@@ -172,6 +173,18 @@ test('fails explicitly when the specified display does not exist or is invalid',
   assert.match(failures[0].message, /找不到指定的测试显示器 413813444/);
 });
 
+test('replaces an unavailable display in inactive mode only when one display is to the right of the primary', () => {
+  const primary = { id: 1, bounds: { x: 0, width: 2560 } };
+  const left = { id: 2, bounds: { x: -1920 } };
+  const right = { id: 3, bounds: { x: 2560 } };
+  const fartherRight = { id: 4, bounds: { x: 4268 } };
+  const displays = [primary, left, right];
+  assert.equal(resolveInactiveDisplayId({ primary, displays }, 2), 2);
+  assert.equal(resolveInactiveDisplayId({ primary, displays }, 9), 3);
+  assert.throws(() => resolveInactiveDisplayId({ primary, displays: [primary, left] }, 9), /唯一的右侧副屏/);
+  assert.throws(() => resolveInactiveDisplayId({ primary, displays: [...displays, fartherRight] }, 9), /唯一的右侧副屏/);
+});
+
 test('focus preservation uses showInactive and suppresses focus without affecting native focus mode', () => {
   const screen = {
     getAllDisplays: () => [{ id: 413813444, workArea: { x: 1920, y: 0, width: 1920, height: 1040 } }],
@@ -214,4 +227,319 @@ test('focus preservation uses showInactive and suppresses focus without affectin
     ['focus'],
   ]);
   assert.deepEqual(nativeApp.calls, [['app.focus']]);
+});
+
+test('parallelizes only confirmed hidden-window suites on secondary display with preserve-focus mode', async () => {
+  const {
+    HIDDEN_WINDOW_SUITES,
+    planWindowsUiSuites,
+    scheduleWindowsUiSuites,
+    shouldParallelizeHiddenSuites,
+  } = await import('../scripts/test-windows-ui.mjs');
+  const windowsUiSuites = require('../core/windows-ui-suites.cjs');
+  const makeSuites = () => windowsUiSuites.map(([file, prefix, ...reopenSwitches]) => ({
+    file,
+    prefix,
+    reopenSwitches,
+    state: '未执行',
+  }));
+
+  assert.deepEqual([...HIDDEN_WINDOW_SUITES], [
+    'smoke-history-search-ui.cjs',
+    'smoke-diff-review.cjs',
+    'smoke-verification-log-ui.cjs',
+    'smoke-delivery-record-ui.cjs',
+  ]);
+
+  assert.equal(shouldParallelizeHiddenSuites({}, 'win32'), false);
+  assert.equal(shouldParallelizeHiddenSuites({ AGENTDECK_UI_TEST_DISPLAY_ID: '413813444' }, 'win32'), false);
+  assert.equal(shouldParallelizeHiddenSuites({ AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1' }, 'win32'), false);
+  assert.equal(shouldParallelizeHiddenSuites({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_NATIVE_FOCUS: '1',
+  }, 'win32'), false);
+  assert.equal(shouldParallelizeHiddenSuites({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+  }, 'linux'), false);
+
+  const serialPlan = planWindowsUiSuites(makeSuites(), {
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_NATIVE_FOCUS: '1',
+  }, 'win32');
+  assert.equal(serialPlan.parallel, false);
+  assert.equal(serialPlan.groups.length, 1);
+  assert.equal(serialPlan.groups[0].length, windowsUiSuites.length);
+
+  const parallelSuites = makeSuites();
+  const parallelEnv = {
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+  };
+  const parallelPlan = planWindowsUiSuites(parallelSuites, parallelEnv, 'win32');
+  assert.equal(parallelPlan.parallel, true);
+  assert.equal(parallelPlan.groups.length, 2);
+  assert.deepEqual(
+    parallelPlan.groups[1].map(suite => suite.file),
+    [
+      'smoke-delivery-record-ui.cjs',
+      'smoke-verification-log-ui.cjs',
+      'smoke-history-search-ui.cjs',
+      'smoke-diff-review.cjs',
+    ],
+  );
+  assert.deepEqual(
+    parallelPlan.groups[0].map(suite => suite.file),
+    windowsUiSuites.map(([file]) => file).filter(file => !HIDDEN_WINDOW_SUITES.has(file)),
+  );
+
+  const counts = new Map();
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+  await scheduleWindowsUiSuites(parallelSuites, async suite => {
+    counts.set(suite.file, (counts.get(suite.file) || 0) + 1);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, HIDDEN_WINDOW_SUITES.has(suite.file) ? 15 : 3));
+    suite.state = suite.file === 'smoke-diff-review.cjs' ? '失败' : '通过';
+    suite.exitCode = suite.file === 'smoke-diff-review.cjs' ? 1 : 0;
+    order.push(suite.file);
+    active -= 1;
+  }, { env: parallelEnv, platform: 'win32' });
+
+  assert.equal(active, 0);
+  assert.equal(maxActive, 2);
+  assert.equal(order.length, windowsUiSuites.length);
+  for (const [file] of windowsUiSuites) {
+    assert.equal(counts.get(file), 1, `${file} 应仅执行一次`);
+  }
+  assert.deepEqual(
+    parallelSuites.map(suite => suite.file),
+    windowsUiSuites.map(([file]) => file),
+  );
+  assert.equal(parallelSuites.find(suite => suite.file === 'smoke-diff-review.cjs').exitCode, 1);
+  assert.equal(parallelSuites.filter(suite => suite.state === '通过').length, windowsUiSuites.length - 1);
+});
+
+test('supports optional 3-group parallel scheduling on secondary display with preserve-focus mode while keeping 2-group default and serial native-focus', async () => {
+  const {
+    HIDDEN_WINDOW_SUITES,
+    PARALLEL_SECOND_GROUP_SUITES,
+    PARALLEL_SPLIT_SUITES,
+    planWindowsUiSuites,
+    resolveParallelGroupCount,
+    scheduleWindowsUiSuites,
+  } = await import('../scripts/test-windows-ui.mjs');
+  const windowsUiSuites = require('../core/windows-ui-suites.cjs');
+  const makeSuites = () => windowsUiSuites.map(([file, prefix, ...reopenSwitches]) => ({
+    file,
+    prefix,
+    reopenSwitches,
+    state: '未执行',
+  }));
+
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+  }, 'win32'), 2);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '1',
+  }, 'win32'), 2);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '2',
+  }, 'win32'), 3);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_NATIVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '2',
+  }, 'win32'), 1);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '2',
+  }, 'win32'), 1);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '2',
+  }, 'linux'), 1);
+
+  const threeGroupEnv = {
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '2',
+  };
+  const threeGroupSuites = makeSuites();
+  const plan = planWindowsUiSuites(threeGroupSuites, threeGroupEnv, 'win32');
+  assert.equal(plan.parallel, true);
+  assert.equal(plan.groups.length, 3);
+  assert.deepEqual(plan.groups.map(group => group.length), [12, 4, 2]);
+  assert.deepEqual(
+    plan.groups[2].map(suite => suite.file),
+    [
+      'smoke-named-browser-receipts.cjs',
+      'smoke-history-search-ui.cjs',
+    ],
+  );
+  assert.deepEqual(
+    plan.groups[1].map(suite => suite.file),
+    [
+      'smoke-delivery-record-ui.cjs',
+      'smoke-verification-log-ui.cjs',
+      'smoke-composer-order-ui.cjs',
+      'smoke-diff-review.cjs',
+    ],
+  );
+  assert.deepEqual(
+    plan.groups[0].map(suite => suite.file),
+    windowsUiSuites
+      .map(([file]) => file)
+      .filter(file => !HIDDEN_WINDOW_SUITES.has(file) && !PARALLEL_SPLIT_SUITES.has(file) && !PARALLEL_SECOND_GROUP_SUITES.has(file)),
+  );
+  const plannedFiles = plan.groups.flat().map(suite => suite.file);
+  assert.equal(plannedFiles.length, windowsUiSuites.length);
+  assert.equal(new Set(plannedFiles).size, windowsUiSuites.length);
+
+  const counts = new Map();
+  let active = 0;
+  let maxActive = 0;
+  await scheduleWindowsUiSuites(threeGroupSuites, async suite => {
+    counts.set(suite.file, (counts.get(suite.file) || 0) + 1);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(
+      resolve,
+      PARALLEL_SPLIT_SUITES.has(suite.file) ? 18 : (HIDDEN_WINDOW_SUITES.has(suite.file) || PARALLEL_SECOND_GROUP_SUITES.has(suite.file)) ? 14 : 4,
+    ));
+    suite.state = '通过';
+    suite.exitCode = 0;
+    active -= 1;
+  }, { env: threeGroupEnv, platform: 'win32' });
+
+  assert.equal(active, 0);
+  assert.equal(maxActive, 3);
+  for (const [file] of windowsUiSuites) {
+    assert.equal(counts.get(file), 1, `${file} 应仅执行一次`);
+  }
+  assert.deepEqual(
+    threeGroupSuites.map(suite => suite.file),
+    windowsUiSuites.map(([file]) => file),
+  );
+});
+
+test('supports optional 4-group parallel scheduling when AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES=3 while keeping defaults and serial native-focus', async () => {
+  const {
+    PARALLEL_FOUR_GROUP_LANES,
+    planWindowsUiSuites,
+    resolveParallelGroupCount,
+    scheduleWindowsUiSuites,
+  } = await import('../scripts/test-windows-ui.mjs');
+  const windowsUiSuites = require('../core/windows-ui-suites.cjs');
+  const makeSuites = () => windowsUiSuites.map(([file, prefix, ...reopenSwitches]) => ({
+    file,
+    prefix,
+    reopenSwitches,
+    state: '未执行',
+  }));
+
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '3',
+  }, 'win32'), 4);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_NATIVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '3',
+  }, 'win32'), 1);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '3',
+  }, 'win32'), 1);
+  assert.equal(resolveParallelGroupCount({
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '3',
+  }, 'linux'), 1);
+
+  const fourGroupEnv = {
+    AGENTDECK_UI_TEST_DISPLAY_ID: '413813444',
+    AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+    AGENTDECK_UI_TEST_PARALLEL_HIDDEN_LANES: '3',
+  };
+  const fourGroupSuites = makeSuites();
+  const plan = planWindowsUiSuites(fourGroupSuites, fourGroupEnv, 'win32');
+  assert.equal(plan.parallel, true);
+  assert.equal(plan.groups.length, 4);
+  assert.deepEqual(plan.groups.map(group => group.length), [11, 2, 2, 3]);
+
+  assert.deepEqual(plan.groups[1].map(suite => suite.file), [
+    'smoke-delivery-record-ui.cjs',
+    'smoke-verification-log-ui.cjs',
+  ]);
+  assert.deepEqual(plan.groups[2].map(suite => suite.file), [
+    'smoke-automation-delivery-record-ui.cjs',
+    'smoke-history-search-ui.cjs',
+  ]);
+  assert.deepEqual(plan.groups[3].map(suite => suite.file), [
+    'smoke-readonly-result-ui.cjs',
+    'smoke-named-browser-receipts.cjs',
+    'smoke-diff-review.cjs',
+  ]);
+  const assigned = new Set(PARALLEL_FOUR_GROUP_LANES.flatMap(set => [...set]));
+  assert.deepEqual(
+    plan.groups[0].map(suite => suite.file),
+    windowsUiSuites.map(([file]) => file).filter(file => !assigned.has(file)),
+  );
+
+  // Search and named-browser receipts are separated; delivery/result suites are balanced across lanes.
+  assert.equal(plan.groups[2].some(s => s.file === 'smoke-named-browser-receipts.cjs'), false);
+  assert.equal(plan.groups[3].some(s => s.file === 'smoke-history-search-ui.cjs'), false);
+
+  const plannedFiles = plan.groups.flat().map(suite => suite.file);
+  assert.equal(plannedFiles.length, windowsUiSuites.length);
+  assert.equal(new Set(plannedFiles).size, windowsUiSuites.length);
+
+  const laneByFile = new Map();
+  plan.groups.forEach((group, groupIndex) => {
+    for (const suite of group) laneByFile.set(suite.file, groupIndex);
+  });
+
+  const counts = new Map();
+  const activePerLane = [0, 0, 0, 0];
+  let active = 0;
+  let maxActive = 0;
+  await scheduleWindowsUiSuites(fourGroupSuites, async suite => {
+    const lane = laneByFile.get(suite.file);
+    activePerLane[lane] += 1;
+    assert.equal(activePerLane[lane], 1, `组 ${lane + 1} 内应保持串行`);
+    counts.set(suite.file, (counts.get(suite.file) || 0) + 1);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, lane === 1 ? 18 : lane >= 2 ? 12 : 4));
+    suite.state = suite.file === 'smoke-history-search-ui.cjs' ? '失败' : '通过';
+    suite.exitCode = suite.file === 'smoke-history-search-ui.cjs' ? 1 : 0;
+    active -= 1;
+    activePerLane[lane] -= 1;
+  }, { env: fourGroupEnv, platform: 'win32' });
+
+  assert.equal(active, 0);
+  assert.equal(maxActive, 4);
+  for (const [file] of windowsUiSuites) {
+    assert.equal(counts.get(file), 1, `${file} 应仅执行一次`);
+  }
+  assert.deepEqual(
+    fourGroupSuites.map(suite => suite.file),
+    windowsUiSuites.map(([file]) => file),
+  );
+  assert.equal(fourGroupSuites.find(suite => suite.file === 'smoke-history-search-ui.cjs').exitCode, 1);
+  assert.equal(fourGroupSuites.filter(suite => suite.state === '通过').length, windowsUiSuites.length - 1);
 });

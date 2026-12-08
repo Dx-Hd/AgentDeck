@@ -150,10 +150,13 @@ async function run(def,{role,project,prompt,sessionId,signal,onUpdate=()=>{},sch
   if (result.diff!==undefined && typeof result.diff!=='string') throw new Error('CLI 回报的文件差异无效。');
   if (role.access==='read' && (result.files?.length || result.diff)) throw new Error('CLI 在只读任务中回报了文件改动。');
   if (!result.text.trim()) {
-    onUpdate({model:result.model,effort:result.effort,sessionId:result.sessionId});
+    onUpdate({model:result.model,effort:result.effort,sessionId:result.sessionId,
+      confirmedModel:result.model,confirmedEffort:result.effort || null});
     throw new Error('工具没有返回有效正文。');
   }
-  return {text:result.text,model:result.model,effort:result.effort || '',sessionId:result.sessionId || '',
+  return {text:result.text,model:result.model,effort:result.effort || '',
+    confirmedModel:result.model,confirmedEffort:result.effort || null,
+    sessionId:result.sessionId || '',
     contextUsage:measuredUsage(result.contextUsage),canCompact:false,files:result.files || [],diff:result.diff || ''};
 }
 

@@ -1,6 +1,9 @@
-import React, {useContext,useLayoutEffect, useMemo, useRef, useState} from 'react';
+import React, {useContext,useEffect,useId,useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Avatar, EmptyNote, Icon, Mark, RichText, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
+import {runTimingView} from './run-status-view.mjs';
+import {Badge,Button} from './affectui/index.jsx';
 import {effortName} from './ModelChoices.jsx';
+import {stepModelDisplay} from './step-model-display.mjs';
 import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
 import {RecoveryLog} from './AutomationRecovery.jsx';
 import {attemptDisplayError,summaryRecoveryState,summaryRecoveryVisibleErrors} from '../core/summary-recovery-view.cjs';
@@ -9,13 +12,21 @@ import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
 import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
-import {completedVerificationFailure,originalReviewTarget,verificationLabel} from '../core/verification-results.cjs';
+import {completedVerificationFailure,originalReviewTarget,reusablePreReviewReceipt,verificationLabel} from '../core/verification-results.cjs';
+import {pendingNamedReview} from '../core/named-browser-receipts.cjs';
+import {antigravityDenialReasonLabels,antigravityWriteConflictReceiptStage,antigravityWriteConflictStageLabel,
+  antigravityWriteConflictReceiptReason,antigravityWriteConflictReasonLabel,
+  isConfirmedAntigravityWriteConflictRecord,normalizeConflictRelativePath,resolveStepFailureDisplay,projectConflictFallbackFor} from '../core/provider-errors.cjs';
+import {resolveMatchedRecoveryStop} from '../core/recovery-stop-view.cjs';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
-    <button type="button" className="starter" data-testid="welcome-project" disabled={disabled} onClick={onProject} title="选择本机项目文件夹"><Icon name="folder" size={15}/>选择项目</button>
-    <button type="button" className="starter" data-testid="welcome-preview" disabled={disabled} onClick={onPreview} title="在网页预览中选中一处，交给前端修改"><Icon name="screen" size={15}/>预览网页</button>
-    <button type="button" className="starter" data-testid="use-sample" disabled={disabled} onClick={onSample} title="载入示例项目和任务草稿"><Icon name="route" size={15}/>试用协作示例</button>
+    <Button className="starter" size="sm" variant="secondary" data-testid="welcome-project" disabled={disabled}
+      onClick={onProject} title="选择本机项目文件夹" icon={<Icon name="folder" size={15}/>}>选择项目</Button>
+    <Button className="starter" size="sm" variant="secondary" data-testid="welcome-preview" disabled={disabled}
+      onClick={onPreview} title="在网页预览中选中一处，交给前端修改" icon={<Icon name="screen" size={15}/>}>预览网页</Button>
+    <Button className="starter" size="sm" variant="secondary" data-testid="use-sample" disabled={disabled}
+      onClick={onSample} title="载入示例项目和任务草稿" icon={<Icon name="route" size={15}/>}>试用协作示例</Button>
   </div>;
 }
 
@@ -32,15 +43,50 @@ function VisibleReply({step,hit}) {
 
 export function retryable(thread,run,step) {
   if(run.parallel && ['discarded','applied','applying'].includes(run.parallel.state)) return false;
-  if(run.needsVisualRevision || thread?.runs?.at(-1)?.id!==run.id || isActive(run.state) || !canRetry(step.state)) return false;
+  const staleNamedReview=pendingNamedReview(run,step);
+  if(run.needsVisualRevision || isActive(run.state) || (!staleNamedReview && thread?.runs?.at(-1)?.id!==run.id) ||
+      (!canRetry(step.state) && !(staleNamedReview && step.state==='completed'))) return false;
   if(!run.proposalId) return true;
   return thread.visualEdits?.some(edit=>edit.id===run.proposalId && edit.runId===run.id && edit.state==='failed');
 }
 
-export function RetryStep({run,step,onRetry,pending,details=false,scope=''}) {
+export {reusablePreReviewReceipt};
+
+export function RetryStep({run,step,onRetry,repairTarget=null,conflictFallback=null,onDraftRepair,onCopyRepair,pending,details=false,scope='',initialSupplementOpen=false}) {
   const [note,setNote]=useState(step.previewNote || '');
+  const [supplementOpen,setSupplementOpen]=useState(Boolean(initialSupplementOpen));
+  const [evidence,setEvidence]=useState('');
+  const [copyingRepair,setCopyingRepair]=useState(false);
+  const [repairCopyFeedback,setRepairCopyFeedback]=useState('');
   const reviewing=run.proposalId && step.kind==='review' && step.verdict==='unverified';
+  const reusableReceipt=reusablePreReviewReceipt(run,step);
   const prefix=scope || (details?'detail-':'');
+  useEffect(()=>{
+    if(initialSupplementOpen && reusableReceipt) setSupplementOpen(true);
+  },[initialSupplementOpen,reusableReceipt]);
+  async function submitEvidence(event) {
+    event.preventDefault();
+    const trimmed=evidence.trim();
+    if(pending || !trimmed || !reusableReceipt) return;
+    const result=await onRetry(run,step,undefined,{reviewEvidence:trimmed,verificationId:reusableReceipt.id});
+    if(result?.ok!==false) {
+      setEvidence('');
+      setSupplementOpen(false);
+    }
+  }
+  async function copyRepair() {
+    if(!repairTarget?.draftText || !onCopyRepair || copyingRepair) return;
+    setCopyingRepair(true);
+    setRepairCopyFeedback('');
+    try {
+      await onCopyRepair(repairTarget.draftText);
+      setRepairCopyFeedback('已复制');
+    } catch {
+      setRepairCopyFeedback('复制失败');
+    } finally {
+      setCopyingRepair(false);
+    }
+  }
   return <div className="step-retry">
     {reviewing && <label className="field">你的预览试用结果（选填）
       <textarea rows={2} maxLength={1500} placeholder="例如，点了哪个按钮，页面出现了什么结果" value={note} onChange={e=>setNote(e.target.value)} data-testid={prefix+'retry-note-'+step.id}/>
@@ -48,7 +94,39 @@ export function RetryStep({run,step,onRetry,pending,details=false,scope=''}) {
     <div className="step-retry-actions"><button className={details?'subtle small-button':'retry-link'} disabled={pending} type="button" onClick={()=>onRetry(run,step,reviewing?note:undefined)} data-testid={prefix+'retry-'+step.id}>
       <Icon name="retry" size={14}/>{reviewing?'重新验收这一处':'重试这一步'}
     </button>
-    <button className="retry-switch" type="button" disabled={pending} onClick={()=>onRetry(run,step,reviewing?note:undefined,{chooseModel:true})} data-testid={prefix+'switch-model-'+step.id}>换模型重试</button></div>
+    <button className="retry-switch" type="button" disabled={pending} onClick={()=>onRetry(run,step,reviewing?note:undefined,{chooseModel:true})} data-testid={prefix+'switch-model-'+step.id}>换模型重试</button>
+    {conflictFallback?.eligible && <button className={details?'subtle small-button':'retry-switch'} type="button"
+      disabled={pending || !conflictFallback.available}
+      title={conflictFallback.available?`使用项目备用模型 Codex${conflictFallback.modelOverride.model?' · '+conflictFallback.modelOverride.model:''} 接续`:conflictFallback.disabledReason}
+      onClick={()=>onRetry(run,step,undefined,{modelOverride:conflictFallback.modelOverride,useProjectConflictFallback:true})}
+      data-testid={prefix+'continue-project-fallback-'+step.id}>用项目备用模型接续</button>}
+    {reusableReceipt && <button className={details?'subtle small-button':'retry-switch'} type="button" disabled={pending}
+      aria-expanded={supplementOpen} onClick={()=>setSupplementOpen(open=>!open)} data-testid={prefix+'supplement-review-'+step.id}>补证并继续审查</button>}
+    {repairTarget?.eligible && <>
+      <button className={details?'subtle small-button':'retry-switch'} type="button"
+        disabled={pending || !repairTarget.roleEnabled}
+        title={repairTarget.roleEnabled?`为 ${repairTarget.devRole.name} 拟写修复要求草稿`:`原开发职位「${repairTarget.disabledRoleName}」已停用，请先启用该职位`}
+        onClick={()=>onDraftRepair?.(run,step)}
+        data-testid={prefix+'draft-repair-'+step.id}>拟写修复要求</button>
+      {repairTarget.roleEnabled && onCopyRepair && <>
+        <button className={details?'subtle small-button':'retry-switch'} type="button"
+          disabled={pending || copyingRepair} onClick={copyRepair}
+          data-testid={prefix+'copy-repair-'+step.id}>复制修复要求</button>
+        <span className="copy-delivery-feedback" role="status" data-testid={prefix+'copy-repair-status-'+step.id}>{repairCopyFeedback}</span>
+      </>}
+    </>}</div>
+    {repairTarget?.eligible && !repairTarget.roleEnabled && <p className="step-brief" data-testid={prefix+'draft-repair-disabled-'+step.id}>原开发职位「{repairTarget.disabledRoleName}」已停用，无法自动生成修复草稿。</p>}
+    {conflictFallback?.eligible && !conflictFallback.available && <p className="step-brief" data-testid={prefix+'continue-project-fallback-disabled-'+step.id}>{conflictFallback.disabledReason}</p>}
+    {reusableReceipt && supplementOpen && <form className="step-retry-evidence" onSubmit={submitEvidence}>
+      <label className="field">补充核对证据（必填，工作区未变时将复用测试回执）
+        <textarea rows={3} maxLength={24000} placeholder="例如，说明已核对的历史证据、基线回执或复核结论" value={evidence}
+          disabled={pending} onChange={e=>setEvidence(e.target.value)} data-testid={prefix+'review-evidence-'+step.id}/>
+      </label>
+      <div className="step-retry-actions">
+        <button type="submit" className="primary small-button" disabled={pending || !evidence.trim()} data-testid={prefix+'confirm-supplement-review-'+step.id}>提交补证并继续审查</button>
+        <button type="button" className="subtle small-button" disabled={pending} onClick={()=>setSupplementOpen(false)} data-testid={prefix+'cancel-supplement-review-'+step.id}>取消</button>
+      </div>
+    </form>}
   </div>;
 }
 
@@ -110,26 +188,138 @@ function OriginalReviewContinuation({step,run,onInspect,onVerification,details=f
   </div>;
 }
 
-function AttemptHistory({step,scope='',runId='',reveal=false}) {
+const antigravityFileKind={edit:'编辑',move:'移动',delete:'删除'};
+const antigravityWriteStatus={conflict:'写入冲突，未提交',cancelled:'写入已取消',unknown:'写入结果未知'};
+
+function UnverifiedFileChanges({records,hit,hostRecord,anchor}) {
+  if(!records?.length) return null;
+  const [,selectedRecord,,selectedPath]=sourcePath(hit,anchor) || [];
+  return <details className="text-fold unverified-file-changes" open={hit?true:undefined}>
+    <summary>Antigravity 文件变更待验证</summary>
+    <pre>{records.map((record,recordIndex)=>{
+      const {committed,status,toolCallId,kinds,paths,recoveryPath,recoveryPending}=record || {};
+      const conflict=isConfirmedAntigravityWriteConflictRecord(record);
+      const pathList=(Array.isArray(paths)?paths:[]).map((file,pathIndex)=>({
+        file:status==='conflict'?normalizeConflictRelativePath(file):String(file ?? ''),pathIndex,
+      })).filter(({file})=>status!=='conflict' || file);
+      const description=committed===true ? '写入已提交，替换时原内容待核实' :
+        (status!=='conflict' || conflict ? antigravityWriteStatus[status] : '') ||
+        (Array.isArray(kinds) && kinds.map(kind=>antigravityFileKind[kind]).filter(Boolean).join('、')) || '工具类型待核实';
+      const suffix=[
+        conflict && antigravityWriteConflictStageLabel(antigravityWriteConflictReceiptStage(record)),
+        conflict && antigravityWriteConflictReasonLabel(antigravityWriteConflictReceiptReason(record)),
+        (status!=='conflict' || conflict) && recoveryPath && (recoveryPending===true?'恢复位置待核实：':'恢复目录：')+recoveryPath,
+      ].filter(Boolean).map(value=>' · '+value).join('');
+      return <React.Fragment key={recordIndex}>{recordIndex>0 && '\n'}{[description,toolCallId].filter(Boolean).join(' · ')}{' · '}
+        {pathList.length?pathList.map(({file,pathIndex},index)=><React.Fragment key={pathIndex}>
+          {index>0 && '、'}{hit && selectedRecord===recordIndex && pathIndex===selectedPath?
+            <Origin hit={hit} record={hostRecord} anchor={anchor}/>:file}
+        </React.Fragment>):'未提供文件路径'}{suffix}</React.Fragment>;
+    })}</pre>
+  </details>;
+}
+
+function FailureHint({failure, testId}) {
+  if(!failure || failure.kind==='other' || !failure.hint) return null;
+  const badge=failure.kind==='model'?failure.modelFailure
+    :failure.kind==='review'?{badgeLabel:failure.title,tone:failure.verdict==='fail'?'danger':'warning'}
+    :null;
+  return <div className="failure-hint-block" data-testid={testId}>
+    {badge?.badgeLabel && <Badge className="failure-reason-badge" tone={badge.tone || 'warning'} size="sm"
+      data-testid={testId?testId+'-badge':undefined}>{badge.badgeLabel}</Badge>}
+    <p className="failure-hint">{failure.hint}</p>
+  </div>;
+}
+
+function PermissionDenialReasons({failure,records}) {
+  if(failure?.kind!=='empty' || !failure.observedPermissionDenial) return null;
+  const labels=antigravityDenialReasonLabels(failure.denialReasons);
+  if(!labels.length) return null;
+  if(failure.denialReasons.includes('write-conflict') && !records?.some(isConfirmedAntigravityWriteConflictRecord)) {
+    labels.push(antigravityWriteConflictStageLabel(),antigravityWriteConflictReasonLabel());
+  }
+  return <p className="failure-hint">本轮观察到的权限拒绝原因：{labels.join('；')}。</p>;
+}
+
+function RecoveryStopNote({run,step,testId,details=false}) {
+  const stop=resolveMatchedRecoveryStop(run,step);
+  if(!stop) return null;
+  if(details) {
+    return <div className="detail-section" data-testid={testId}>
+      <label>Codex 自动接续已停止</label>
+      <p data-testid={testId+'-reason'}>{stop.detail}</p>
+      {stop.captureIncomplete && <p className="step-brief" data-testid={testId+'-evidence'}>工作台回执：工作区改动采集不完整，请先核对已有改动记录。</p>}
+    </div>;
+  }
+  return <div className="failure-hint-block" data-testid={testId}>
+    <Badge className="failure-reason-badge" tone="warning" size="sm">Codex 自动接续已停止</Badge>
+    <p className="failure-hint" data-testid={testId+'-reason'}>{stop.detail}</p>
+  </div>;
+}
+
+function preReviewReceipt(run,verificationId) {
+  if(typeof verificationId!=='string' || !verificationId) return null;
+  return run?.verifications?.find(item=>item?.id===verificationId && item.kind==='test' && item.preReview) || null;
+}
+
+function PreReviewReceipt({run,verificationId,reusedFrom=0,onVerification,testId,section=false,showLink=true}) {
+  if(typeof verificationId!=='string' || !verificationId) return null;
+  const record=preReviewReceipt(run,verificationId);
+  if(!showLink && !reusedFrom) return null;
+  const content=<div className="pre-review-receipt">
+    {showLink && (record?<button type="button" className="link-btn" data-testid={testId} title={'回执 '+verificationId}
+      disabled={!onVerification || !run?.id} onClick={()=>onVerification?.(run.id,verificationId)}>
+      查看测试回执{verificationStatus[record.state]?' · '+verificationStatus[record.state]:''}
+    </button>:<span className="step-brief" data-testid={testId+'-unavailable'}>测试回执已不可用</span>)}
+    {record && reusedFrom>0 && <span className="step-brief" data-testid={testId+'-reused'}>复用第 {reusedFrom} 次回执</span>}
+  </div>;
+  return section?<div className="detail-section"><label>审查前测试</label>{content}</div>:content;
+}
+
+function ProjectConflictFallbackBadge({attempt}) {
+  return projectConflictFallbackFor(attempt) && <Badge tone="info" size="sm">项目备用模型接续</Badge>;
+}
+
+function AttemptHistory({step,run=null,onVerification=null,scope='',runId='',reveal=false,showCurrentReceipt=true}) {
   const providerName=useProviderName();
   const selected=useHistoryHit('attempt',runId,step.id);
   const hit=scope==='detail-'?selected:null;
   if(!step.attemptHistory?.length) return null;
+  const firstByVerification=new Map();
+  const historyRows=step.attemptHistory.map((item,index)=>{
+    const number=item.attempt || index+1;
+    const verificationId=typeof item.preReviewVerificationId==='string'?item.preReviewVerificationId:'';
+    const reusedFrom=verificationId?firstByVerification.get(verificationId) || 0:0;
+    if(verificationId && !reusedFrom) firstByVerification.set(verificationId,number);
+    return {item,number,reusedFrom};
+  });
+  const currentVerificationId=typeof step.preReviewVerificationId==='string'?step.preReviewVerificationId:'';
+  const currentReusedFrom=currentVerificationId?firstByVerification.get(currentVerificationId) || 0:0;
+  const currentModelInfo=stepModelDisplay(step,{isCurrent:true,providerName,effortName});
   return <details className="text-fold attempt-history" data-testid={scope+'attempt-history-'+step.id} open={hit || reveal?true:undefined}>
     <summary>尝试记录 · 第 {step.attempt} 次{step.state==='completed'?'已完成':''}</summary>
-    <ol>{step.attemptHistory.map((item,index)=>{const number=item.attempt || index+1,target=hit?.attempt===number?hit:null,key=sourcePath(target,'attempt')?.[0];
-    const error=attemptDisplayError(item);
+    <ol>{historyRows.map(({item,number,reusedFrom})=>{const target=hit?.attempt===number?hit:null,key=sourcePath(target,'attempt')?.[0];
+    const failure=resolveStepFailureDisplay(item);
+    const error=failure?.kind==='review'?item.error:attemptDisplayError(item);
+    const modelInfo=stepModelDisplay(item,{providerName,effortName});
     return <li key={number} data-attempt={number}>
-      <strong>第 {number} 次 · {providerName(item.provider)} · {item.model || 'CLI 默认'}</strong>
+      <strong>第 {number} 次 · {modelInfo.providerLabel}</strong>
+      <ProjectConflictFallbackBadge attempt={item}/>
+      <span data-testid={scope+'attempt-requested-'+step.id+'-'+number}>请求模型 {modelInfo.requestedModelText} · 思考程度 {modelInfo.requestedEffortText}</span>
+      <span data-testid={scope+'attempt-actual-'+step.id+'-'+number}>工具回报模型 {modelInfo.actualModelText} · 思考程度 {modelInfo.actualEffortText}</span>
       <span>{stateName(item.state)}{item.finishedAt?' · '+timeText(item.finishedAt):''}</span>
+      <PreReviewReceipt run={run} verificationId={item.preReviewVerificationId} reusedFrom={reusedFrom} onVerification={onVerification} testId={scope+'pre-review-verification-'+step.id+'-'+number}/>
       {error && <p>{key==='error'?<Origin hit={target} record={item} anchor="attempt"/>:error}</p>}
+      <FailureHint failure={failure} testId={scope+'attempt-failure-hint-'+step.id+'-'+number}/>
+      <PermissionDenialReasons failure={failure} records={item.unverifiedFileChanges}/>
       <ReviewSessionRecovery record={item.reviewSessionRecovery} state={item.state} error={error}/>
       <SummarySessionRecovery record={item.summarySessionRecovery} state={item.state} error={error} testId={scope+'attempt-summary-session-recovery-'+step.id+'-'+number} hit={key==='summarySessionRecovery'?target:null} hostRecord={item} anchor="attempt"/>
       {item.files?.length>0 && <p>当时已记录的文件：{key==='files'?<Origin hit={target} record={item} anchor="attempt"/>:item.files.join('、')}</p>}
+      <UnverifiedFileChanges records={item.unverifiedFileChanges} hit={key==='unverifiedFileChanges'?target:null} hostRecord={item} anchor="attempt"/>
       {item.output && <details open={key==='output'?true:undefined}><summary>当时的回复节选</summary><pre>{key==='output'?<Origin hit={target} record={item} anchor="attempt"/>:item.output}</pre></details>}
       {item.diff && <details open={key==='diff'?true:undefined}><summary>当时的改动节选</summary><pre>{key==='diff'?<Origin hit={target} record={item} anchor="attempt"/>:item.diff}</pre></details>}
-      {target && !['error','files','output','diff','summarySessionRecovery'].includes(key) && <Origin hit={target} record={item} anchor="attempt" as="pre"/>}
-    </li>;})}<li className="current-attempt"><strong>第 {step.attempt} 次 · {providerName(step.provider)} · {step.model || 'CLI 默认'}</strong><span>{stateName(step.state)}</span></li></ol>
+      {target && !['error','files','output','diff','summarySessionRecovery','unverifiedFileChanges'].includes(key) && <Origin hit={target} record={item} anchor="attempt" as="pre"/>}
+    </li>;})}<li className="current-attempt"><strong>第 {step.attempt} 次 · {currentModelInfo.providerLabel}</strong><ProjectConflictFallbackBadge attempt={step}/><span data-testid={scope+'attempt-requested-'+step.id+'-current'}>请求模型 {currentModelInfo.requestedModelText} · 思考程度 {currentModelInfo.requestedEffortText}</span><span data-testid={scope+'attempt-actual-'+step.id+'-current'}>工具回报模型 {currentModelInfo.actualModelText} · 思考程度 {currentModelInfo.actualEffortText}</span><span>{stateName(step.state)}</span><PreReviewReceipt run={run} verificationId={step.preReviewVerificationId} reusedFrom={currentReusedFrom} onVerification={onVerification} testId={scope+'pre-review-verification-'+step.id} showLink={showCurrentReceipt}/></li></ol>
   </details>;
 }
 
@@ -166,7 +356,7 @@ const editState={running:'正在试改',ready:'待你采纳',accepted:'已采纳
 
 function canCapture(run,steps) {
   const conditions=run.acceptance || run.source?.acceptance;
-  return run.state==='completed' && !run.parallel && !run.proposalId && !run.workflow && !run.source?.workflowId && run.source?.kind!=='workflow' &&
+  return run.state==='completed' && !run.parallel && !run.proposalId && !run.namedDraft && !run.workflow && !run.source?.workflowId && run.source?.kind!=='workflow' &&
     steps.length>0 && steps.every(step=>step.state==='completed') && (!conditions || run.deliveryChecks?.at(-1)?.state==='passed');
 }
 
@@ -285,7 +475,7 @@ function CopyDelivery({runId,text,onCopy}) {
   </>;
 }
 
-export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,pending,visible=true}) {
+export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
@@ -309,6 +499,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
   return <div ref={scroll} className={'transcript'+(!thread?.runs?.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
     {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
       const steps=run.steps || [];
+      const namedReview=steps.find(step=>pendingNamedReview(run,step) && retryable(thread,run,step));
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
       const {collaboration,finalReply,saveableReply,browser,test,verification,readOnlyNote}=finalDeliveryView(run);
       const selected=hit?.runId===run.id?hit:null;
@@ -342,7 +533,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         <button type="button" className="workflow-capture" data-testid={'open-git-'+run.id}
           title={gitReadTime?'上次读取 PR 状态 · '+gitReadTime:undefined} onClick={()=>onGitDelivery(run.id)}><Icon name="branch" size={13}/>
           {gitInHeading?gitDeliveryLabel(run.gitDelivery):run.gitDelivery?'查看 Git 提交':'Git 交付'}</button>;
-      const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId
+      const reviewContinuation=verificationReview?.state==='failed' && verificationReview.access==='read' && !run.parallel && !run.proposalId && !run.namedDraft
         ?{stepId:verificationReview.id,expectedAttempt:verificationReview.attempt || 1}:undefined;
       const verificationLink=(record,recordId,label='项目验证',suffix='',continuation,selectFailedTest)=><button type="button" className="workflow-capture" key={recordId ?? suffix}
         data-testid={'open-verification-'+run.id+suffix} onClick={()=>onVerification(run.id,recordId,continuation,selectFailedTest)}><Icon name="verify" size={13}/>
@@ -370,19 +561,22 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             </div>
             <Delivery step={step} run={run} onInspect={onInspect}/>
             <VisibleReply step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
+            <UnverifiedFileChanges records={step.unverifiedFileChanges}/>
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
             {step.error && <div className="inline-error">{step.error}</div>}
-            {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
+            {step.error && <FailureHint failure={resolveStepFailureDisplay(step)} testId={'step-failure-hint-'+step.id}/>}
+            <RecoveryStopNote run={run} step={step} testId={'recovery-stop-'+step.id}/>
+            <PermissionDenialReasons failure={resolveStepFailureDisplay(step)} records={step.unverifiedFileChanges}/>
             <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'review-session-recovery-'+step.id}/>
             <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'summary-session-recovery-'+step.id}/>
-            <AttemptHistory step={step}/>
+            <AttemptHistory step={step} run={run} onVerification={onVerification}/>
             {canTransfer && step.state==='running' && <button type="button" className="link-btn" data-testid={'transfer-'+step.id} disabled={pending} onClick={()=>onRetry(run,step,undefined,{transfer:true})}>换工具接力<Icon name="chevron" size={12}/></button>}
             {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {step===verificationReview && (reviewVerification?
               verificationLink(reviewVerification,archiveId(reviewVerification),verificationKind(reviewVerification),'',reviewContinuation):
               verificationLink(null,undefined,'补做项目验证','',reviewContinuation))}
-            {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending}/>}
+            {step!==namedReview && retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} repairTarget={repairDraftFor?.(run,step)} conflictFallback={conflictFallbackFor?.(run,step)} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} pending={pending}/>}
           </div>
         </article>;
       return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
@@ -401,6 +595,17 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           </details>:prompt}</div>
         </div>
         {edit && <div className="selection-context"><button type="button" onClick={()=>onVisual(edit.id)} data-testid={'view-proposal-'+run.id} title="到预览中查看这一处"><Icon name="screen" size={15}/><span>{edit.target.file} · {edit.target.selector}</span><strong>{edit.runId===run.id?(edit.undo?'已撤销采纳':editState[edit.state] || '查看试改'):'第 '+run.visualRevision+' 版'}</strong></button></div>}
+        {run.namedDraft && <details className="text-fold" data-testid={'named-draft-'+run.id}>
+          <summary>{{preparing:'正在准备具名草稿','read-only':'具名请求 · 只读',draft:'具名草稿已保留',ready:'具名草稿 · 待采纳',
+            adopted:'具名草稿 · 已采纳',conflict:'采纳冲突 · 草稿已保留'}[run.namedDraft.state]}</summary>
+          {run.namedDraft.directory && <p>{run.namedDraft.directory}</p>}
+          {run.namedDraft.error && <p>{run.namedDraft.error}</p>}
+          {run.namedDraft.diff && <pre>{run.namedDraft.diff}</pre>}
+          {run.namedDraft.state==='ready' && onAcceptNamed && <button type="button" className="subtle small-button"
+            disabled={pending || thread.projectBusy} onClick={()=>onAcceptNamed(run.id,run.namedDraft.version)}>仅采纳授权文件</button>}
+        </details>}
+        {namedReview && <button type="button" className="subtle small-button" data-testid={'retry-named-review-'+namedReview.id}
+          disabled={pending} onClick={()=>onRetry(run,namedReview)}>重新进行只读审查</button>}
         {singleAutomationFailure && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
           <h3>需要处理</h3>
           {failedVerification(singleAutomationFailure)}
@@ -453,7 +658,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
   </div>;
 }
 
-function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification,pending,revealOriginalReview}) {
+function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onVerification,pending,revealOriginalReview,openSupplementReview=false}) {
   const providerName=useProviderName();
   const hit=useHistoryHit('step',run.id,step.id);
   const [key,position]=sourcePath(hit,'step') || [];
@@ -462,10 +667,22 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification
   const files=Array.isArray(step.files)?step.files:[];
   const supplementSubmission=step.supplementSubmissions?.at(-1);
   const evidence=step.changeEvidence;
+  const continuation=step.originalReviewContinuation;
+  const receiptInContinuation=continuation?.attempt===(step.attempt || 1) &&
+    continuation.verificationId===step.preReviewVerificationId && Boolean(preReviewReceipt(run,step.preReviewVerificationId));
   const diffSource=evidence?.source==='workspace'?'工作台写前写后采集':evidence?.source==='cli'?'CLI 自报差异':
     !run.parallel && !run.proposalId && !run.workflow && step.state!=='running'?'来源未标记':'';
+  const modelInfo=stepModelDisplay(step,{isCurrent:true,providerName,effortName});
   return <div className="timeline-detail">
-    <div className="step-connection" data-testid={'step-model-'+step.id}><Icon name="terminal" size={13}/>{providerName(step.provider)} · {step.model || 'CLI 默认'}{step.effort?' · '+effortName(step.effort):''}</div>
+    <div className="step-connection" data-testid={'step-model-'+step.id}>
+      <Icon name="terminal" size={13}/>
+      <div className="step-model-lines">
+        <span>{modelInfo.providerLabel}</span>
+        <ProjectConflictFallbackBadge attempt={step}/>
+        <span className="step-model-meta" data-testid={'step-requested-model-'+step.id}>请求模型 {modelInfo.requestedModelText} · 思考程度 {modelInfo.requestedEffortText}</span>
+        <span className="step-model-meta" data-testid={'step-actual-model-'+step.id}>工具回报模型 {modelInfo.actualModelText} · 思考程度 {modelInfo.actualEffortText}</span>
+      </div>
+    </div>
     <Delivery step={step} run={run} onInspect={onInspect} details/>
     {step.goal && <div className="detail-section"><label>收到的任务</label><p>{key==='goal'?origin:step.goal}</p></div>}
     {supplementSubmission && <details className="text-fold" data-testid={'step-supplements-'+step.id}>
@@ -479,26 +696,42 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,onVerification
     {step.previewNote && <div className="detail-section"><label>用户的试用记录</label><p>{step.previewNote}</p></div>}
     {files.length>0 && <div className="detail-section"><label>{run.parallel?'此隔离副本的文件':'涉及文件'}</label>{files.map((f,i)=>
       <button key={f+'-'+i} className="artifact" title={f} type="button" onClick={()=>onArtifact(thread.id,f,run.proposalId,run.id,step.id)}><Icon name="file" size={14}/><span>{key==='files' && position===i?origin:f}</span><Icon name="open" size={12}/></button>)}</div>}
+    <UnverifiedFileChanges records={step.unverifiedFileChanges} hit={key==='unverifiedFileChanges'?hit:null} hostRecord={step} anchor="step"/>
     {step.diff && <details className="text-fold" data-testid={'diff-'+step.id} open={key==='diff'?true:undefined}><summary>查看差异{diffSource?' · '+diffSource:''}{evidence?.excerpt?' · 节选':''}</summary><pre>{key==='diff'?origin:step.diff}</pre></details>}
     {evidence?.source==='files' && <p>仅有文件名</p>}
     {evidence?.captureComplete===false && <p>工作区采集不完整</p>}
     {step.sessionId && <details className="text-fold session"><summary>会话编号</summary><code>{step.sessionId}</code></details>}
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
-    {step.error && step.failure?.kind!=='other' && step.failure?.hint && <p className="failure-hint">{step.failure.hint}</p>}
+    {step.error && <FailureHint failure={resolveStepFailureDisplay(step)} testId={'detail-step-failure-hint-'+step.id}/>}
+    <RecoveryStopNote run={run} step={step} testId={'detail-recovery-stop-'+step.id} details/>
+    <PermissionDenialReasons failure={resolveStepFailureDisplay(step)} records={step.unverifiedFileChanges}/>
     <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
     <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'detail-summary-session-recovery-'+step.id} hit={key==='summarySessionRecovery'?hit:null} hostRecord={step} anchor="step"/>
     <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details reveal={revealOriginalReview}/>
-    {hit && !['output','goal','detail','rawOutput','files','diff','error','summarySessionRecovery'].includes(key) && origin}
-    <AttemptHistory step={step} scope="detail-" runId={run.id} reveal={revealOriginalReview}/>
-    {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} pending={pending} details/>}
+    {!step.attemptHistory?.length && !receiptInContinuation && <PreReviewReceipt run={run} verificationId={step.preReviewVerificationId} onVerification={onVerification} testId={'detail-pre-review-verification-'+step.id} section/>}
+    {hit && !['output','goal','detail','rawOutput','files','diff','error','summarySessionRecovery','unverifiedFileChanges'].includes(key) && origin}
+    <AttemptHistory step={step} run={run} onVerification={onVerification} scope="detail-" runId={run.id} reveal={revealOriginalReview} showCurrentReceipt={!receiptInContinuation}/>
+    {retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} repairTarget={repairDraftFor?.(run,step)} conflictFallback={conflictFallbackFor?.(run,step)} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} pending={pending} details initialSupplementOpen={openSupplementReview}/>}
   </div>;
 }
 
-export function Inspector({project,thread,runId,stepId,originalReview,onInspect,onOpenProject,onArtifact,onRetry,onVerification,onClose,pending}) {
+export function Inspector({project,thread,runId,stepId,originalReview,openSupplementReview=false,onInspect,onOpenProject,onArtifact,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onVerification,onClose,pending}) {
   const runs=thread?.runs || [];
   const run=runs.find(r=>r.id===runId) || (originalReview?undefined:runs.at(-1));
   const steps=run?.steps || [];
   const done=steps.filter(s=>s.state==='completed').length;
+  const [timingOpen,setTimingOpen]=useState(false);
+  const [now,setNow]=useState(()=>Date.now());
+  const timingToggleRef=useRef(null);
+  const timingPanelId=useId();
+  const timing=useMemo(()=>runTimingView(run,{now}),[run,now]);
+  const live=Boolean(timing?.hasLive);
+  useEffect(()=>{
+    if(!live) return;
+    setNow(Date.now());
+    const timer=setInterval(()=>setNow(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  },[live,run?.id]);
   const originalStep=originalReview?.stepId && Number.isSafeInteger(originalReview.attempt) && steps.find(step=>step.id===originalReview.stepId &&
     originalReviewTarget(step)?.attempt===originalReview.attempt);
   const expanded=originalReview?originalStep?.id:stepId;
@@ -511,17 +744,51 @@ export function Inspector({project,thread,runId,stepId,originalReview,onInspect,
       <div className="project-info"><div className="section-kicker">当前项目</div><div className="project-heading"><Icon name="folder" size={17}/><strong>{projectName(project)}</strong>{project && <button className="icon-btn" title="打开项目文件夹" aria-label="打开项目文件夹" onClick={()=>onOpenProject(thread?.id || '')} data-testid="open-project"><Icon name="open" size={13}/></button>}</div>{project && <p className="project-path" title={project}>{project}</p>}</div>
       <div className="rail-rule"/>
       <div className="progress-heading"><h3>执行进度</h3>{steps.length>0 && <span>{done} / {steps.length}</span>}</div>
+      {timing && <div className="inspector-timing" data-testid="inspector-timing"
+        onKeyDown={event=>{
+          if(timingOpen && event.key==='Escape' && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.stopPropagation();
+            setTimingOpen(false);
+            timingToggleRef.current?.focus();
+          }
+        }}>
+        <button type="button" ref={timingToggleRef} className="inspector-timing-toggle"
+          data-testid="inspector-timing-toggle" aria-expanded={timingOpen} aria-controls={timingPanelId}
+          title={timing.total.durationMs!=null?(timing.total.isElapsedFromCreated?'整轮经过时间（含排队） ':'整轮耗时 ')+timing.total.durationMs+' ms · 点击展开各阶段耗时':'展开本轮各阶段耗时'}
+          onClick={()=>setTimingOpen(open=>!open)}>
+          <Icon name="clock" size={12}/>
+          <span>{timing.total.isElapsedFromCreated?'整轮经过':'本轮耗时'}</span>
+          <strong data-testid="inspector-timing-total">{timing.total.label}</strong>
+          <Icon name={timingOpen?'down':'chevron'} size={11}/>
+        </button>
+        {timingOpen && <div id={timingPanelId} className="inspector-timing-panel" data-testid="inspector-timing-panel">
+          {timing.entries.length>0 ? <ol className="run-timing-list inspector-timing-list" data-testid="inspector-timing-list">
+            {timing.entries.map(entry=><li key={entry.id} className={'run-timing-item is-'+entry.status} data-testid={'inspector-timing-entry-'+entry.id}>
+              <span className="run-timing-phase">{entry.phaseLabel}</span>
+              <span className="run-timing-source">{entry.sourceLabel}</span>
+              {entry.parallel && <span className="run-timing-tag">并行</span>}
+              {entry.reused && <span className="run-timing-tag">复用 {entry.reuseCount-1} 次</span>}
+              <span className="run-timing-duration" title={entry.durationMs!=null?entry.durationMs+' ms':undefined}>{entry.label}</span>
+            </li>)}
+          </ol> : <p className="run-timing-empty">暂无阶段计时记录</p>}
+        </div>}
+      </div>}
       {originalReview && !originalStep && <p role="status" data-testid="original-review-unavailable">原审查记录已不可用。</p>}
       {!steps.length?(originalReview && !run?null:<EmptyNote icon="clock" title={run?'正在准备任务':'等待任务'}>{run?'任务产生的步骤会显示在这里。':'发送任务后，可以在这里查看职位分工和交付文件。'}</EmptyNote>):
         <ol className="timeline">{steps.map(step=>{
           const open=Boolean(expanded) && expanded===step.id;
+          const stepTiming=timing?.stepTimings?.[step.id];
           return <li key={step.id} className={'timeline-item '+(open?'expanded ':'')+'timeline-'+step.state}>
             <button type="button" className="timeline-toggle" data-testid={'step-'+step.id} aria-expanded={open} onClick={()=>toggle(step)}>
               <span className="timeline-node"/><span className="timeline-content"><strong>{step.roleName}</strong>
                 {(step.handoff || step.relation) && <small>{step.handoff ? (step.handoff.kind==='review'?'请人验收':'委托给')+' · '+step.handoff.targetRoleName : relationLabel(step,steps)}</small>}
-                <StateLabel state={step.state}/></span><Icon name={open?'down':'chevron'} size={13}/>
+                <span className="timeline-state-row"><StateLabel state={step.state}/>
+                  {stepTiming && <span className={'timeline-duration is-'+stepTiming.status} data-testid={'step-duration-'+step.id}
+                    title={stepTiming.durationMs!=null?stepTiming.durationMs+' ms':undefined}>{stepTiming.label}</span>}
+                </span></span><Icon name={open?'down':'chevron'} size={13}/>
             </button>
-            {open && <StepDetail step={step} run={run} thread={thread} onInspect={onInspect} onArtifact={onArtifact} onRetry={onRetry} onVerification={onVerification} pending={pending} revealOriginalReview={step===originalStep}/>}
+            {open && <StepDetail step={step} run={run} thread={thread} onInspect={onInspect} onArtifact={onArtifact} onRetry={onRetry} repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} onVerification={onVerification} pending={pending} revealOriginalReview={step===originalStep} openSupplementReview={Boolean(openSupplementReview)}/>}
           </li>;
         })}</ol>}
     </div>

@@ -2198,3 +2198,148 @@ test('ordinary first dispatch and restart bind the Codex executable and resolved
     });
   }
 });
+
+test('review workerPrompt follows the active execution provider in regular and switched-model reviews',async t=>{
+  const project=path.resolve('fixture');
+  const baseStep={id:'review-1',roleId:'reviewer',roleName:'审查员',kind:'review',access:'read',dependsOn:[],role:{id:'reviewer',name:'审查员',provider:'antigravity',access:'read',prompt:'核对交付'}};
+  const run={id:'run-1',steps:[baseStep],prompt:'请审查'};
+  const thread={project,runs:[run]};
+
+  const agyPrompt=workerPrompt(thread,run,{...baseStep,provider:'antigravity'});
+  assert.match(agyPrompt,/工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索/);
+  assert.match(agyPrompt,/不要自行运行测试或执行任何命令/);
+  assert.match(agyPrompt,/审查工具限于项目内的文件读取和搜索/);
+  assert.doesNotMatch(agyPrompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+
+  const codexPrompt=workerPrompt(thread,run,{...baseStep,provider:'codex'});
+  assert.match(codexPrompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+  assert.match(codexPrompt,/不要修改文件，也不要自行运行项目测试/);
+  assert.match(codexPrompt,/依据工作台提供的测试回执与项目文件独立核对/);
+  assert.doesNotMatch(codexPrompt,/工具权限说明：当前环境仅支持项目内文件读取和受支持的搜索/);
+  assert.doesNotMatch(codexPrompt,/不要自行运行测试或执行任何命令/);
+  assert.doesNotMatch(codexPrompt,/审查工具限于项目内的文件读取和搜索/);
+
+  const switchedRolePrompt=workerPrompt(thread,run,{...baseStep,provider:'antigravity'},undefined,[],undefined,{...baseStep.role,provider:'codex'});
+  assert.match(switchedRolePrompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+  assert.doesNotMatch(switchedRolePrompt,/不要自行运行测试或执行任何命令/);
+
+  const calls=[];
+  const f=await fixture(t,async call=>{
+    calls.push({provider:call.role.provider,model:call.role.model,access:call.role.access,prompt:call.prompt});
+    if(calls.length===1 || calls.length===3) throw new Error('temporary failure');
+    return {text:JSON.stringify({verdict:'pass',summary:'审查通过',checks:['已核对']})};
+  });
+  f.store.updateRole({id:'reviewer',provider:'antigravity',model:'gemini-4-neon',effort:''});
+  const ids=await f.engine.send({text:'@审查员 请核对当前项目。'});
+  const firstFailed=await settle(f.engine,ids);
+  assert.equal(firstFailed.state,'failed');
+  assert.equal(calls[0].provider,'antigravity');
+  assert.equal(calls[0].access,'read');
+  assert.match(calls[0].prompt,/不要自行运行测试或执行任何命令/);
+  assert.match(calls[0].prompt,/审查工具限于项目内的文件读取和搜索/);
+
+  const revStep=firstFailed.steps[0];
+  f.engine.retry({...ids,stepId:revStep.id,expectedAttempt:1,modelOverride:{provider:'codex',model:'gpt-5.4',effort:'low'}});
+  const switchedToCodex=await settle(f.engine,ids);
+  assert.equal(switchedToCodex.state,'completed');
+  assert.equal(calls[1].provider,'codex');
+  assert.equal(calls[1].model,'gpt-5.4');
+  assert.equal(calls[1].access,'read');
+  assert.match(calls[1].prompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+  assert.doesNotMatch(calls[1].prompt,/不要自行运行测试或执行任何命令/);
+  assert.doesNotMatch(calls[1].prompt,/审查工具限于项目内的文件读取和搜索/);
+
+  f.store.updateRole({id:'reviewer',provider:'codex',model:'gpt-5.4',effort:''});
+  const ids2=await f.engine.send({text:'@审查员 请再次核对当前项目。'});
+  const secondFailed=await settle(f.engine,ids2);
+  assert.equal(secondFailed.state,'failed');
+  assert.equal(calls[2].provider,'codex');
+  assert.equal(calls[2].access,'read');
+  assert.match(calls[2].prompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+
+  f.engine.retry({...ids2,stepId:secondFailed.steps[0].id,expectedAttempt:1,modelOverride:{provider:'antigravity',model:'gemini-4-neon',effort:''}});
+  const switchedToAgy=await settle(f.engine,ids2);
+  assert.equal(switchedToAgy.state,'completed');
+  assert.equal(calls[3].provider,'antigravity');
+  assert.equal(calls[3].model,'gemini-4-neon');
+  assert.equal(calls[3].access,'read');
+  assert.match(calls[3].prompt,/不要自行运行测试或执行任何命令/);
+  assert.match(calls[3].prompt,/审查工具限于项目内的文件读取和搜索/);
+
+  // 切换执行提供方继续审查时，双方保持只读并复用同一份既有工作台审查前测试回执
+  for(const [fromProvider,toChoice] of [
+    ['antigravity',{provider:'codex',model:'gpt-5.4',effort:'low'}],
+    ['codex',{provider:'antigravity',model:'gemini-4-neon',effort:''}],
+  ]) {
+    const revCalls=[];
+    const fReuse=await fixture(t,async call=>{
+      if(call.schema?.properties.tasks) {
+        return {text:JSON.stringify({reply:'先改后审',tasks:[
+          {key:'dev',role:'developer',goal:'写入交付文件',after:[]},
+          {key:'rev',role:'reviewer',goal:'独立核对',after:['dev']},
+        ]})};
+      }
+      if(call.role.id==='developer') {
+        assert.equal(call.role.access,'write');
+        await fs.writeFile(path.join(call.project,'delivery.txt'),'verified-content\n');
+        return {text:'已写入 delivery.txt'};
+      }
+      if(call.schema?.properties.verdict) {
+        revCalls.push({provider:call.role.provider,model:call.role.model,access:call.role.access,prompt:call.prompt});
+        if(revCalls.length===1) throw new Error('unknown model');
+        return {text:JSON.stringify({verdict:'pass',summary:'已复用测试回执核对通过',checks:['已核对测试回执与交付文件']})};
+      }
+      return {text:'已汇总'};
+    });
+    const commands=new ProjectCommands();
+    const verification=new ProjectVerification({engine:fReuse.engine,commands,browser:{close(){}},dataDir:fReuse.root});
+    t.after(()=>verification.close());
+    let preReviewRuns=0;
+    fReuse.engine.preReviewValidation=(...args)=>{
+      preReviewRuns++;
+      return verification.runPreReviewTest(...args);
+    };
+    await fs.writeFile(path.join(fReuse.first,'package.json'),JSON.stringify({
+      name:'reuse-receipt-fixture',
+      scripts:{test:'node -e "console.log(\'REUSED-PRE-REVIEW-PASS\')"'},
+    }));
+    fReuse.store.updateRole({id:'reviewer',provider:fromProvider,model:fromProvider==='codex'?'gpt-5.4':'gemini-4-neon',effort:''});
+    await fReuse.engine.saveProjectTeam(fReuse.first,{
+      roleIds:['developer','reviewer'],
+      autoReviewTest:'npm:test',
+      autoReviewTiming:'before-review',
+    });
+    const runIds=await fReuse.engine.send({text:'@开发工程师 @审查员 请修改当前项目，审查员保持只读。'});
+    const failedRun=await settle(fReuse.engine,runIds);
+    assert.equal(failedRun.state,'failed');
+    assert.equal(preReviewRuns,1);
+    assert.equal(failedRun.verifications.length,1);
+    const receiptId=failedRun.verifications[0].id;
+    const reviewStep=failedRun.steps.find(step=>step.kind==='review');
+    assert.equal(reviewStep.preReviewVerificationId,receiptId);
+    assert.equal(revCalls[0].provider,fromProvider);
+    assert.equal(revCalls[0].access,'read');
+    assert.match(revCalls[0].prompt,/REUSED-PRE-REVIEW-PASS/);
+
+    fReuse.engine.retry({...runIds,stepId:reviewStep.id,expectedAttempt:1,modelOverride:toChoice});
+    const resumedRun=await settle(fReuse.engine,runIds);
+    assert.equal(resumedRun.state,'completed',resumedRun.error);
+    assert.equal(resumedRun.verifications.length,1);
+    assert.equal(reviewStep.preReviewVerificationId,receiptId);
+    assert.equal(revCalls.length,2);
+    assert.equal(revCalls[1].provider,toChoice.provider);
+    assert.equal(revCalls[1].access,'read');
+    assert.match(revCalls[1].prompt,/REUSED-PRE-REVIEW-PASS/);
+    assert.match(revCalls[1].prompt,/delivery\.txt/);
+    if(toChoice.provider==='codex') {
+      assert.match(revCalls[1].prompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+      assert.match(revCalls[1].prompt,/不要修改文件，也不要自行运行项目测试/);
+      assert.doesNotMatch(revCalls[1].prompt,/不要自行运行测试或执行任何命令/);
+      assert.doesNotMatch(revCalls[1].prompt,/审查工具限于项目内的文件读取和搜索/);
+    } else {
+      assert.match(revCalls[1].prompt,/不要自行运行测试或执行任何命令/);
+      assert.match(revCalls[1].prompt,/审查工具限于项目内的文件读取和搜索/);
+      assert.doesNotMatch(revCalls[1].prompt,/可在当前只读沙箱内查阅项目源码、搜索文件与查看差异/);
+    }
+  }
+});

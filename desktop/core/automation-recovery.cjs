@@ -139,7 +139,7 @@ function runningProgress(run,preReviewTest,originalReview) {
 }
 
 function fromRule(rule,entry) {
-  return {key:rule.id+'/'+entry.occurrence,ruleId:rule.id,ruleName:rule.name,project:rule.project,
+  return {key:rule.id+'/'+entry.occurrence,ruleId:rule.id,ruleName:rule.name,project:entry.project ?? rule.project,
     at:entry.at,trigger:entry.trigger,state:entry.state,error:entry.error || '',roleId:rule.roleId || '',
     threadId:entry.threadId || '',runId:entry.runId || ''};
 }

@@ -8,6 +8,7 @@ const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const {Engine}=require('../core/engine.cjs');
 const {Store}=require('../core/store.cjs');
+const {projectTeamKey}=require('../core/project-team.cjs');
 
 async function fixture(t,adapters={}) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-history-')),project=path.join(root,'project'),database=path.join(root,'workspace.sqlite');
@@ -48,16 +49,21 @@ test('the index and globals skip unrelated step and output getters; one selected
   Object.defineProperty(heavy.runs[1],'steps',{get(){throw new Error('unrelated steps were visited');}});
   const index=engine.threadIndex();
   assert.deepEqual(index.map(r=>r.id),['selected','unrelated']);
-  assert.deepEqual(Object.keys(index[0]).sort(),['id','title','project','createdAt','updatedAt','runCount','active','firstRun'].sort());
+  assert.deepEqual(Object.keys(index[0]).sort(),['id','title','project','searchProjectKey','createdAt','updatedAt','runCount','active','firstRun','latestRunState'].sort());
   assert.deepEqual(index[0].firstRun,{id:'parallel',createdAt:100,state:'completed',source:{kind:'automation',id:'rule',name:'定时验收'}});
   assert.equal(engine.threadSummary('selected'),index[0]);
   const scanning=t.mock.method(store.threads,'values',()=>{throw new Error('unexpected full-history scan');});
   try {
     assert.equal(engine.threadIndex(),index);
-    assert.deepEqual(Object.keys(engine.globals()).sort(),['version','project','roles','projectTeams','tools','connectionChecks'].sort());
+    assert.deepEqual(Object.keys(engine.globals()).sort(),['version','project','selectedProjects','roles','projectTeams','removedProjects','pinnedProjects','tools','connectionChecks'].sort());
+    assert.deepEqual(engine.globals().pinnedProjects,[]);
     assert.deepEqual(engine.threadDetail('selected'),light);assert.deepEqual(engine.threadDetail('selected',false),full);
     assert.equal(engine.threadDetail('absent'),null);assert.equal(engine.threadSummary('absent'),null);
   } finally {scanning.mock.restore();}
+  engine.pinProject(project,true);
+  assert.deepEqual(engine.globals().pinnedProjects,[projectTeamKey(project)]);
+  engine.pinProject(project,false);
+  assert.deepEqual(engine.globals().pinnedProjects,[]);
 });
 
 test('the sorted cache observes same-millisecond saves, legacy direct writes, equal-size replacement, and reopened SQLite rows',async t=>{
@@ -66,6 +72,7 @@ test('the sorted cache observes same-millisecond saves, legacy direct writes, eq
   store.save(a);store.save(b);
   engine.threadSummary('b');
   const first=engine.threadIndex();assert.deepEqual(first.map(r=>r.id),['a','b']);assert.equal(first[1].firstRun,null);
+  assert.equal(first[1].latestRunState,null);
   const clock=t.mock.method(Date,'now',()=>600);
   try {
     a.runs[0].state='queued';engine.save(a);
@@ -74,6 +81,18 @@ test('the sorted cache observes same-millisecond saves, legacy direct writes, eq
     assert.deepEqual(events,[['a'],['a']]);
     const completed=engine.threadIndex();assert.notEqual(completed,queued);assert.equal(completed[0].active,false);assert.equal(completed[0].firstRun.state,'completed');
     assert.equal(completed[0].title,'new title');assert.equal(completed[0].updatedAt,600);assert.equal(queued[0].firstRun.state,'queued');
+    a.runs[0].state='failed';
+    a.runs.push(run('a2','failed'));engine.save(a);
+    const failed=engine.threadIndex();
+    assert.equal(failed[0].latestRunState,'failed');
+    a.runs[1].state='completed';engine.save(a);
+    const followed=engine.threadIndex();
+    assert.notEqual(followed,failed);
+    assert.deepEqual(followed[0].firstRun,failed[0].firstRun);
+    assert.equal(followed[0].updatedAt,failed[0].updatedAt);
+    assert.equal(followed[0].firstRun.state,'failed');
+    assert.equal(followed[0].latestRunState,'completed');
+    assert.equal(failed[0].latestRunState,'failed');
     b.runs.push({...run('b1'),source:{kind:'plugin',id:'private-plugin'}});b.title='legacy direct write';store.save(b);
     assert.deepEqual(engine.threadIndex()[1].firstRun,{id:'b1',createdAt:100,state:'completed'});assert.equal(engine.threadIndex()[1].title,b.title);
     store.db.prepare('DELETE FROM threads WHERE id=?').run('b');store.threads.delete('b');

@@ -26,6 +26,7 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const recent=Array.from({length:132},(_,index)=>run('记录'+index,now-index*1000));
   recent[131].createdAt=cutoff;
+  recent[61].source.occurrence='schedule:'+recent[61].createdAt;
   recent[61].steps[0].output='第二页交付预览 <tag>\n\n交付正文不应导出';
   for(const entry of [recent[0],recent[130],recent[131]]) {
     entry.source.deliveryDirectory=root;
@@ -77,6 +78,9 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   assert.match(body,/生成时间 · 2026-12-02 23:15:00\.123 UTC-08:00/);
   assert.match(body,/匹配记录 · 132 条/);
   assert.deepEqual([...body.matchAll(/^## (.+)$/gm)].map(match=>match[1]),pages.flatMap(page=>page.entries.map(entry=>entry.ruleName)));
+  assert.deepEqual([...body.matchAll(/^- 触发方式 · (.+)$/gm)].map(match=>match[1]),
+    pages.flatMap(page=>page.entries.map(entry=>entry.trigger==='schedule'?'定时':'手动')));
+  assert.match(body,/^## 晨间归档 记录61\n[\s\S]*?^- 时间 · 2026-12-02 23:13:59\.123 UTC-08:00\n- 触发方式 · 定时$/m);
   assert.ok(body.includes('` '+archive+' `'));
   assert.ok(body.includes('` '+missing.filename+' `'));
   assert.equal((body.match(/本机路径/g) || []).length,1);
@@ -87,7 +91,7 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
   assert.doesNotMatch(body,/范围外|未来|另一项目|跨项目正文|执行失败|目录不可用|改名|模型原始对话|交付正文不应导出|不可定位/);
 
   clock=now;
-  for(const [category,expected] of [['skipped',/匹配记录 · 2 条[\s\S]*旧手动规则[\s\S]*已有任务在运行[\s\S]*已移除的旧定时规则[\s\S]*项目槽位繁忙/],
+  for(const [category,expected] of [['skipped',/匹配记录 · 2 条[\s\S]*旧手动规则[\s\S]*触发方式 · 手动\n- 原因 · 已有任务在运行[\s\S]*已移除的旧定时规则[\s\S]*触发方式 · 定时\n- 原因 · 项目槽位繁忙/],
     ['attention',/匹配记录 · 2 条[\s\S]*执行失败 请重试[\s\S]*目录不可用 · 权限错误[\s\S]*交付记录保存失败/]]) {
     assert.equal(await saveAutomationOverviewSummary(store,automations,{...query,category},()=>({filePath:output})),true);
     assert.match(await fs.readFile(output,'utf8'),expected);
@@ -99,6 +103,65 @@ test('save uses the same fixed-time filters as the pages and exports the full sn
 
   failed.error='超限'.repeat(200_000);
   await assert.rejects(saveAutomationOverviewSummary(store,automations,{...query,category:'attention'},()=>assert.fail('超限不应打开保存对话框')),/超过 1 MiB/);
+});
+
+test('save captures the current overview stage and keeps the existing results',async t=>{
+  const current=run('当前轮次',now,'running');
+  const developer={id:'writer',access:'write',state:'running'};
+  const noStage=run('阶段未知',now-1000,'running');
+  noStage.steps=[];
+  const completed=run('已结束',now-2000);
+  const queued=run('同项目排队',now-3000,'queued');
+  queued.waitingForProject=true;
+  const thread={id:'own',project,runs:[current,noStage,completed,queued]};
+  const store={settings:new Map(),threads:new Map([[thread.id,thread]])};
+  const automations=new Automations({store,now:()=>now});
+  const query={range:'day',project,category:'all'};
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-overview-stage-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+
+  for(const [stage,steps] of [
+    ['正在开发',[developer]],
+    ['正在汇总',[{...developer,state:'completed'},current.steps[0]]],
+    ['正在开发 ×2',[developer,{...developer,id:'writer-2'}]],
+  ]) {
+    current.steps=steps;
+    assert.equal(automations.readOverview(query).entries[0].progress,stage);
+    const filePath=path.join(root,stage+'.md');
+    assert.equal(await saveAutomationOverviewSummary(store,automations,query,()=>({filePath})),true);
+    const body=await fs.readFile(filePath,'utf8');
+    assert.deepEqual(body.split('\n').filter(line=>/^- (结果|当前阶段) · /.test(line)),[
+      '- 结果 · 执行中','- 当前阶段 · '+stage,
+      '- 结果 · 执行中','- 结果 · 已交付','- 结果 · 已派出，等待同项目执行结束',
+    ]);
+  }
+});
+
+test('save includes each automatic review status, including a passed test followed by an unverified review',async t=>{
+  const testing=run('补测中',now,'running');
+  const resumed=run('已接回',now-1000);
+  const unverified=run('复审待验证',now-2000,'failed');
+  testing.verifications=[{id:'testing',kind:'test',scriptId:'node:test',state:'running',automaticReview:true,
+    reviewContinuation:{state:'pending',stepId:'review',expectedAttempt:1}}];
+  for(const [entry,verdict] of [[resumed,'pass'],[unverified,'unverified']]) {
+    entry.steps.push({id:'review',kind:'review',access:'read',attempt:2,state:entry.state,verdict});
+    entry.verifications=[{id:entry.id,kind:'test',scriptId:'node:test',state:'passed',exitCode:0,automaticReview:true,
+      reviewContinuation:{state:'resumed',stepId:'review',expectedAttempt:1}}];
+  }
+  const thread={id:'own',project,runs:[testing,resumed,unverified]};
+  const store={settings:new Map(),threads:new Map([[thread.id,thread]])};
+  const automations=new Automations({store,now:()=>now});
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-overview-auto-review-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const filePath=path.join(root,'summary.md');
+  assert.equal(await saveAutomationOverviewSummary(store,automations,{range:'day',project,category:'all'},()=>({filePath})),true);
+  const body=await fs.readFile(filePath,'utf8');
+  const rows=body.split(/(?=^## )/m).slice(1);
+  assert.deepEqual(rows.map(row=>row.split('\n').filter(line=>/^## |^- .*自动补测/.test(line))),[
+    ['## 晨间归档 补测中','- 正在自动补测'],
+    ['## 晨间归档 已接回','- 自动补测后已接回原审查'],
+    ['## 晨间归档 复审待验证','- 自动补测后仍待验证'],
+  ]);
 });
 
 test('the overview and rule history follow the final reply and outstanding verification without exposing another project',()=>{

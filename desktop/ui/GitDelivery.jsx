@@ -16,6 +16,31 @@ function Evidence({items,onOpen}) {
   </div>;
 }
 
+function PreviousCommit({previous,api}) {
+  const [copyState,setCopyState]=useState('');
+  const {commit,failure}=previous;
+
+  async function copy() {
+    setCopyState('copying');
+    try {
+      await api.copyDelivery(commit);
+      setCopyState('copied');
+    } catch {
+      setCopyState('failed');
+    }
+  }
+
+  return <details className="git-ci-log">
+    <summary>上次提交 {commit.slice(0,8)} · {failure?.name || '检查记录'}</summary>
+    <div className="git-delivery-row git-history-commit">
+      <code>{commit}</code>
+      <button type="button" className="project-text-action" disabled={copyState==='copying'} onClick={copy}>复制完整提交号</button>
+      <span role="status">{copyState==='copied'?'已复制':copyState==='failed'?'复制失败':''}</span>
+    </div>
+    {failure && <pre>{failure.excerpt}</pre>}
+  </details>;
+}
+
 function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) {
   const [view,setView]=useState(null);
   const [chosen,setChosen]=useState(null);
@@ -29,6 +54,8 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
   useEffect(()=>setReturned(null),[run?.gitDelivery]);
   const lock=useRef(false),ref={threadId,runId};
   const receipt=returned || run?.gitDelivery;
+  const prState=receipt?.pr?.state;
+  const showDraft=receipt?.pr?.isDraft && prState!=='CLOSED' && prState!=='MERGED';
   const files=chosen || view?.selectedFiles || [];
   const fresh=Boolean(view?.reviewKey && sameSelection(files,view.selectedFiles));
   const remoteOptions=(receipt?.remotes || view?.remotes || []).filter(item=>item.single!==false);
@@ -37,10 +64,11 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
   const pushed=receipt?.remote===remote && receipt?.pushedAt;
   const title=prTitle ?? receipt?.message?.split('\n')[0] ?? '';
   const items=receipt?.evidence || view?.evidence || [];
+  const evidenceRunId=receipt?.evidence ? receipt.authorRunId || runId : runId;
   const repair=run?.source?.kind==='ci-repair';
   const failure=receipt?.failure,owners=failure?.owners || [];
   const checks=Array.isArray(receipt?.pr?.checks)?receipt.pr.checks.filter(check=>typeof check?.name==='string' || typeof check?.state==='string'):[];
-  const openEvidence=onOpenVerification?()=>onOpenVerification(runId,items[0]):null;
+  const openEvidence=onOpenVerification?()=>onOpenVerification(evidenceRunId,items[0]):null;
 
   async function act(name,job) {
     if(lock.current) return;
@@ -54,7 +82,8 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
   function preview() {
     return act('preview',async()=>{
       const result=await api.gitDeliveryPreview({...ref,...(chosen?{files:chosen}:{})});
-      setView(result);setChosen(result.selectedFiles || []);
+      setView(result);
+      if(result.files.length) setChosen(result.selectedFiles);
     });
   }
 
@@ -86,10 +115,7 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
       <dl className="git-delivery-facts"><dt>交付分支</dt><dd>{receipt.branch}</dd><dt>基准分支</dt><dd>{receipt.baseBranch}</dd><dt>提交号</dt><dd><code data-testid="git-delivery-sha">{receipt.commit}</code></dd></dl>
       <ul className="git-delivery-files">{(receipt.files || []).map(file=><li key={file}><code>{file}</code></li>)}</ul>
       <Evidence items={items} onOpen={openEvidence}/>
-      {receipt.history?.map(previous=><details key={previous.commit} className="git-ci-log">
-        <summary>上次提交 {previous.commit.slice(0,8)} · {previous.failure?.name || '检查记录'}</summary>
-        {previous.failure && <pre>{previous.failure.excerpt}</pre>}
-      </details>)}
+      {receipt.history?.map(previous=><PreviousCommit key={previous.commit} previous={previous} api={api}/>)}
       {remoteOptions.length>0 && <div className="git-delivery-remote">
         <label className="field">推送目标<select aria-label="推送目标" value={remote} onChange={event=>setSelectedRemote(event.target.value)} disabled={Boolean(operation || receipt.history?.length)}>
           {remoteOptions.map(item=><option key={item.name} value={item.name}>{item.name}</option>)}
@@ -97,7 +123,7 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
         <button type="button" className="subtle small-button" data-testid="git-delivery-push" disabled={!remote || Boolean(operation)} onClick={()=>publish('push')}>{operation==='push'?'正在推送…':pushed?'再次推送':'推送交付分支'}</button>
         {pushed && <p role="status">已推送到 {remote}</p>}
         {pushed && github && receipt.baseCommit && (receipt.pr ? <div className="git-delivery-pr">
-          <p>PR {receipt.pr.number?`#${receipt.pr.number} `:''}{receipt.pr.isDraft?'草稿':prLabel[receipt.pr.state] || receipt.pr.state}</p>
+          <p>PR {receipt.pr.number?`#${receipt.pr.number} `:''}{showDraft?'草稿':prLabel[prState] || prState}</p>
           <code>{receipt.pr.url}</code>
           {checks.length>0 && <ul>{checks.map((check,i)=><li key={check.jobId || i}><span>{typeof check.name==='string'?check.name:''}</span>
             <span>{typeof check.state==='string' && check.state?(Object.hasOwn(checkLabel,check.state)?checkLabel[check.state]:check.state):'未知'}</span>

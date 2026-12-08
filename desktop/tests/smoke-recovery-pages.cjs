@@ -14,7 +14,8 @@ if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-recovery-pages
 }
 const bundle=path.resolve(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..'));
 const first=path.join(root,'近期项目'),older=path.join(root,'较早项目');
-for(const dir of [first,older,profile]) fs.mkdirSync(dir,{recursive:true});
+const moveFrom=path.join(root,'归属项目甲'),moveTo=path.join(root,'归属项目乙');
+for(const dir of [first,older,profile,moveFrom,moveTo]) fs.mkdirSync(dir,{recursive:true});
 process.env.AGENTDECK_DATA_DIR=profile;process.env.AGENTDECK_SAMPLE_ROOT=path.join(root,'samples');
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const {Automations}=require(path.join(bundle,'desktop/core/automations.cjs'));
@@ -22,6 +23,9 @@ const {Engine}=require(path.join(bundle,'desktop/core/engine.cjs'));
 const {automationDeliveryPlan}=require(path.join(bundle,'desktop/core/delivery-record.cjs'));
 const {reviewWriteVersion}=require(path.join(bundle,'desktop/core/project-verification.cjs'));
 const summaryFile=path.join(root,'运行摘要.md'),cancelledFile=path.join(root,'取消摘要.md');
+const skippedSummaryFile=path.join(root,'定时跳过摘要.md');
+const scheduledSkipKey='removed-timer/scheduled-skip';
+const scheduledSkipReason='上一轮仍在执行，本次已跳过。';
 const logId='second-page-test',logText='第二页自动补测回执';
 const preLogId='second-page-pre-review-current',preLogText='第二页返工后的审查前测试回执';
 const originalReviewLink='overview-original-review-recent-66-open';
@@ -82,11 +86,11 @@ if(!reopened) {
       Object.assign(entry.source,{id:'review-rule',name:'审查测试历史'});
       return {occurrence:entry.source.occurrence,at:entry.createdAt,state:entry.state,trigger:'manual',threadId:'recent',runId:entry.id};
     });
-    Object.assign(recent[64].source,{id:'review-rule',name:'审查测试历史'});
+    Object.assign(recent[64].source,{id:'review-rule',name:'审查测试历史',occurrence:'schedule:'+recent[64].createdAt});
     const removable=recent[67];
     Object.assign(removable.source,{id:'removable-rule',name:'可删除的分页规则'});
     store.set('automations.v1',[{id:'review-rule',name:'审查测试历史',project:first,roleId:'reviewer',enabled:true,
-      schedule:{type:'manual'},text:'核对本轮实际回执。',history},
+      schedule:{type:'interval',minutes:1440},nextAt:at+86400000,text:'核对本轮实际回执。',history},
     {id:'removable-rule',name:'可删除的分页规则',project:first,roleId:'reviewer',enabled:true,schedule:{type:'manual'},text:'验证删除回退。',
       history:[{occurrence:removable.source.occurrence,at:removable.createdAt,state:removable.state,trigger:'manual',threadId:'recent',runId:removable.id}]}]);
     const archived=recent[143];
@@ -106,6 +110,8 @@ if(!reopened) {
       {id:'single-other-check',kind:'test',scriptId:'node:test',state:'passed',exitCode:0},
     ];
     const previous=[run('older-skipped',+yesterday,'cancelled'),single,foreign];
+    store.set('automationRetiredHistory.v1',[{key:scheduledSkipKey,ruleId:'removed-timer',ruleName:'已移除的定时规则',
+      project:older,at:+yesterday+1,trigger:'schedule',state:'skipped',error:scheduledSkipReason}]);
     for(const [id,project,runs,updatedAt] of [['recent',first,recent,at],['older',older,previous,+yesterday],['landing',first,[],at+1000]]) {
       store.save({id,project,runs,title:id,createdAt:updatedAt,updatedAt});
     }
@@ -193,7 +199,7 @@ async function verify() {
       assert.equal(await read(project,'value'),'');
       assert.equal(await read(all,'ariaPressed'),'true');
       assert.equal(await read(reset),undefined);
-      assert.equal(await read('automation-overview-page'),paged?'1–60 / 148':undefined);
+      assert.equal(await read('automation-overview-page'),paged?'1–60 / 149':undefined);
       assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),paged?60:40);
       assert.deepEqual(JSON.parse(await savedPreferences()),{range:'week',project:'',category:'all',area});
     };
@@ -224,7 +230,7 @@ async function verify() {
     await resetFrom('项目缩窄后无匹配');
 
     await click('automation-overview-more');
-    await wait('切换处理状态前已翻页或展开',async()=>paged?(await read('automation-overview-page'))==='61–120 / 148':
+    await wait('切换处理状态前已翻页或展开',async()=>paged?(await read('automation-overview-page'))==='61–120 / 149':
       (await dom(()=>document.querySelectorAll('.overview-list > li').length))===80);
     failNextOverview=paged;
     await click('automation-overview-recovered');
@@ -250,7 +256,7 @@ async function verify() {
     await click('nav-chat');
     await dom(value=>localStorage.setItem('agentdeck:automation-overview-filters',value),previous);
     await enterAutomations(area);
-    console.log(`PASS · ${paged?'148 条分页历史':'本地列表'}的时间、项目、处理状态无匹配均可一键恢复最近 7 天全部运行，打开原任务返回和主导航重进恢复同一筛选，页签偏好保留。`);
+    console.log(`PASS · ${paged?'149 条分页历史':'本地列表'}的时间、项目、处理状态无匹配均可一键恢复最近 7 天全部运行，打开原任务返回和主导航重进恢复同一筛选，页签偏好保留。`);
   }
   async function checkSavedFilters() {
     await wait('恢复筛选后的任务',async()=>
@@ -260,6 +266,127 @@ async function verify() {
     assert.equal(await dom(()=>document.querySelector('[data-testid="automation-overview-attention"]').getAttribute('aria-pressed')),'true');
     assert.equal(await dom(()=>document.querySelectorAll('.overview-list > li').length),1);
     assert.ok(requests.some(query=>query.range==='day' && query.project===first && query.category==='attention' && query.offset===0));
+  }
+  const moveEvidence=path.join(root,'project-move.json');
+  const projectFilter='automation-overview-project';
+  const moveTitle='归属变更回归规则',failureReason='归属变更回归派发前失败';
+  const linkedRun='project-move-linked';
+  const sourceProject=fs.realpathSync(moveFrom),targetProject=fs.realpathSync(moveTo);
+  async function selectOverviewProject(folder) {
+    await wait('总览出现项目选项 '+folder,()=>dom((id,folder)=>{
+      const field=document.querySelector('[data-testid="'+id+'"]');
+      return Array.from(field?.options || []).some(option=>option.value===folder);
+    },projectFilter,folder));
+    await select(projectFilter,folder);
+    assert.equal(await read(projectFilter,'value'),folder);
+  }
+  async function runQuotaSkip(id,remaining) {
+    const readQuota=liveAutomations.readCodexQuota;
+    liveAutomations.readCodexQuota=async()=>({status:'ready',aboveReserve:false,
+      windows:[{remainingPercent:remaining}],minimumRemainingPercentText:String(remaining)});
+    try {assert.equal(await liveAutomations.run(id),null);}
+    finally {liveAutomations.readCodexQuota=readQuota;}
+  }
+  async function readMoveRow(ruleId,entry,category) {
+    const id='automation-entry-'+ruleId+'/'+entry.occurrence;
+    await click('automation-overview-'+category);
+    await wait('原项目筛选显示历史 '+category,()=>read(id));
+    return dom(id=>{
+      const rows=document.querySelectorAll('.overview-list > li');
+      const row=Array.from(rows).find(item=>item.dataset.testid===id);
+      return {count:rows.length,time:row.querySelector('time').title,reason:row.querySelector('.overview-error').textContent};
+    },id);
+  }
+  async function prepareProjectMove() {
+    const previous=await savedPreferences();
+    const rule=await liveAutomations.save({name:moveTitle,project:sourceProject,roleId:'reviewer',text:'核对运行归属。',
+      schedule:{type:'manual'},codexReservePercent:60});
+    await runQuotaSkip(rule.id,15);
+    const resolve=liveAutomations.resolve;
+    liveAutomations.resolve=async()=>{throw new Error(failureReason);};
+    try {await assert.rejects(liveAutomations.run(rule.id),new RegExp(failureReason));}
+    finally {liveAutomations.resolve=resolve;}
+
+    const saved=liveAutomations.get(rule.id),[failed,skipped]=saved.history;
+    const {project:legacyProject,...legacyFailed}=failed;
+    assert.equal(legacyProject,sourceProject);
+    const linked=run(linkedRun,Date.now()-2*86400000,'completed');
+    Object.assign(linked.source,{id:rule.id,name:rule.name});
+    liveStore.save({id:'project-move-thread',project:sourceProject,title:'原项目任务',createdAt:linked.createdAt,updatedAt:linked.updatedAt,runs:[linked]});
+    liveAutomations.put({...saved,history:[legacyFailed,skipped,{occurrence:linked.source.occurrence,at:linked.createdAt,
+      state:'completed',trigger:'manual',threadId:'project-move-thread',runId:linkedRun}]});
+    await selectOverviewProject(sourceProject);
+    const originalSkip=await readMoveRow(rule.id,skipped,'skipped');
+    const originalFailure=await readMoveRow(rule.id,failed,'attention');
+    assert.deepEqual([originalSkip.count,originalFailure.count],[1,1]);
+    assert.deepEqual([originalSkip.reason,originalFailure.reason],[skipped.error,failed.error]);
+
+    await click('automation-rules-tab');
+    await click('automation-rule-'+rule.id);
+    await wait('可以编辑原项目规则',()=>read('automation-edit-'+rule.id));
+    await click('automation-edit-'+rule.id);
+    await dom(folder=>{
+      const input=document.querySelector('[data-testid="automation-project"]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,folder);
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    },targetProject);
+    await click('automation-save');
+    await wait('界面保存的新项目已写入',async()=>liveAutomations.get(rule.id).project===targetProject && await read('automation-editor')===undefined);
+    fs.writeFileSync(moveEvidence,JSON.stringify({ruleId:rule.id,skipped,failed,originalSkip,originalFailure}));
+    await click('nav-chat');
+    await dom(value=>localStorage.setItem('agentdeck:automation-overview-filters',value),previous);
+  }
+  async function verifyProjectMoveAfterRestart() {
+    const {ruleId,skipped,failed,originalSkip,originalFailure}=JSON.parse(fs.readFileSync(moveEvidence,'utf8'));
+    assert.equal(liveAutomations.get(ruleId).project,targetProject);
+    await selectOverviewProject(sourceProject);
+    assert.deepEqual(await readMoveRow(ruleId,skipped,'skipped'),originalSkip);
+    assert.deepEqual(await readMoveRow(ruleId,failed,'attention'),originalFailure);
+    await selectOverviewProject(targetProject);
+    for (const [category,label] of [['skipped','已跳过'],['attention','需要处理']]) {
+      await click('automation-overview-'+category);
+      await wait('项目乙首次运行前的空列表 '+label,()=>dom(label=>
+        document.querySelector('.overview-empty [role=status]')?.textContent===`当前范围内没有「${label}」的运行。`,label));
+      assert.equal(await read('automation-overview-skipped'),'已跳过0');
+      assert.equal(await read('automation-overview-attention'),'需要处理0');
+      assert.equal(await read(projectFilter,'value'),targetProject);
+    }
+    await runQuotaSkip(ruleId,25);
+    const [newSkip]=liveAutomations.get(ruleId).history;
+    assert.equal(newSkip.project,targetProject);
+    const displayed=await readMoveRow(ruleId,newSkip,'skipped');
+    assert.equal(displayed.count,1);
+    assert.match(displayed.reason,/最低剩余额度 25%/);
+
+    await click('automation-overview-all');
+    for (const [folder,filename,count,included,excluded] of [
+      [targetProject,'项目乙摘要.md',1,['剩余额度 25%'],['剩余额度 15%',failureReason]],
+      [sourceProject,'项目甲摘要.md',2,['剩余额度 15%',failureReason],['剩余额度 25%']],
+    ]) {
+      await selectOverviewProject(folder);
+      const filePath=path.join(root,filename);
+      saveChoice={canceled:false,filePath};
+      await click('automation-overview-save-summary');
+      await wait('保存项目筛选摘要',()=>fs.existsSync(filePath) && read('automation-overview-summary-status'));
+      assert.deepEqual(summaryRequests.at(-1),{range:'day',project:folder,category:'all'});
+      const markdown=fs.readFileSync(filePath,'utf8').replaceAll('\\%','%');
+      assert.ok(markdown.includes(`匹配记录 · ${count} 条`));
+      for (const reason of included) assert.ok(markdown.includes(reason),reason);
+      for (const reason of excluded) assert.ok(!markdown.includes(reason),reason);
+    }
+    await selectOverviewProject(sourceProject);
+    await select('automation-overview-range','week');
+    await click('automation-overview-delivered');
+    await wait('原项目仍可打开任务',()=>read('automation-entry-task-'+linkedRun));
+    await click('automation-entry-task-'+linkedRun);
+    await wait('打开更换项目前的原对话',()=>read('run-'+linkedRun));
+    await click('return-automation-overview');
+    await wait('回到原项目总览',()=>read('automation-entry-task-'+linkedRun));
+    await select('automation-overview-range','day');
+    await selectOverviewProject(first);
+    await click('automation-overview-attention');
+    await checkSavedFilters();
+    console.log('PASS · 规则改项目并重开后，原项目各保留一条跳过和失败，时间及原因一致。新项目在首次运行前可选，两项均为零，触发后只显示新增跳过。两份摘要各自匹配项目，原对话仍可打开。');
   }
   if(rulesReopened) {
     await enterAutomations('rules');
@@ -272,6 +399,9 @@ async function verify() {
   if(reopened) {
     await enterAutomations('overview');
     await checkSavedFilters();
+    win.showInactive();
+    await wait('重开的工作台窗口可见',()=>win.isVisible());
+    await verifyProjectMoveAfterRestart();
     await dom(()=>{
       const tab=document.querySelector('#automation-overview-tab');
       tab.focus();
@@ -283,7 +413,7 @@ async function verify() {
     return;
   }
   const summary=await wait('已截断的快照',()=>dom(async()=>{const snapshot=await window.agentDeck.snapshot();return snapshot.automations?.overview?.truncated?snapshot.automations.overview:false;}));
-  assert.equal(summary.entries.length,120);assert.equal(summary.total,148);
+  assert.equal(summary.entries.length,120);assert.equal(summary.total,149);
   await enterAutomations('rules');
   assert.equal(await savedPreferences(),null);
   await click('nav-chat');
@@ -364,6 +494,16 @@ async function verify() {
   await wait('已停止归类为跳过',()=>read('automation-entry-older-skipped'));
   assert.equal(await read('automation-entry-older-attention'),undefined);
   assert.equal(await read('automation-entry-rule-older-skipped','disabled'),true);
+  assert.match(await read('automation-entry-'+scheduledSkipKey),/定时[\s\S]*上一轮仍在执行，本次已跳过。/);
+  assert.equal(await read('automation-entry-task-'+scheduledSkipKey),undefined);
+  saveChoice={canceled:false,filePath:skippedSummaryFile};
+  await click('automation-overview-save-summary');
+  await wait('定时跳过摘要写入成功',async()=>fs.existsSync(skippedSummaryFile) &&
+    (await read('automation-overview-summary-status'))==='运行摘要已保存。');
+  const skippedMarkdown=fs.readFileSync(skippedSummaryFile,'utf8');
+  assert.match(skippedMarkdown,/匹配记录 · 2 条/);
+  assert.match(skippedMarkdown,/^## 已移除的定时规则\n\n- 项目 · .+\n- 结果 · 已跳过\n- 时间 · .+ UTC[+-]\d{2}:\d{2}\n- 触发方式 · 定时\n- 原因 · 上一轮仍在执行，本次已跳过。$/m);
+  assert.deepEqual(summaryRequests.shift(),{range:'week',project:older,category:'skipped'});
   await select('automation-overview-project',first);
   holdNextDelivered=true;
   await click('automation-overview-delivered');
@@ -403,15 +543,34 @@ async function verify() {
   const body=new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(summaryFile));
   assert.match(body,/时间范围 · 最近 24 小时/);
   assert.match(body,/匹配记录 · 144 条/);
-  assert.equal([...body.matchAll(/^## /gm)].length,144);
+  const deliveredFilters={range:'day',project:first,category:'delivered'};
+  const pages=[0,60,120].map(offset=>liveAutomations.readOverview({...deliveredFilters,offset}));
+  assert.deepEqual(pages.map(page=>page.entries.length),[60,60,24]);
+  const entries=pages.flatMap(page=>page.entries);
+  const exported=[...body.matchAll(/^## (.+)\n\n- 项目 · .+\n- 结果 · .+\n- 时间 · (\d{4}-\d{2}-\d{2}) ([\d:.]+) UTC([+-]\d{2}:\d{2})\n- 触发方式 · (手动|定时)$/gm)]
+    .map(([,name,date,clock,zone,trigger])=>({name,at:Date.parse(date+'T'+clock+zone),trigger}));
+  assert.deepEqual(exported,entries.map(entry=>({name:entry.ruleName,at:entry.at,trigger:entry.trigger==='schedule'?'定时':'手动'})));
+  const manualIndex=entries.findIndex(entry=>entry.runId==='recent-63');
+  const scheduledIndex=entries.findIndex(entry=>entry.runId==='recent-64');
+  assert.ok(manualIndex>=60 && manualIndex<120 && scheduledIndex>=60 && scheduledIndex<120);
+  assert.deepEqual([exported[manualIndex].name,exported[manualIndex].trigger,exported[scheduledIndex].name,exported[scheduledIndex].trigger],
+    ['审查测试历史','手动','审查测试历史','定时']);
   assert.ok(body.includes('## 分页后的归档规则'));
   assert.ok(body.includes('` '+path.basename(deliveryFile)+' `'));
   assert.ok(body.includes('` '+deliveryFile+' `'));
   assert.equal(body.split(preview).length-1,1);
   assert.deepEqual(body.split('\n').filter(line=>line.startsWith('- 审查前测试')),['- 审查前测试通过']);
+  const rows=body.split(/(?=^## )/m).slice(1);
+  const autoReviewIndex=entries.findIndex(entry=>entry.runId==='recent-65');
+  const preReviewIndex=entries.findIndex(entry=>entry.runId==='recent-66');
+  assert.ok(autoReviewIndex>=60 && autoReviewIndex<120 && preReviewIndex>=60 && preReviewIndex<120);
+  assert.match(await read('overview-auto-review-recent-65'),/^自动补测后已接回原审查/);
+  assert.match(rows[autoReviewIndex],/^- 自动补测后已接回原审查$/m);
+  assert.match(rows[preReviewIndex],/^- 审查前测试通过$/m);
+  assert.doesNotMatch(rows[preReviewIndex],/自动补测/);
   assert.ok(!body.includes(preLogText));
   assert.doesNotMatch(body,/较早项目|其他项目最终回复|此前交付需要重新验证|完整原回复中保留|交付全文只在原文件中/);
-  assert.deepEqual(summaryRequests,Array.from({length:2},()=>({range:'day',project:first,category:'delivered'})));
+  assert.deepEqual(summaryRequests,[deliveredFilters,deliveredFilters]);
   assert.equal(await read('automation-overview-page'),'61–120 / 144');
   assert.equal(await dom(()=>localStorage.getItem('agentdeck:automation-overview-filters')),filtersBefore);
 
@@ -708,8 +867,9 @@ async function verify() {
   console.log('PASS · 从待处理入口恢复全部运行、打开原任务并返回，主导航仍恢复用户偏好的规则页签。');
   console.log('PASS · 普通规则可编辑、暂停、启用和打开历史日志，通过主导航返回规则页。非分页总览从规则返回仍显示展开的 80 条，焦点回到原按钮。');
   console.log('PASS · 总览及规则历史打开返工后绑定的审查前日志，返回总览恢复筛选、页码和焦点，旧规则历史保留原呈现。');
-  console.log('PASS · 148 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
+  console.log('PASS · 149 条历史、120 条快照、分项目预览、旧记录无正文、待处理与原任务一致、窄窗打开完整回复并返回。');
   console.log('PASS · 单职位任务顶部显示与总览一致的待处理原因，可打开原失败日志，原回复保留在提示下方。');
   console.log('PASS · 第二页保存当前筛选的全部 144 条，第二页预览只写一次，保留第三页交付路径，取消未写入，分页与筛选保持原值。');
+  await prepareProjectMove();
 }
 verify().then(()=>app.quit(),error=>{releaseOlderRequest?.();rejectOverview?.();console.error(error);app.exit(1);});

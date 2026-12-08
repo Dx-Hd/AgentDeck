@@ -15,7 +15,7 @@ const canAnswer=step=>step.state==='completed' && !step.handoff && step.kind!=='
 const deliversReply=step=>!step.deliveryRemediation || step.deliveryRemediation.scopes?.includes('reply');
 
 function collaborationView(run,steps) {
-  const attentionChecks=unresolvedVerifications(run.verifications);
+  const attentionChecks=unresolvedVerifications(run.verifications,run);
   if(isActive(run.state)) {
     const running=steps.filter(step=>step.state==='running' || canRetry(step.state));
     return attentionChecks.length && run.verifications.at(-1)?.state==='running'

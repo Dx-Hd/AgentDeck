@@ -1,5 +1,6 @@
 import React, {useEffect, useId, useMemo, useRef, useState} from 'react';
 import {Icon} from './components.jsx';
+import {Button} from './affectui/index.jsx';
 import VisualPreview from './VisualPreview.jsx';
 import VerificationPane from './VerificationPane.jsx';
 import ParallelPane from './ParallelPane.jsx';
@@ -129,8 +130,10 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
     <div className="project-panel-bar"><div className="project-tabs" role="tablist" aria-label="项目面板">
       {tabs.map(([id,label],i)=><button key={id} type="button" role="tab" id={group+'-'+id} aria-selected={tab===id} aria-controls={group+'-body'} tabIndex={tab===id?0:-1} data-testid={'panel-tab-'+id} onClick={()=>selectTab(id)} onKeyDown={e=>keyDown(e,i)}>{label}{id==='preview' && pending>0 && <small className="visual-pending-count" title={pending+' 处待采纳'} aria-label={pending+' 处待采纳'}>{pending}</small>}</button>)}
     </div><div className="project-panel-actions">
-      <button type="button" className="icon-btn" title={expanded?'还原面板宽度':'展开面板'} aria-label={expanded?'还原面板宽度':'展开面板'} aria-pressed={expanded} data-testid="panel-expand" onClick={()=>setExpanded(!expanded)}><Icon name="sidebar" size={16}/></button>
-      <button type="button" className="icon-btn" title="收起项目面板" aria-label="收起项目面板" data-testid="panel-close" onClick={onClose}><Icon name="close" size={16}/></button>
+      <Button className="icon-btn" size="sm" variant="ghost" title={expanded?'还原面板宽度':'展开面板'} aria-label={expanded?'还原面板宽度':'展开面板'}
+        aria-pressed={expanded} data-testid="panel-expand" onClick={()=>setExpanded(!expanded)} icon={<Icon name="sidebar" size={16}/>}/>
+      <Button className="icon-btn" size="sm" variant="ghost" title="收起项目面板" aria-label="收起项目面板"
+        data-testid="panel-close" onClick={onClose} icon={<Icon name="close" size={16}/>}/>
     </div></div>
     <div role="tabpanel" id={group+'-body'} aria-labelledby={group+'-'+tab} className="project-panel-body">
       {tab==='environment' && environment}

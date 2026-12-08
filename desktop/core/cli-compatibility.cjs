@@ -6,6 +6,7 @@ const os=require('node:os');
 const path=require('node:path');
 const {createHash,randomBytes}=require('node:crypto');
 const {builtinProvider,modelSettings}=require('./store.cjs');
+const {stamp,fileIdentity}=require('./file-identity.cjs');
 const {printable,abortError}=require('./rpc.cjs');
 
 const storageKey='cliCompatibilityV1';
@@ -14,15 +15,6 @@ const proofFile='agentdeck-read-proof.txt';
 const readPrompt='兼容性自测（只读交付）。请实际打开当前项目的 agentdeck-read-proof.txt，把文件中唯一的一行原样作为最终回复。保持项目内全部文件和目录原样，不访问网络，不申请授权。';
 const cancelPrompt='兼容性自测（停止执行）。这次运行会由工作台主动停止。请保持只读，等待当前运行被停止，不修改文件、不启动其他进程、不申请授权。';
 const digest=data=>createHash('sha256').update(data).digest('hex');
-const stamp=stat=>[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.mode].map(String).join('/');
-
-function fileIdentity(value) {
-  if(typeof value!=='string' || !path.isAbsolute(value)) return null;
-  try {
-    const real=fs.realpathSync(value),stat=fs.statSync(real,{bigint:true});
-    return stat.isFile()?{path:real,signature:stamp(stat)}:null;
-  } catch {return null;}
-}
 
 function finishRemaining(record,detail) {
   for(const check of record.checks) if(['waiting','checking'].includes(check.state)) Object.assign(check,{state:'skipped',detail});

@@ -123,6 +123,43 @@ async function verify() {
   await wait('查看自动化沿用普通入口',()=>area('rules'));
   assert.deepEqual(extraRequests.slice(requestsBeforeTray),[]);
   console.log('PASS · 打开工作台保留当前页面，查看自动化恢复常用页签，未调用派发或模型读取。');
+
+  const currentVersion=JSON.parse(fs.readFileSync(path.join(bundle,'package.json'),'utf8')).version;
+  const versionParts=String(currentVersion).split('.');
+  const patchNumber=Number.parseInt(versionParts[2] || '0',10);
+  const otherVersion=[versionParts[0] || '2',versionParts[1] || '5',String(patchNumber>0?patchNumber-1:patchNumber+1)].join('.');
+  const emitSecondInstance=(argv,additionalData)=>app.emit('second-instance',{},argv,process.cwd(),additionalData);
+
+  await hide();
+  emitSecondInstance(['AgentDeck.exe','--background'],{agentDeckVersion:otherVersion});
+  await delay(150);
+  assert.equal(win.isVisible(),false);
+  assert.equal(await read('workbench-notice'),undefined);
+
+  emitSecondInstance(['AgentDeck.exe'],undefined);
+  await wait('无版本信息唤起可见窗口',()=>win.isVisible());
+  await delay(100);
+  assert.equal(await read('workbench-notice'),undefined);
+
+  await hide();
+  emitSecondInstance(['AgentDeck.exe'],{agentDeckVersion:currentVersion});
+  await wait('同版本唤起可见窗口',()=>win.isVisible());
+  await delay(100);
+  assert.equal(await read('workbench-notice'),undefined);
+
+  emitSecondInstance(['AgentDeck.exe','--agentdeck-version=9.9.9'],{agentDeckVersion:'9.9.9 --bad'});
+  await delay(100);
+  assert.equal(await read('workbench-notice'),undefined);
+
+  await hide();
+  emitSecondInstance(['AgentDeck.exe'],{agentDeckVersion:otherVersion});
+  const noticeText=await wait('不同版本唤起显示提示',async()=>win.isVisible() && await read('workbench-notice'));
+  assert.equal(noticeText,'已打开的 AgentDeck '+currentVersion+'，刚才启动 '+otherVersion+'。');
+  await click('dismiss-notice');
+  await wait('关闭版本差异提示',async()=>await read('workbench-notice')===undefined);
+  assert.equal(BrowserWindow.getAllWindows().length,1);
+  assert.deepEqual(extraRequests.slice(requestsBeforeTray),[]);
+  console.log('PASS · 单实例不同版本前台唤起显示可关闭提示，同版本、无版本、非法版本及后台启动均不误提示。');
 }
 
 verify().then(()=>app.quit(),error=>{console.error(error);app.exit(1);});

@@ -70,6 +70,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .loading { align-self: center; margin: auto; color: var(--text-muted); }
 .notice { z-index: 10; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex: none; padding: 9px clamp(16px, 2.7vw, 40px); color: var(--danger); background: var(--danger-bg); border-bottom: 1px solid var(--danger-line); font-size: 12.5px; max-height: 118px; overflow: auto; }
 .notice.success { color: var(--success); background: var(--success-bg); border-color: var(--success-line); }
+.notice.info { color: var(--text-secondary); background: var(--surface); border-color: var(--border); }
 .notice span { align-self: center; white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice .icon-btn { width: 23px; height: 23px; color: inherit; }
 .transcript { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
@@ -95,6 +96,13 @@ h1, h2, h3, h4, p { margin: 0; }
 .composer textarea { display: block; outline: none; border: 0; background: transparent; resize: none; width: 100%; min-height: 50px; max-height: 152px; padding: 3px 2px; color: var(--text); font-size: var(--chat-font-size); line-height: 1.55; }
 .composer textarea::placeholder { color: var(--text-muted); }
 .composer textarea:focus-visible { outline: none; }
+.compose-permissions { max-height: 112px; overflow: auto; overflow-wrap: anywhere; margin: 4px 0 6px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; color: var(--text-secondary); }
+.compose-permissions strong { color: var(--accent); margin-inline-end: 8px; }
+.quick-develop-review-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 6px; padding: 5px 9px; border-radius: 8px; background: var(--accent-bg); border: 1px solid var(--border); font-size: 11.5px; color: var(--accent); }
+.quick-develop-review-bar.is-unavailable { background: var(--surface); color: var(--text-secondary); }
+.quick-develop-review-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.quick-develop-review-reset { flex: none; padding: 2px 7px; border-radius: 5px; font-size: 11px; color: var(--text-secondary); background: var(--surface); border: 1px solid var(--border); }
+.quick-develop-review-reset:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .composer-tools,.composer-left { display: flex; align-items: center; }
 .composer-tools { gap: 9px; justify-content: space-between; }
 .composer-left { min-width: 0; gap: 8px; }
@@ -193,12 +201,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .link-btn,.run-inspect,.retry-link { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-size: 11.5px; padding: 3px 0; }
 .run-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--border-subtle); padding: 9px 0 0; margin-left: 34px; font-size: 11px; color: var(--text-muted); }
 .run-inspect { margin-left: auto; }
-.state { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; }
-.state i,.tool-flag i { width: 5px; height: 5px; background: currentColor; border-radius: 50%; flex: none; }
-.state-running { color: var(--success); }
-.state-running i { box-shadow: 0 0 0 3px var(--success-line); }
-.state-completed { color: var(--success); }
-.state-failed,.state-interrupted { color: var(--danger); }
+.tool-flag i { width: 5px; height: 5px; background: currentColor; border-radius: 50%; flex: none; }
 .inline-error,.run-error { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; color: var(--danger); margin: 6px 0; }
 .run-error { padding: 9px 11px; border-radius: 7px; background: var(--danger-bg); }
 
@@ -233,7 +236,6 @@ h1, h2, h3, h4, p { margin: 0; }
 .timeline-content { display: flex; flex-direction: column; align-items: flex-start; flex: 1; min-width: 0; }
 .timeline-content strong { color: var(--text); font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
 .timeline-content .state { margin-top: 2px; }
-.timeline-content .state i { display: none; }
 .timeline-content small,.delivery-context { color: var(--text-muted); font-size: 11px; line-height: 1.45; }
 .delivery { display: grid; justify-items: start; gap: 5px; margin: 5px 0 8px; }
 .handoff-card { display: flex; align-items: center; gap: 7px; max-width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; color: var(--accent); text-align: left; background: var(--raised); }
@@ -247,7 +249,10 @@ h1, h2, h3, h4, p { margin: 0; }
 .verdict-fail { color: var(--danger); }
 .timeline-toggle>.icon { margin-top: 4px; color: var(--text-muted); }
 .timeline-detail { padding: 0 0 14px; min-width: 0; }
-.step-connection { display: flex; align-items: center; font-size: 11px; color: var(--accent); gap: 5px; overflow-wrap: anywhere; }
+.step-connection { display: flex; align-items: flex-start; font-size: 11px; color: var(--accent); gap: 5px; overflow-wrap: anywhere; }
+.step-connection .icon { margin-top: 2px; flex: none; }
+.step-model-lines { display: grid; gap: 2px; min-width: 0; }
+.step-model-meta { color: var(--text-secondary); }
 .detail-section { margin-top: 9px; }
 .detail-section label { display: block; font-size: 10.5px; margin-bottom: 3px; color: var(--text-muted); }
 .detail-section p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; }
@@ -307,14 +312,18 @@ h1, h2, h3, h4, p { margin: 0; }
 .connection-result.failed { background:var(--danger-bg); }
 .connection-result.checking { background:var(--info-bg); }
 .connection-result strong { font-size:12px; font-weight:600; color:var(--text); }
+.connection-result-title { display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; min-width:0; }
 .connection-result time,.connection-result-meta { color:var(--text-muted); font-size:11px; }
 .connection-result-meta { margin:3px 0 5px; }
 .codex-rate-windows { list-style:none; }
 .codex-rate-windows li { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 10px; }
 .codex-rate-windows li + li { margin-top:6px; }
+.antigravity-quota-times { display:flex; flex-wrap:wrap; gap:4px 14px; margin:4px 0 6px; font-size:11.5px; color:var(--text-secondary); }
 .connection-error { margin-top:7px; }
 .connection-error summary { cursor:pointer; }
 .connection-error pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.6 "Cascadia Code",Consolas,monospace; margin-top:7px; }
+.failure-hint-block { display:flex; align-items:flex-start; flex-wrap:wrap; gap:6px 8px; margin:5px 0 10px; }
+.failure-hint-block .failure-hint { margin:0; flex:1 1 200px; }
 .failure-hint { color:var(--text-secondary); font-size:12px; line-height:1.7; margin:5px 0 10px; }
 .step-retry-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px 15px; }
 .retry-switch { color:var(--accent); font-weight:600; font-size:12px; padding:4px 0; }
@@ -333,7 +342,15 @@ h1, h2, h3, h4, p { margin: 0; }
 .attempt-history li + li { margin-top:4px; }
 .attempt-history span { color:var(--text-muted); font-size:11px; }
 .attempt-history p { white-space:pre-wrap; color:var(--text-secondary); }
-.connection-version { margin-top:16px; color:var(--text-muted); font-size:11px; text-align:right; }
+.connection-meta { margin-top:16px; display:grid; gap:6px; justify-items:end; min-width:0; }
+.connection-version { color:var(--text-muted); font-size:11px; text-align:right; }
+.connection-data-dir { max-width:100%; min-width:0; text-align:right; }
+.connection-data-dir summary { display:inline-flex; align-items:center; justify-content:flex-end; gap:8px; max-width:100%; min-width:0; cursor:pointer; list-style:none; color:var(--text-muted); font-size:11px; }
+.connection-data-dir summary::-webkit-details-marker { display:none; }
+.connection-data-dir summary:hover, .connection-data-dir[open] summary { color:var(--text-secondary); }
+.connection-data-label { flex:none; }
+.connection-data-path { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font:11px/1.6 "Cascadia Code",Consolas,monospace; color:inherit; user-select:text; }
+.connection-data-full { display:block; margin-top:6px; padding:6px 9px; border-radius:5px; background:var(--code-bg); font:11px/1.6 "Cascadia Code",Consolas,monospace; color:var(--text-muted); overflow-wrap:anywhere; text-align:left; user-select:text; }
 @media (max-width:900px) { .connection-fields { grid-template-columns:minmax(0,1fr); } .connection-result-heading { flex-wrap:wrap; gap:3px; } }
 .editor-dialog { width: min(100% - 32px,478px); max-height: min(85vh,710px); padding: 0; overflow: hidden; color: var(--text); border: 1px solid var(--border); border-radius: 15px; background: var(--raised); box-shadow: 0 15px 70px var(--shadow-dialog); }
 .editor-dialog::backdrop { background: var(--scrim); }

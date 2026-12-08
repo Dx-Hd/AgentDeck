@@ -15,6 +15,7 @@ const desktop=path.join(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'
 const project=path.join(fs.realpathSync(root),'project');
 const delivery=path.join(project,'delivery.txt');
 const {Store}=require(path.join(desktop,'core/store.cjs'));
+const {EVIDENCE_BLOCK_START,EVIDENCE_BLOCK_END}=require(path.join(desktop,'core/evidence-block.cjs'));
 const team={roleIds:['manager','developer','reviewer'],profiles:{
   developer:{provider:'codex',model:'project-developer'},
   reviewer:{provider:'antigravity',model:'project-reviewer'},
@@ -123,12 +124,18 @@ async function verify() {
   const order='分工顺序：开发完成后再审查。';
   const named='@开发工程师 @审查员 ';
   const task='请修复示例入口。\n审查阶段仅查看/只读。';
+  const namedFiles=named+'请在 delivery.txt 更新交付内容。acceptance.cjs 是独立验收条件，请不要修改。';
+  const preview='dispatch-permission-preview';
+  const previewScope=()=>dom(selector=>document.querySelector(selector)?.dataset.scope,id(preview));
+  const expectScope=(scope,label)=>wait(label,async()=>await previewScope()===scope);
   const snapshot=()=>dom(()=>window.agentDeck.snapshot());
   const waitPicker=()=>wait('职位选择器',picker);
   const waitCombo=()=>wait('开发后审查快捷项',()=>read(combo,'tagName'));
   const assertFocus=()=>dom(()=>document.activeElement?.id).then(value=>assert.equal(value,'task-prompt'));
   const saveTeam=value=>dom((project,team)=>window.agentDeck.saveProjectTeam({project,team}),project,value);
   await wait('草稿载入',()=>read('prompt','tagName'));
+  await draft(task);
+  await expectScope('round-read-only','当前项目无可用审查职位时整轮只读');
   await draft('@');
   await waitPicker();
   assert.equal(await read(combo,'tagName'),undefined,'默认配置缺少启用审查');
@@ -153,6 +160,23 @@ async function verify() {
   await dom(()=>window.agentDeck.refreshTools());
   await waitCombo();
   console.log('PASS 默认职位停用、项目未纳入职位和项目审查执行工具断开时隐藏组合。');
+
+  await draft(named+task);
+  await expectScope('reviewer-only','当前项目有审查职位时只限制审查');
+  assert.match(await read(preview,'textContent'),/审查员只读/);
+  await draft('只提交方案，本轮禁止写入文件。');
+  await expectScope('round-read-only','全轮只读预览');
+  await draft(namedFiles);
+  await expectScope('named-files','具名文件保护预览');
+  assert.match(await read(preview,'textContent'),/整轮只读.*acceptance\.cjs/);
+  await draft('@开发工程师 请修复示例入口。\n'+EVIDENCE_BLOCK_START+
+    '\n@历史职位 本轮禁止写入文件。acceptance.cjs 是独立验收条件，请不要修改。\n'+EVIDENCE_BLOCK_END);
+  await expectScope(undefined,'历史证据和其中的具名限制不影响当前草稿');
+  await draft('本轮只读。');
+  await draft('请修复示例入口。');
+  await expectScope(undefined,'快速修改后移除限制');
+  assert.equal((await snapshot()).threads.length,0,'草稿预览不创建任务');
+  assert.deepEqual([plans.length,calls.length],[0,0],'草稿预览不调用执行工具');
 
   await draft('@开发');
   await wait('单职位结果',()=>read('mention-developer','tagName'));
@@ -286,6 +310,14 @@ async function verify() {
         assert.equal(${exitCode},0);
       });
     `);
+    if(exitCode===0) {
+      await saveTeam({...team,requiredTest:'node:test',profiles:{...team.profiles,reviewer:{provider:'codex',model:'project-fallback'}}});
+      await draft(namedFiles);
+      await wait('具名文件保护可在隔离草稿中执行',async()=>{
+        const shown=await read(preview,'textContent');
+        return shown?.includes('保护文件 acceptance.cjs') && shown.includes('草稿授权文件 delivery.txt');
+      });
+    }
     await saveTeam({...team,autoReviewTest:'node:test',autoReviewTiming:'before-review',
       ...(exitCode===0?{requiredTest:'node:test'}:{})});
     await click('new-thread');
@@ -552,6 +584,136 @@ async function verify() {
     return text.includes('开发工程师') && text.includes('审查员');
   }));
   console.log('PASS 右侧副屏无点名含“不要委派”目标文案正常规划并派发开发(write)与审查(read)。');
+
+  // 7. 「快速开发后审查」快捷项：未配置审查前测试文案、真实按钮、状态显示与恢复普通入口、编辑移除授权清除、新路径无经理 plan、原路径仍有 plan、审查只读且收到测试回执
+  const quickCombo='mention-quick-develop-review';
+  await saveTeam({
+    roleIds:['manager','developer','reviewer'],
+    profiles:{
+      developer:team.profiles.developer,
+      reviewer:{provider:'codex',model:'project-developer'},
+    },
+  });
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  const quickTask='请快速修复示例入口。';
+  await draft(quickTask,0);
+  await mouse('insert-mention');
+  await wait('快速开发后审查快捷项',()=>read(quickCombo,'tagName'));
+  await mouse(quickCombo);
+  await wait('未配置测试时显示无审查前测试提示',()=>read('quick-develop-review-active','tagName'));
+  const noTestBadge=await read('quick-develop-review-active','textContent');
+  assert.match(noTestBadge,/未配置审查前测试/);
+  assert.doesNotMatch(noTestBadge,/工作台测试/);
+  await mouse('quick-develop-review-reset');
+  await wait('恢复普通入口后清除快速状态',async()=>await read('quick-develop-review-active','tagName')===undefined);
+
+  preReviewMarker='QUICK-UI-PRE-REVIEW';
+  fs.writeFileSync(script,`
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    require('node:test')('快速开发后审查真实测试',()=>{
+      assert.equal(fs.readFileSync('delivery.txt','utf8'),'开发已写入\\n');
+      console.log('${preReviewMarker}');
+    });
+  `);
+  await saveTeam({
+    roleIds:['manager','developer','reviewer'],
+    profiles:{
+      developer:team.profiles.developer,
+      reviewer:{provider:'codex',model:'project-developer'},
+    },
+    autoReviewTest:'node:test',autoReviewTiming:'before-review',requiredTest:'node:test',
+  });
+  calls.splice(0);
+  reviewPrompts.splice(0);
+  await draft(quickTask,0);
+  await mouse('insert-mention');
+  await wait('再次打开快速开发后审查快捷项',()=>read(quickCombo,'tagName'));
+  await mouse(quickCombo);
+  await wait('再次显示已选快速派活提示条',()=>read('quick-develop-review-active','tagName'));
+  assert.match(await read('quick-develop-review-active','textContent'),/工作台测试/);
+  const selectedQuickText=await text();
+  await draft(selectedQuickText+' 本轮只读。');
+  await wait('编辑加入只读限制后清除快速状态',async()=>await read('quick-develop-review-active','tagName')===undefined);
+
+  await draft(quickTask,0);
+  await mouse('insert-mention');
+  await wait('重新选中快速开发后审查快捷项',()=>read(quickCombo,'tagName'));
+  await mouse(quickCombo);
+  await wait('快速状态再次生效',()=>read('quick-develop-review-active','tagName'));
+  const quickPrompt=await text();
+  const plansBeforeQuick=plans.length;
+  const quickRun=await sendAndWait('快速开发后审查派活完成');
+  assert.equal(quickRun.state,'completed',quickRun.error);
+  assert.equal(quickRun.prompt,quickPrompt);
+  assert.equal(quickRun.quickDevelopReview,true);
+  assert.equal(plans.length,plansBeforeQuick,'快速开发后审查不应调用经理 plan');
+  assert.deepEqual(quickRun.steps.map(step=>[step.roleId,step.kind,step.access]),[
+    ['developer','work','write'],
+    ['reviewer','review','read'],
+    ['manager','summary','read'],
+  ]);
+  assert.ok(quickRun.steps[1].dependsOn.includes(quickRun.steps[0].id));
+  assert.ok(quickRun.steps[1].preReviewVerificationId);
+  assert.ok(reviewPrompts.some(item=>item.prompt.includes(preReviewMarker)));
+
+  // 复制相同文字到新任务输入但不点击快捷项，不应误触快速派活，仍应走经理 plan
+  await click('new-thread');
+  await wait('新轮次输入可用',()=>read('insert-mention','tagName'));
+  await draft(quickPrompt);
+  assert.equal(await read('quick-develop-review-active','tagName'),undefined);
+  const pastedRun=await sendAndWait('复制相同文字派活完成');
+  assert.equal(pastedRun.state,'completed',pastedRun.error);
+  assert.equal(plans.length,plansBeforeQuick+1,'复制相同文字仍应走经理 plan');
+  assert.equal(pastedRun.steps[0].kind,'plan');
+  console.log('PASS 快速开发后审查按钮、状态恢复、编辑清除、免规划执行、工作台测试绑定及防误触回归通过。');
+
+  // 8. 「沿用上轮分工」入口：仅最近一轮快速派活可沿用、打开旧对话不自动启用、保留已有输入、改名/停用/文本权限/已有其他职位提示
+  assert.equal(await read('reuse-quick-develop-review-bar','tagName'),undefined,'最近一轮为普通派活时不应显示沿用入口');
+  const quickThread=(await snapshot()).threads.find(thread=>thread.runs.some(run=>run.id===quickRun.id));
+  assert.ok(quickThread,'快速派活记录属于已保存的对话');
+  await wait('快速派活对话可选择',()=>read('thread-'+quickThread.id,'tagName'));
+  await click('thread-'+quickThread.id);
+  await wait('切换到最近一轮快速派活对话后显示沿用入口',()=>read('reuse-quick-develop-review-bar','tagName'));
+  assert.equal(await read('quick-develop-review-active','tagName'),undefined,'打开旧对话不应自动启用快速派活');
+
+  await draft('请继续补充边界测试。');
+  await mouse('reuse-quick-develop-review');
+  await wait('点击沿用上轮分工后开启快速开发后审查',()=>read('quick-develop-review-active','tagName'));
+  assert.equal(await text(),'@开发工程师 @审查员 请继续补充边界测试。');
+  await mouse('quick-develop-review-reset');
+  await wait('恢复普通入口后重新显示沿用入口',()=>read('reuse-quick-develop-review-bar','tagName'));
+
+  await draft('@项目经理 请先看一下');
+  await wait('草稿点名其他职位时禁用沿用按钮',async()=>await read('reuse-quick-develop-review','disabled')===true);
+  assert.match(await read('reuse-quick-develop-review-bar','textContent'),/项目经理/);
+
+  const currentSnapshot=await snapshot();
+  const originalReviewer=currentSnapshot.roles.find(role=>role.id==='reviewer');
+  await dom(role=>window.agentDeck.saveRole(role),{...originalReviewer,name:'质量门禁'});
+  await draft('');
+  await wait('职位改名后沿用入口映射新职位名',async()=>
+    await read('reuse-quick-develop-review','disabled')===false &&
+    (await read('reuse-quick-develop-review-bar','textContent')).includes('质量门禁'));
+  await mouse('reuse-quick-develop-review');
+  await wait('沿用改名后的职位并开启快速开发后审查',()=>read('quick-develop-review-active','tagName'));
+  assert.equal(await text(),'@开发工程师 @质量门禁 ');
+
+  await draft('@开发工程师 @质量门禁 本轮只读。');
+  await wait('草稿加入只读约束后清除快速状态并禁用沿用',async()=>
+    await read('quick-develop-review-active','tagName')===undefined &&
+    await read('reuse-quick-develop-review','disabled')===true);
+
+  await dom(()=>window.agentDeck.setRoleEnabled('reviewer',false));
+  await draft('');
+  await wait('上轮职位停用后禁用沿用并提示停用',async()=>
+    await read('reuse-quick-develop-review','disabled')===true &&
+    (await read('reuse-quick-develop-review-bar','textContent')).includes('停用'));
+
+  await dom(role=>window.agentDeck.saveRole({...role,enabled:true}),originalReviewer);
+  await dom(()=>window.agentDeck.setRoleEnabled('reviewer',true));
+  await wait('恢复职位后沿用入口恢复可用',async()=>await read('reuse-quick-develop-review','disabled')===false);
+  console.log('PASS 沿用上轮分工入口、保留输入、角色改名、停用、文本权限及草稿点名限制回归通过。');
 
   app.quit();
 }
