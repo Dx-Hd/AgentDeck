@@ -1,7 +1,8 @@
 'use strict';
 
 const path = require('node:path');
-const { openRpc, deferred, printable } = require('./rpc.cjs');
+const { openRpc, deferred, printable, LocalReplyTimeout } = require('./rpc.cjs');
+const { CodexWorkspaceRoutingError } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { version } = require('../../package.json');
 
@@ -29,6 +30,140 @@ async function initializeCodex(rpc) {
   rpc.notify('initialized');
 }
 
+function decimalParts(value) {
+  const [mantissa, exponent = '0'] = String(value).split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  return {digits: BigInt(whole + fraction), places: fraction.length - Number(exponent)};
+}
+
+function decimalText(digits, places) {
+  if (places === 0) return String(digits);
+  const text = String(digits).padStart(places + 1, '0');
+  const whole = text.slice(0, -places);
+  const fraction = text.slice(-places).replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole;
+}
+
+function compareReserve(usedPercent, reservePercent) {
+  const used = decimalParts(usedPercent);
+  const reserve = decimalParts(reservePercent);
+  const places = Math.max(0, used.places, reserve.places);
+  const scale = number => number.digits * 10n ** BigInt(places - number.places);
+  const remaining = 100n * 10n ** BigInt(places) - scale(used);
+  return {aboveReserve: remaining > scale(reserve), remainingPercentText: decimalText(remaining, places)};
+}
+
+function codexRateLimitsResult(result, reservePercent) {
+  const codex = result?.rateLimitsByLimitId?.codex;
+  const snapshot = codex ?? result?.rateLimits;
+  if (!snapshot || (snapshot.limitId != null && snapshot.limitId !== 'codex')) return null;
+  const windows = [];
+  const triggeredWindows = [];
+  let highestUsedPercent = 0;
+  for (const kind of ['primary', 'secondary']) {
+    const window = snapshot[kind];
+    if (window == null) continue;
+    const {usedPercent, windowDurationMins, resetsAt} = window;
+    if (!Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100 ||
+        (windowDurationMins != null && (!Number.isSafeInteger(windowDurationMins) || windowDurationMins <= 0)) ||
+        (resetsAt != null && (!Number.isSafeInteger(resetsAt) || resetsAt < 0 || resetsAt > 8_640_000_000_000))) return null;
+    const details = {kind,
+      ...(windowDurationMins != null ? {windowDurationMins} : {}),
+      ...(resetsAt != null ? {resetsAt} : {})};
+    windows.push({...details, remainingPercent: 100 - usedPercent});
+    if (reservePercent !== undefined) {
+      const {aboveReserve, remainingPercentText} = compareReserve(usedPercent, reservePercent);
+      if (!aboveReserve) triggeredWindows.push({...details, remainingPercentText});
+    }
+    highestUsedPercent = Math.max(highestUsedPercent, usedPercent);
+  }
+  if (windows.length === 0) return null;
+  if (reservePercent === undefined) return {status: 'ready', windows};
+  const {aboveReserve, remainingPercentText} = compareReserve(highestUsedPercent, reservePercent);
+  return {status: 'ready', windows, aboveReserve, minimumRemainingPercentText: remainingPercentText, triggeredWindows};
+}
+
+async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
+  if (reservePercent !== undefined && (!Number.isFinite(reservePercent) || reservePercent < 0 || reservePercent > 100)) return {status: 'invalid'};
+  const deadline = AbortSignal.timeout(8000);
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  let rpc;
+  try {
+    rpc = openCodex(binary, cwd, bounded);
+    await initializeCodex(rpc);
+    const result = await rpc.request('account/rateLimits/read');
+    return codexRateLimitsResult(result, reservePercent) ?? {status: 'invalid'};
+  } catch (error) {
+    if (signal?.aborted) return {status: 'cancelled'};
+    if (deadline.aborted) return {status: 'timeout'};
+    if (error.code === -32601 || /unknown (?:method|variant).*account\/rateLimits\/read/i.test(error.message)) return {status: 'unsupported'};
+    if (/\b401\b|unauthenticated|not (?:logged in|authenticated)|(?:login|authentication) required|requires (?:a )?chatgpt|chatgpt.*(?:login|sign.in)|no (?:auth|account)|请先登录|未登录/i.test(error.message)) {
+      return {status: 'login-required'};
+    }
+    if (/缺少结果|无效的 JSON 协议消息/.test(error.message)) return {status: 'invalid'};
+    return {status: 'failed'};
+  } finally {
+    await rpc?.close();
+  }
+}
+
+const resetFormat = new Intl.DateTimeFormat('zh-CN', {
+  year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+});
+
+function describeQuotaWindow({kind, windowDurationMins, remainingPercentText, resetsAt}, checkedAt) {
+  const window = kind === 'primary' ? '主窗口' : '次窗口';
+  const minutes = windowDurationMins;
+  let duration = '';
+  if (minutes) {
+    if (minutes % 1440 === 0) duration = `${minutes / 1440} 天`;
+    else if (minutes % 60 === 0) duration = `${minutes / 60} 小时`;
+    else duration = `${minutes} 分钟`;
+  }
+  const resetTime = resetsAt * 1000;
+  const reset = resetTime > checkedAt ? `，检查时账户报告重置于 ${resetFormat.format(resetTime)}（本机时间）` : '';
+  return `${window}${duration ? `（${duration}）` : ''}剩余 ${remainingPercentText}%${reset}`;
+}
+
+const quotaReadFailures = {
+  'login-required': '读取额度需要登录 ChatGPT 账户。请在「工具」中打开 Codex 登录后重试。',
+  timeout: '读取 Codex 额度超时。请稍后重试。',
+  unsupported: '当前 Codex CLI 不支持读取额度。请更新或选择新版 CLI 后重试。',
+  unavailable: '当前自动化无法使用所选 Codex CLI。请在「工具」中重新检测或选择 CLI 后重试。',
+  invalid: 'Codex 未返回有效的额度数据。请在「工具」中重新读取额度后重试。',
+  failed: 'Codex 额度读取失败。请在「工具」中检查 Codex CLI 是否可用后重试。',
+};
+
+async function checkCodexQuota(read, signal, reserve) {
+  const reserveText=`${reserve}%`;
+  try {
+    const result=await read?.(signal,reserve);
+    const status=result?.status;
+    const windows=result?.windows;
+    if (!signal.aborted && status==='ready' && typeof result.aboveReserve==='boolean' &&
+        Array.isArray(windows) && windows.length &&
+        windows.every(window=>Number.isFinite(window?.remainingPercent) && window.remainingPercent>=0 && window.remainingPercent<=100)) {
+      if (result.aboveReserve) return null;
+      const remaining=result.minimumRemainingPercentText;
+      if (typeof remaining==='string' && remaining) {
+        const error = `Codex 最低剩余额度 ${remaining}%，保留 ${reserveText}，本次已跳过。`;
+        if (!result.triggeredWindows?.length) return {error};
+        const checkedAt = Date.now();
+        const codexQuota = {checkedAt, reservePercent:reserve, windows:result.triggeredWindows};
+        const details = codexQuota.windows.map(window => describeQuotaWindow(window, checkedAt));
+        return {error:`${error}${details.join('。')}。`, codexQuota};
+      }
+    }
+    if (!signal.aborted && typeof status==='string' && Object.hasOwn(result,'status') && Object.hasOwn(quotaReadFailures,status)) {
+      return {error:`无法确认 Codex 剩余额度（保留 ${reserveText}）。${quotaReadFailures[status]}`};
+    }
+  } catch {
+    // A failed quota read never authorizes delivery.
+  }
+  if (signal.aborted) return {error:`Codex 额度读取已取消（保留 ${reserveText}），可重试。`};
+  return {error:`无法确认 Codex 剩余额度（保留 ${reserveText}），可重试。`};
+}
+
 function sessionOptions(role, project) {
   const config = { sandbox_workspace_write: {
     writable_roots: [project], network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true,
@@ -51,6 +186,15 @@ function verifySession(response, role, project, sessionId) {
   }
 }
 
+async function verifyHandoffProfile(rpc, quotaHandoff, role, project) {
+  const defaults = await rpc.request('thread/start', {
+    ...sessionOptions({ ...quotaHandoff.selection, access: 'read' }, project), ephemeral: true,
+  });
+  if (defaults?.model !== role.model || defaults?.reasoningEffort !== role.effort) {
+    quotaHandoff.profileChanged();
+  }
+}
+
 function declineApproval(method) {
   if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') return { decision: 'decline' };
   if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' };
@@ -68,7 +212,7 @@ function contextUsageOf(tokenUsage) {
   return { used, capacity: Number.isSafeInteger(capacity) && capacity > 0 ? capacity : null };
 }
 
-async function listCodexModels({ binary, project, signal }) {
+async function listCodexModels({ binary, project, signal, profile }) {
   const rpc = openCodex(binary, project, signal);
   try {
     await initializeCodex(rpc);
@@ -92,16 +236,66 @@ async function listCodexModels({ binary, project, signal }) {
     } while (cursor);
     // An ephemeral thread resolves the effective project defaults without
     // exposing the user's global config or sending a turn to a model.
-    const thread = await rpc.request('thread/start', { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true });
+    const options = { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true };
+    const thread = await rpc.request('thread/start', options);
     const defaultModel = thread.model || recommended?.id || '';
     const defaultEffort = thread.reasoningEffort || models.get(defaultModel)?.defaultEffort || '';
     if (defaultModel && !models.has(defaultModel)) models.set(defaultModel, { id: defaultModel, label: defaultModel, efforts: defaultEffort ? [defaultEffort] : [], ...(defaultEffort ? { defaultEffort } : {}) });
     if (!models.size) throw new Error('Codex 当前账户未返回可选模型。');
-    return { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+    const catalog = { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+    if (profile) {
+      const selected = profile.model || profile.effort
+        ? await rpc.request('thread/start', { ...sessionOptions({ ...profile, access: 'read' }, project), ephemeral: true })
+        : thread;
+      catalog.resolvedProfile = { model: selected.model, effort: selected.reasoningEffort };
+    }
+    return catalog;
   } finally { await rpc.close(); }
 }
 
-async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady }) {
+function workspaceRoutingError(error) {
+  return /^workspace routing discovery failed(?:\s*$|\s*[:—])/i.test(error.message);
+}
+
+function reportedSandboxFailure(text) {
+  const unableToDeliver = /^(?:(?:因此|所以|导致)\s*)?(?:(?:本轮|本次|我)\s*)?(?:未能|无法|不能)\s*(?:交付|完成\s*(?:(?:本轮|本次|当前|该)\s*)?(?:任务|交付|请求|(?:代码)?修改(?:和|及)测试))|^(?:(?:so|as a result)\s*,?\s+)?(?:(?:I|we)\s+)?(?:could not|couldn't|cannot|can't|was unable to|were unable to)\s+(?:deliver\b|complete\s+(?:(?:this|the|my)\s+)?(?:task|request|delivery)\b)/i;
+  const currentFailure = /^(?:(?:(?:本轮|本次)\s*(?:执行|操作|命令)?|我)\s*(?:执行失败|执行受阻|失败|遇到了?|因|被)(?:\s*Windows 沙箱(?:故障|报错)?)?|(?:Codex 的 )?Windows 沙箱(?:未能|无法)执行项目操作|(?:this (?:turn|run)|the current (?:turn|run))\s+(?:failed(?: with)?|was blocked by|hit|encountered)|(?:I|we)\s+(?:hit|encountered))$/i;
+  const directCause = /(?:原因(?:是)?|(?:是)?因为|由于|因|because(?: of)?|due to)(?:\s*(?:Windows 沙箱(?:报错|故障)?|a Windows sandbox error))?$/i;
+  const startupFailure = /^(?:(?<outcome>.+?)\s*[，,]\s*)?(?:本轮|本次)?\s*本地执行环境启动失败\s*[，,]\s*(?:报错(?:为|是)?|错误(?:为|是)?)$/u;
+  const historicalHeading = /^(?:上一轮|此前|旧|历史)[^，,：:]*?(?:回执|示例)(?:如下)?\s*[:：]$/u;
+  const historicalAttribution = /^(?:以上|上述|前述|上面)(?:内容|描述|说法|结论)?\s*(?:是|为|系|来自|摘自|引用自|转述自)[^，,]*?(?:旧回执|历史回执|此前的回执|上一轮的回执)[^，,]*(?:[，,]\s*|$)/u;
+  const diagnostic = new RegExp(windowsRuntimeError.source, `${windowsRuntimeError.flags}g`);
+  const statements = text.split(/[。！？；.!?;\r\n]+/u).map(statement => statement.trim()).filter(Boolean);
+
+  for (const [index, statement] of statements.entries()) {
+    const previous = statements[index - 1] || '';
+    const next = statements[index + 1] || '';
+    const report = statement.replace(historicalAttribution, '');
+    let precedingEnd = 0;
+    for (const issue of report.matchAll(diagnostic)) {
+      const before = report.slice(precedingEnd, issue.index).trim().replace(/[（(:：`]+$/u, '').trimEnd();
+      precedingEnd = issue.index + issue[0].length;
+      const after = report.slice(precedingEnd).replace(/^[\s`）)，,.:：]+/u, '');
+      const outcome = before.replace(directCause, '').replace(/[\s，,]+$/u, '');
+      const blockedBefore = directCause.test(before) && unableToDeliver.exec(outcome)?.[0] === outcome;
+      const blockedAfter = (!before || currentFailure.test(before)) && unableToDeliver.test(after || next);
+      const startup = startupFailure.exec(before);
+      const inlineOutcome = startup?.groups.outcome;
+      const startupOutcome = inlineOutcome || previous;
+      const blockedAtStartup = startup && unableToDeliver.exec(startupOutcome)?.[0] === startupOutcome;
+      if (!blockedBefore && !blockedAfter && !blockedAtStartup) continue;
+
+      // Adjacent attribution can identify a blocker as part of a historical receipt.
+      const heading = blockedAtStartup && !inlineOutcome ? statements[index - 2] || '' : previous;
+      const conclusion = blockedAfter ? (after ? next : statements[index + 2] || '') : after || next;
+      if (historicalHeading.test(heading.replace(/^\*\*\s*(.*?)\s*\*\*$/u, '$1')) || historicalAttribution.test(conclusion)) continue;
+      return issue[0];
+    }
+  }
+  return '';
+}
+
+async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, quotaHandoff, namedScope }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
     ? { type: 'workspaceWrite', writableRoots: [project], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
@@ -110,10 +304,16 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   const messages = new Map();
   const files = new Set();
   const seenTools = new Set();
+  const deniedApprovalTurns = new Set();
   const runtimeErrorsByItem = new Map();
   let sandboxFailure = '', successfulTool = false;
-  let threadId, turnId, model, effort, contextUsage, diff = '', lastError = '', awaitingTurn = false;
-  let turnFinished=false;
+  let threadId, turnId, model, effort, confirmedModel = '', confirmedEffort = '', contextUsage, diff = '', lastError = '', awaitingTurn = false;
+  let turnFinished=false, sawReplyText=false, sawTurnError=false;
+
+  function recordMessage(id, text, phase) {
+    sawReplyText ||= Boolean(text.trim());
+    messages.set(id, { text, phase });
+  }
 
   function recordItem(item) {
     if (item && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall'].includes(item.type) && !seenTools.has(item.id)) {
@@ -128,7 +328,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       } else if (successful) successfulTool = true;
     }
     if (item?.type === 'agentMessage' && typeof item.text === 'string') {
-      messages.set(item.id, { text: item.text, phase: item.phase });
+      recordMessage(item.id, item.text, item.phase);
       if (item.text) onUpdate({ text: item.text });
     } else if (item?.type === 'fileChange' && item.status === 'completed') {
       for (const change of item.changes || []) {
@@ -153,19 +353,22 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       if (usage) { contextUsage = usage; onUpdate({ contextUsage }); }
       return;
     }
-    if (method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel) {
-      model = params.toModel;
-      effort = params.reasoningEffort || '';
-      onUpdate({ model, effort, detail: `Codex 已将本次请求转交给 ${model}。` });
+    if (method === 'model/rerouted' && typeof params.toModel === 'string' && params.toModel.trim()) {
+      model = params.toModel.trim();
+      effort = typeof params.reasoningEffort === 'string' ? params.reasoningEffort.trim() : '';
+      confirmedModel = model;
+      confirmedEffort = effort;
+      onUpdate({ model, effort, confirmedModel, confirmedEffort: confirmedEffort || null,
+        detail: `Codex 已将本次请求转交给 ${model}。` });
       return;
     }
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
       const part = messages.get(params.itemId) || { text: '' };
-      part.text += params.delta;
-      messages.set(params.itemId, part);
-      onUpdate({ text: part.text });
+      const text = part.text + params.delta;
+      recordMessage(params.itemId, text, part.phase);
+      onUpdate({ text });
     } else if (method === 'item/started' && params.item?.type === 'agentMessage') {
-      messages.set(params.item.id, { text: params.item.text || '', phase: params.item.phase });
+      recordMessage(params.item.id, typeof params.item.text === 'string' ? params.item.text : '', params.item.phase);
     } else if (method === 'item/started' && params.item?.type === 'commandExecution') {
       onUpdate({ detail: 'Codex 正在项目沙箱中运行命令。' });
     } else if (method === 'item/commandExecution/outputDelta' && windowsRuntimeError.test(params.delta || '')) {
@@ -176,6 +379,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       diff = params.diff;
       onUpdate({ diff });
     } else if (method === 'error') {
+      sawTurnError = true;
       lastError = printable(params.error?.message);
       if (windowsRuntimeError.test(lastError)) { sandboxFailure = lastError.match(windowsRuntimeError)[0]; successfulTool = false; }
       if (lastError) onUpdate({ detail: lastError });
@@ -183,28 +387,47 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       turnFinished=true;
       const current = params.turn;
       if (current?.status !== 'completed') {
-        completed.reject(new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`));
+        const error = new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`);
+        const hasReply = sawReplyText || Array.isArray(current?.items) &&
+          current.items.some(item=>item?.type==='agentMessage' && typeof item.text==='string' && item.text.trim());
+        completed.reject(current?.status==='failed' && !hasReply && workspaceRoutingError(error)
+          ? new CodexWorkspaceRoutingError(error.message) : error);
         return;
       }
       for (const item of current.items || []) recordItem(item);
       const ordered = [...messages.values()].filter(entry => entry.text.trim());
       const answer = ordered.filter(entry => entry.phase === 'final_answer').at(-1) || ordered.filter(entry => !entry.phase).at(-1);
-      const issue = sandboxFailure || answer?.text.match(windowsRuntimeError)?.[0];
-      if (issue && !successfulTool && !files.size) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
+      const executionIssue = !successfulTool && !files.size ? sandboxFailure : '';
+      const issue = executionIssue || (answer && reportedSandboxFailure(answer.text));
+      if (issue) completed.reject(new Error(`Codex 的 Windows 沙箱未能执行项目操作（${issue}）。请重试该步骤。`));
       else if (!answer) completed.reject(new Error('Codex 已结束，但未返回最终答复。'));
-      else completed.resolve({ text: answer.text, sessionId: threadId, model, effort, files: [...files], diff,
+      else completed.resolve({ text: answer.text, sessionId: threadId, model, effort,
+        confirmedModel: confirmedModel || null, confirmedEffort: confirmedEffort || null,
+        files: [...files], diff,
         ...(contextUsage ? { contextUsage } : {}) });
     }
   }
 
   const rpc = openCodex(binary, project, signal, {
-    onNotify, onRequest: declineApproval, onLifecycle,
+    onNotify, onLifecycle,
+    onRequest(method, params) {
+      const response = declineApproval(method);
+      const requestThread = params.threadId ?? params.conversationId;
+      if (awaitingTurn && !turnFinished && (!requestThread || requestThread === threadId) &&
+          (response?.decision === 'decline' || response?.decision === 'abort' || response?.permissions)) {
+        deniedApprovalTurns.add(params.turnId || undefined);
+      }
+      return response;
+    },
     onCancel(client) { if (threadId && turnId) client.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); },
   });
 
-  let deadline;
+  let deadline, closeProfileProbe;
   try {
     await initializeCodex(rpc);
+    const selection = quotaHandoff?.selection;
+    const usesCliDefaults = selection && (!selection.model || !selection.effort);
+    if (usesCliDefaults) await verifyHandoffProfile(rpc, quotaHandoff, role, project);
     const options = sessionOptions(role, project);
     let requestedSession = sessionId;
     let thread;
@@ -224,11 +447,46 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     model = thread.model;
     effort = thread.reasoningEffort || '';
     verifySession(thread, role, project, requestedSession);
-    onUpdate({ sessionId: threadId, model, effort, detail: 'Codex 已连接。' });
+    confirmedModel = typeof thread.model === 'string' ? thread.model.trim() : '';
+    confirmedEffort = typeof thread.reasoningEffort === 'string' ? thread.reasoningEffort.trim() : '';
+    onUpdate({ sessionId: threadId, model, effort, confirmedModel: confirmedModel || null,
+      confirmedEffort: confirmedEffort || null, detail: 'Codex 已连接。' });
+    if(namedScope) {
+      const shell=path.join(process.env.SystemRoot || 'C:\\Windows','System32','cmd.exe');
+      const probe=await rpc.request('command/exec',{
+        cwd:project,command:[shell,'/d','/c','echo agentdeck-scoped-runtime'],
+        sandboxPolicy:turnSandbox,
+      },12000);
+      if(probe?.exitCode!==0 || probe.stdout?.trim()!=='agentdeck-scoped-runtime') {
+        throw new Error('Codex 未能在具名草稿的沙箱内启动命令。'+printable(probe?.stderr || '').slice(0,400));
+      }
+      signal?.throwIfAborted();
+      onUpdate({namedRuntimeStarted:true});
+    }
+    if (quotaHandoff) {
+      await quotaHandoff.verifyFiles();
+      if (usesCliDefaults) {
+        quotaHandoff.assertCurrent();
+        // Compare the freshest CLI defaults with the reserved model and effort.
+        // Once validated, this attempt uses the explicit snapshot even if the
+        // global defaults change during the remaining file checks.
+        const probe = openCodex(binary, project, signal);
+        try {
+          await initializeCodex(probe);
+          await verifyHandoffProfile(probe, quotaHandoff, role, project);
+        } finally {
+          closeProfileProbe = probe.close();
+        }
+        await quotaHandoff.verifyFiles();
+      }
+      // Recheck mutable project state synchronously before submitting the turn.
+      quotaHandoff.assertCurrent();
+      signal?.throwIfAborted();
+    }
     awaitingTurn = true;
     const turn = await rpc.request('turn/start', {
       threadId, input: [{ type: 'text', text: prompt }], cwd: project, sandboxPolicy: turnSandbox, approvalPolicy: 'never',
-      ...(role.model ? { model } : {}), ...(role.effort ? { effort } : {}), ...(schema ? { outputSchema: schema } : {}),
+      ...(role.model ? { model: role.model } : {}), ...(role.effort ? { effort: role.effort } : {}), ...(schema ? { outputSchema: schema } : {}),
     }, 90_000);
     if (!turn.turn?.id || (turnId && turnId !== turn.turn.id)) throw new Error('Codex 返回了不匹配的任务编号。');
     turnId = turn.turn.id;
@@ -243,13 +501,23 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       }
       if(result?.turnId!==expectedTurnId) throw new Error('Codex 未确认当前回合收到补充。');
     });
-    deadline = setTimeout(() => completed.reject(new Error('等待 Codex 完成超过 30 分钟。')), 30 * 60_000);
+    deadline = setTimeout(() => {
+      const message = '等待 Codex 完成超过 30 分钟。';
+      const approvalDenied = deniedApprovalTurns.has(turnId) || deniedApprovalTurns.has(undefined);
+      completed.reject(!signal?.aborted && !sawReplyText && !sawTurnError && !sandboxFailure && !approvalDenied
+        ? new LocalReplyTimeout(message) : new Error(message));
+    }, 30 * 60_000);
     return await Promise.race([completed.promise, rpc.stopped]);
+  } catch (error) {
+    if (!signal?.aborted && !sawReplyText && !turnId && !turnFinished && workspaceRoutingError(error)) {
+      throw new CodexWorkspaceRoutingError(error.message);
+    }
+    throw error;
   } finally {
     onSteerReady?.(null);
     clearTimeout(deadline);
     if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => {});
-    await rpc.close();
+    await Promise.all([rpc.close(), closeProfileProbe]);
   }
 }
 
@@ -347,4 +615,4 @@ async function compactCodex(options) {
   });
 }
 
-module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex };
+module.exports = { runCodex, listCodexModels, readCodexContext, compactCodex, readCodexRateLimits, checkCodexQuota };

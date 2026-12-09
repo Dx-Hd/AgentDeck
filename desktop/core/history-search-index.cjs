@@ -4,22 +4,16 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {DatabaseSync}=require('node:sqlite');
 const {searchContent}=require('./history-search-content.cjs');
+const {historyProjectKey}=require('./history-project-key.cjs');
 
 const kinds=new Set(['all','title','prompt','reply','file','diff','verification','error']);
 const applicationId=0x41444853;
+const contentVersion='v8:';
 const shortContext=56;
 
-function folded(value) {
-  return value.toLowerCase().replace(/[ςßſ]/g,char=>({'ς':'σ','ß':'ss','ſ':'s'})[char]);
-}
-
-function projectKey(value) {
-  if(!value) return '';
-  if(process.platform==='win32' || path.win32.isAbsolute(value) && !value.startsWith('/')) {
-    const normalized=path.win32.normalize(value);
-    return (normalized===path.win32.parse(normalized).root?normalized:normalized.replace(/\\+$/,'')).toLowerCase();
-  }
-  return path.normalize(value).replace(/(.)\/+$/,'$1');
+function folded(value,field) {
+  const lower=value.toLowerCase().replace(/[ςßſ]/g,char=>({'ς':'σ','ß':'ss','ſ':'s'})[char]);
+  return field==='file'?lower.replaceAll('\\','/'):lower;
 }
 
 // Each quoted FTS term is exactly one trigram. Candidate selection cannot
@@ -46,8 +40,8 @@ function originalRange(value,searchable,start,length) {
   return [left ?? 0,original];
 }
 
-function excerpt(value,needle) {
-  const searchable=folded(value),position=searchable.indexOf(needle);
+function excerpt(value,needle,field) {
+  const searchable=folded(value,field),position=searchable.indexOf(needle);
   const [start,end]=originalRange(value,searchable,position,needle.length);
   let first=Math.max(0,start-shortContext),last=Math.min(value.length,end+shortContext);
   // A snippet starts and ends on whole UTF-16 scalar boundaries.
@@ -112,7 +106,7 @@ function diskCache(filename) {
 class HistorySearchIndex {
   constructor({database}) {
     if(typeof database!=='string' || !path.isAbsolute(database)) throw new Error('找不到历史数据库。');
-    const sourceFile=fs.realpathSync(database),cacheFile=sourceFile+'.history-search-v1.sqlite';
+    const sourceFile=fs.realpathSync(database),cacheFile=sourceFile+'.history-search-v2.sqlite';
     this.source=new DatabaseSync(sourceFile,{readOnly:true});
     try {
       this.source.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON');
@@ -160,9 +154,9 @@ class HistorySearchIndex {
     const project=typeof thread.project==='string'?thread.project:'';
     const updated=Number(thread.updatedAt ?? thread.createdAt) || 0;
     const title=typeof thread.title==='string'?thread.title:'';
-    this.saveThread.run(id,revision,title,project,projectKey(project),updated);
+    this.saveThread.run(id,revision,title,project,historyProjectKey(project),updated);
     for(const [i,{field,location,value}] of searchContent(thread).entries()) {
-      const lower=folded(value);
+      const lower=folded(value,field);
       const {lastInsertRowid}=this.saveEntry.run(id,i,field,JSON.stringify(location),value,lower===value?null:lower);
       this.saveGrams?.run(lastInsertRowid,lower.replaceAll('\0',' '));
     }
@@ -177,12 +171,13 @@ class HistorySearchIndex {
       try {
         const known=new Map(this.indexedRevisions.all().map(r=>[r.id,r.revision]));
         for(const {id,revision} of this.readRevisions.iterate()) {
+          const expected=contentVersion+revision;
           const old=known.get(id);
           known.delete(id);
-          if(old===revision) continue;
+          if(old===expected) continue;
           if(old!==undefined) this.dropThread(id);
           const item=this.readThread.get(id);
-          if(item) this.indexThread(id,revision,JSON.parse(item.body));
+          if(item) this.indexThread(id,expected,JSON.parse(item.body));
         }
         for(const id of known.keys()) this.dropThread(id);
         this.source.exec('COMMIT');
@@ -210,23 +205,34 @@ class HistorySearchIndex {
     const results=[],empty={results,total:0,offset,limit,hasMore:false};
     if(!query.trim()) return empty;
     this.synchronize();
-    const needle=folded(query),grams=this.trigrams && candidateExpression(needle);
+    // Build diagnostics append :line or :line:column to project-relative paths.
+    const fileQuery=query.replace(/^(?![/\\])([^:\r\n]+):\d+(?::\d+)?$/,'$1');
+    const needle=folded(query),fileNeedle=folded(fileQuery.trim()?fileQuery:query,'file');
+    const scopedNeedle=kind==='file'?fileNeedle:needle;
+    const split=kind==='all' && needle!==fileNeedle;
+    const grams=this.trigrams && candidateExpression(scopedNeedle);
+    const fileGrams=split && this.trigrams && candidateExpression(fileNeedle);
     const where=[],parameters=[];
-    if(grams) {where.push('e.id IN (SELECT rowid FROM grams WHERE grams MATCH ?)');parameters.push(grams);}
-    if(project) {where.push('t.project_key=?');parameters.push(projectKey(project));}
+    if(grams && (!split || fileGrams)) {
+      where.push('e.id IN (SELECT rowid FROM grams WHERE grams MATCH ?)');
+      parameters.push(split?'('+grams+') OR ('+fileGrams+')':grams);
+    }
+    if(project) {where.push('t.project_key=?');parameters.push(historyProjectKey(project));}
     if(kind!=='all') {where.push('e.field=?');parameters.push(kind);}
-    where.push('instr(COALESCE(e.folded,e.body),?)>0');
-    parameters.push(needle);
+    where.push("instr(COALESCE(e.folded,e.body),"+(split?"CASE WHEN e.field='file' THEN ? ELSE ? END":"?")+")>0");
+    if(split) parameters.push(fileNeedle);
+    parameters.push(scopedNeedle);
     const from=' FROM entries e JOIN indexed_threads t ON t.id=e.thread_id WHERE '+where.join(' AND ');
     this.cache.exec('BEGIN');
     try {
       const {total}=this.cache.prepare('SELECT count(*) AS total'+from).get(...parameters);
       if(offset<total) {
-        const statement=this.cache.prepare('SELECT t.id AS threadId,t.title AS threadTitle,t.project,e.field,e.location,CAST(e.body AS BLOB) AS value'+
+        const statement=this.cache.prepare('SELECT t.id AS threadId,t.title AS threadTitle,t.project,t.project_key AS searchProjectKey,e.field,e.location,CAST(e.body AS BLOB) AS value'+
           from+' ORDER BY t.updated DESC,t.id,e.ordinal LIMIT ? OFFSET ?');
         for(const row of statement.iterate(...parameters,limit,offset)) {
           const {location,value,...header}=row;
-          results.push({...header,...JSON.parse(location),...excerpt(Buffer.from(value.buffer,value.byteOffset,value.byteLength).toString('utf8'),needle)});
+          const original=Buffer.from(value.buffer,value.byteOffset,value.byteLength).toString('utf8');
+          results.push({...header,...JSON.parse(location),...excerpt(original,header.field==='file'?fileNeedle:needle,header.field)});
         }
       }
       this.cache.exec('COMMIT');

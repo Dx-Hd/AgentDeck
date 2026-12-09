@@ -105,6 +105,7 @@ async function verify() {
     const open=async()=>{await click(trigger);await wait('打开验收',()=>read(dialog,'open'));};
     const applied=()=>read(trigger).then(label=>label==='已设验收');
     await wait('原 CLI 重试入口',()=>read('retry-s-developer'));
+    assert.equal(await read('collaboration-process-cli','tagName'),undefined);
     assert.equal(await read('delivery-remediate'),undefined);
     await click('new-thread');
     const prompt='@开发 写入报告', contains='原文第一行\n原文第二行', reply='审查\n就绪';
@@ -142,6 +143,9 @@ async function verify() {
     assert.equal(await applied(),true);
     await click('send');
     await wait('普通任务的回执',()=>read('delivery-remediate'));
+    assert.equal(await read('final-result-regular','tagName'),undefined);
+    assert.equal(await read('collaboration-process-regular','open'),false);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="delivery-remediate"]').closest('[data-testid="run-attention-regular"]')?.tagName),'DIV');
     const calls=await dom(()=>window.fixtureCalls.send);
     assert.equal(calls.length,2);
     assert.deepEqual(calls[1].acceptance,{path:'report.md',contains,freshness:'changed',replyContains:reply});

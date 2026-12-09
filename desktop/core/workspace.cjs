@@ -33,12 +33,13 @@ function within(root, target) {
   return relative !== '..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative);
 }
 
-// Diffs from CLI events are preferred. This small fallback also catches writes made with another editor or shell.
+// Capture only eligible project text files, independently of CLI reports.
 const skipDirs = new Set(['node_modules','build','dist','target','vendor','coverage','out','bin','obj','__pycache__','venv']);
 const textExtension = /\.(?:[cm]?[jt]sx?|json|css|scss|html?|md|txt|py|go|rs|tsx|java|c|cc|cpp|h|hpp|cs|toml|ya?ml|xml|sql|vue|svelte|sh|kt|dart|rb|php|swift)$/i;
 async function capture(root) {
   const files = new Map();
   const hashes=new Map();
+  const omitted=new Set();
   let bytes = 0, count = 0, complete = true;
   async function walk(dir) {
     let entries;
@@ -49,47 +50,52 @@ async function capture(root) {
       const absolute=path.join(dir,entry.name);
       if (entry.isDirectory()) { if (!skipDirs.has(entry.name)) await walk(absolute); continue; }
       if (!entry.isFile() || !textExtension.test(entry.name)) continue;
+      const file=path.relative(root,absolute).split(path.sep).join('/');
       try {
         const stat = await fsp.stat(absolute);
-        if (stat.size>150*1024) continue;
+        if (stat.size>150*1024) {omitted.add(file);continue;}
         const data = await fsp.readFile(absolute);
-        if (data.includes(0)) continue;
+        if (data.length>150*1024 || data.includes(0)) {omitted.add(file);continue;}
         bytes+=data.length;
-        const file=path.relative(root,absolute).split(path.sep).join('/');
         files.set(file,data.toString('utf8'));
         hashes.set(file,createHash('sha256').update(data).digest('hex'));
       } catch { complete=false; }
     }
   }
   await walk(root);
-  return {files,hashes,complete};
+  return {files,hashes,complete,omitted};
 }
 
 function differences(a,b) {
   const files=[], parts=[];
+  let excerpt=false;
   const names = new Set([...a.files.keys(), ...b.files.keys()]);
   for (const name of names) {
+    if (a.omitted?.has(name) || b.omitted?.has(name)) continue;
     if ((!a.files.has(name) && !a.complete) || (!b.files.has(name) && !b.complete)) continue;
     const prev=a.files.get(name), next=b.files.get(name);
     if (prev===next) continue;
     files.push(name);
-    if (parts.length>=14) continue;
+    if (parts.length>=14) {excerpt=true;continue;}
     const before=prev===undefined?[]:prev.split(/\r?\n/), after=next===undefined?[]:next.split(/\r?\n/);
     let start=0, oldEnd=before.length, end=after.length;
     while(start<oldEnd && start<end && before[start]===after[start]) start++;
     while(oldEnd>start && end>start && before[oldEnd-1]===after[end-1]) {oldEnd--;end--;}
-    const removed=before.slice(start,Math.min(oldEnd,start+55)).map(line=>'-'+line.slice(0,650));
-    const added=after.slice(start,Math.min(end,start+55)).map(line=>'+'+line.slice(0,650));
-    const clipped=oldEnd-start>55 || end-start>55;
-    parts.push(['--- '+(prev===undefined?'/dev/null':'a/'+name),'+++ '+(next===undefined?'/dev/null':'b/'+name),'@@ 原文件第 '+(start+1)+' 行附近 @@',...removed,...added,...(clipped?['… 此处仅显示部分差异。']:[])].join('\n'));
+    const removed=before.slice(start,Math.min(oldEnd,start+55));
+    const added=after.slice(start,Math.min(end,start+55));
+    const clipped=oldEnd-start>55 || end-start>55 || [...removed,...added].some(line=>line.length>650);
+    excerpt ||= clipped || (!removed.length && !added.length);
+    parts.push(['--- '+(prev===undefined?'/dev/null':'a/'+name),'+++ '+(next===undefined?'/dev/null':'b/'+name),'@@ 原文件第 '+(start+1)+' 行附近 @@',...removed.map(line=>'-'+line.slice(0,650)),...added.map(line=>'+'+line.slice(0,650)),...(clipped?['… 此处仅显示部分差异。']:[])].join('\n'));
   }
-  return {files,diff:parts.join('\n\n').slice(0,42000)};
+  const diff=parts.join('\n\n');
+  return {files,diff:diff.slice(0,42000),excerpt:excerpt || diff.length>42000};
 }
 
 function trackChanges(previous,before,after) {
   const result=new Map((previous || []).map(entry=>[entry.file,entry]));
   const names=new Set([...before.hashes.keys(),...after.hashes.keys()]);
   for(const file of names) {
+    if(before.omitted?.has(file) || after.omitted?.has(file)) continue;
     if(!before.hashes.has(file) && !before.complete || !after.hashes.has(file) && !after.complete) continue;
     const base=before.hashes.get(file) || null, current=after.hashes.get(file) || null;
     if(base===current) continue;

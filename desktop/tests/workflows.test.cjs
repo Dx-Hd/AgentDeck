@@ -139,6 +139,114 @@ test('native handoff and return replay the fixed assignments once and exclude a 
   assert.equal(result.deliveryChecks.at(-1).freshness,'created');
 });
 
+test('saved workflows dispatch complete, bounded file receipts only to reviews that depend on their writers',async t=>{
+  const calls=[];
+  const paths=(letter,count)=>Array.from({length:count},(_,index)=>'assets/'+letter.repeat(188)+index+'.txt');
+  const longRecord={toolCallId:'oversized',kinds:['delete'],paths:paths('x',22)};
+  const failedRecord={toolCallId:'failed-edit',kinds:['edit'],paths:['failed.txt']};
+  const cancelledRecord={toolCallId:'cancelled-edit',kinds:['edit'],paths:['cancelled.txt']};
+  const currentRecord={committed:true,paths:['current.txt',...paths('a',6)]};
+  const secondRecord={toolCallId:'second-edit',kinds:['move'],paths:['from.txt',...paths('y',8)]};
+  const overflowRecord={toolCallId:'second-overflow',kinds:['edit'],paths:paths('z',8)};
+  const sideRecord={toolCallId:'unrelated-edit',kinds:['edit'],paths:['unrelated.txt']};
+  const laterRecord={toolCallId:'later-edit',kinds:['edit'],paths:['later.txt']};
+  const goals={side:'写入旁支文件',first:'开发主交付',second:'实施第二份交付',empty:'写入无回执文件',
+    observer:'整理主交付说明',early:'审查无回执交付',review:'审查两份主交付',later:'审查完成后写入后置文件'};
+  let replay,attempts=0;
+  const f=await fixture(t,async call=>{
+    const goal=Object.keys(goals).find(key=>call.prompt.includes('你负责的部分：\n'+goals[key]+'\n'));
+    calls.push({goal,role:call.role,prompt:call.prompt});
+    if(call.schema?.properties.verdict) return passed;
+    if(goal==='observer') return {text:'阶段完成'};
+    await fs.writeFile(path.join(call.project,goal+'.txt'),'项目交付');
+    if(goal==='first') {
+      attempts++;
+      if(attempts===1) throw Object.assign(new Error('执行失败'),{unverifiedFileChanges:[longRecord,failedRecord]});
+      if(attempts===2) {
+        f.engine.cancel(replay);
+        return {text:'收到取消前的回执',unverifiedFileChanges:[cancelledRecord]};
+      }
+    }
+    const records={side:[sideRecord],first:[currentRecord],second:[secondRecord,overflowRecord],later:[laterRecord]};
+    return {text:'写入阶段完成',unverifiedFileChanges:records[goal]};
+  });
+  f.store.updateRole({id:'developer',provider:'antigravity',model:''});
+  const secondWriter=f.store.createRole({name:'交付开发',prompt:'负责第二份文件交付。',access:'write',provider:'antigravity'});
+  const source={threadId:'receipt-source',runId:'receipt-source-run'};
+  // A completed source with independent branches, as saved by the workflow editor.
+  // The planner adds extra review dependencies, so seed this exact graph as a completed run.
+  const steps=[
+    ['side','developer',[]],
+    ['first','developer',[]],
+    ['second',secondWriter.id,[]],
+    ['empty','developer',[]],
+    ['observer','designer',['first']],
+    ['early','reviewer',['empty']],
+    ['review','reviewer',['observer','second','empty']],
+    ['later','developer',['review']],
+  ].map(([id,roleId,dependsOn])=>{
+    const role=f.store.findRole(roleId);
+    return {id,roleId,roleName:role.name,access:role.access,kind:roleId==='reviewer'?'review':'work',
+      state:'completed',goal:goals[id],dependsOn,output:'原阶段完成'};
+  });
+  f.store.save({id:source.threadId,project:f.first,title:'文件回执工作流来源',createdAt:Date.now(),updatedAt:Date.now(),
+    runs:[{id:source.runId,prompt:'请实现项目交付，完成开发、独立审查与后续写入。',state:'completed',steps}]});
+  const saved=f.flows.save({source,name:'按实际依赖审查文件回执'});
+  await f.close();f.open();
+  const workflow=f.flows.resolve({id:saved.id},{project:f.next,at});
+  replay=await f.engine.dispatchWorkflow({project:f.next,workflow});
+  const archived=()=>f.store.readArchivedThread(replay.threadId).runs.find(run=>run.id===replay.runId);
+  const byGoal=(run,key)=>run.steps.find(step=>step.goal===goals[key]);
+
+  for(const [state,records] of [['failed',[longRecord,failedRecord]],['cancelled',[cancelledRecord]]]) {
+    const run=await settle(f,replay);
+    assert.equal(run.state,state,run.error);
+    const writer=byGoal(archived(),'first');
+    assert.equal(writer.state,state);
+    assert.deepEqual(writer.unverifiedFileChanges,records);
+    assert.deepEqual(calls.map(call=>call.goal),['side',...Array(attempts).fill('first')]);
+    f.engine.retry({...replay,stepId:writer.id});
+  }
+  const result=await settle(f,replay);
+  assert.equal(result.state,'completed',result.error);
+  assert.equal(result.workflow.id,saved.id);
+  assert.deepEqual(calls.map(call=>call.goal).sort(),['side','first','first','first','second','empty','observer','early','review','later'].sort());
+  const first=byGoal(archived(),'first'),second=byGoal(archived(),'second');
+  assert.deepEqual(first.attemptHistory.map(item=>[item.attempt,item.state,item.unverifiedFileChanges]),[
+    [1,'failed',[longRecord,failedRecord]],[2,'cancelled',[cancelledRecord]],
+  ]);
+  assert.deepEqual(first.unverifiedFileChanges,[currentRecord]);
+  assert.deepEqual(second.unverifiedFileChanges,[secondRecord,overflowRecord]);
+  assert.equal(byGoal(archived(),'empty').unverifiedFileChanges,undefined);
+
+  const heading='Antigravity 文件变更待验证';
+  const reviewCall=calls.find(call=>call.goal==='review'),earlyCall=calls.find(call=>call.goal==='early');
+  assert.equal(reviewCall.role.access,'read');
+  assert.equal(earlyCall.role.access,'read');
+  assert.ok(calls.filter(call=>['first','second'].includes(call.goal)).every(call=>call.role.access==='write'));
+  assert.ok(!earlyCall.prompt.includes(heading));
+  assert.ok(!calls.find(call=>call.goal==='observer').prompt.includes(heading));
+  assert.ok(!calls.find(call=>call.goal==='later').prompt.includes(heading));
+  const receiptSection=reviewCall.prompt.split(heading)[1].split('\n\n')[0];
+  const [,json,omission]=receiptSection.split('\n');
+  assert.ok(json.length<=4000);
+  const entry=(step,attempt,record)=>({步骤:step.id,尝试:attempt,记录:record});
+  assert.deepEqual(JSON.parse(json),[
+    entry(first,3,currentRecord),entry(first,1,failedRecord),entry(first,2,cancelledRecord),
+    entry(second,second.attempt,secondRecord),
+  ]);
+  assert.match(omission,/已省略 2 条待验证记录/);
+  assert.ok(omission.includes(`步骤 ${first.id} 第 1 次、步骤 ${second.id} 第 ${second.attempt} 次`));
+  assert.match(omission,/「文件变更待验证」.*「尝试记录」/);
+  for(const record of [sideRecord,laterRecord,longRecord,overflowRecord]) {
+    assert.ok(!reviewCall.prompt.includes(record.toolCallId),record.toolCallId);
+    assert.ok(!earlyCall.prompt.includes(record.toolCallId),record.toolCallId);
+  }
+  assert.ok(calls.findIndex(call=>call.goal==='side')<calls.indexOf(earlyCall));
+  assert.ok(calls.indexOf(earlyCall)<calls.indexOf(reviewCall));
+  assert.ok(calls.indexOf(reviewCall)<calls.findIndex(call=>call.goal==='later'));
+});
+
 test('arguments, declared permissions and file enclosure are checked before dispatch, while source topology cannot be forged',async t=>{
   const f=await fixture(t,async call=>{await fs.writeFile(path.join(call.project,'a.txt'),'ready');return {text:'done'};});
   const ids=await f.engine.send({text:'@开发工程师 独立写 a.txt。',acceptance:{path:'a.txt'}});

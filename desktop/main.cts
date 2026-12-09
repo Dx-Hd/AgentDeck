@@ -9,11 +9,12 @@ type ModelChoice = {provider?: Provider; model: string; effort?: string};
 type RoleInput = {id: string; name: string; prompt: string; provider: Provider; model: string; effort?: string; access: 'read' | 'write'};
 type CommandRef = {pluginId:string; pluginVersion?:string; packId?:string; packVersion?:string; commandId:string; values?:Record<string,string>; roleId?:string};
 type Acceptance = {path?: string; contains?: string; replyContains?: string; freshness?: 'any'|'changed'};
-type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance};
+type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean};
 type AppearancePatch = {mode?:'system'|'light'|'dark'; accent?:'graphite'|'blue'|'teal'|'violet'; fontSize?:'small'|'standard'|'large'};
 
-const {app,BrowserWindow,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
+const {app,BrowserWindow,clipboard,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
 const {spawn} = require('node:child_process');
+const {randomUUID} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const {Store} = require('./core/store.cjs');
@@ -22,7 +23,10 @@ const {resolveAppearance,updateAppearance} = require('./core/appearance.cjs');
 const {Engine} = require('./core/engine.cjs');
 const {WorkspaceFeed}=require('./core/workspace-feed.cjs');
 const {getTaskBoard}=require('./core/task-board.cjs');
+const {finalDeliveryCopy}=require('./core/automation-delivery-preview.cjs');
 const {GitDelivery}=require('./core/git-delivery.cjs');
+const {saveDeliveryRecord,openAutomationDeliveryRecord}=require('./core/delivery-record.cjs');
+const {saveAutomationOverviewSummary}=require('./core/automation-overview-summary.cjs');
 const providers = require('./core/providers.cjs');
 const {Plugins} = require('./core/plugins.cjs');
 const {Automations} = require('./core/automations.cjs');
@@ -35,10 +39,13 @@ const {ProjectPreview} = require('./core/preview.cjs');
 const {LocalBrowser} = require('./core/local-browser.cjs');
 const {ProjectCommands} = require('./core/project-commands.cjs');
 const {ProjectVerification} = require('./core/project-verification.cjs');
+const {projectTeamKey} = require('./core/project-team.cjs');
 const {ParallelJobs} = require('./core/parallel-jobs.cjs');
 const {ParallelWorkspaces} = require('./core/parallel-workspaces.cjs');
 const {ProposalWorkspaces} = require('./core/proposal-workspace.cjs');
 const {observeVisualTarget,observeFrame} = require('./core/visual-observation.cjs');
+const {version:packageVersion} = require('../package.json');
+const {buildSingleInstanceData,resolveSecondInstanceLaunch} = require('./core/single-instance-version.cjs');
 
 app.setName('AgentDeck');
 app.setAppUserModelId('AgentDeck.Windows');
@@ -62,6 +69,8 @@ let adapters: ReturnType<typeof providers.createProviders> | null = null;
 let tray: InstanceType<typeof Tray> | null = null;
 let startupPreference={supported:false,enabled:false};
 let feed:InstanceType<typeof WorkspaceFeed> | null=null;
+type LaunchNotice={id:string;runningVersion:string;launchedVersion:string;at:number};
+let launchNotice:LaunchNotice | null=null;
 const intake=new ManifestIntake();
 let closing = false;
 const loginChildren = new Map<Provider, ChildProcess>();
@@ -73,7 +82,8 @@ function appearance() {
 }
 function workspaceSettings() {
   return {appearance:appearance(),plugins:plugins?.snapshot() || [],workflows:workflows?.snapshot() || [],packs:packs?.snapshot() || [],
-    compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference};
+    compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference,
+    userDataDir:app.getPath('userData'),executablePath:app.getPath('exe'),launchNotice};
 }
 function snapshot() {return {...engine.snapshot(),...workspaceSettings()};}
 function windowColor() {
@@ -94,21 +104,22 @@ function appearanceChanged() {
   broadcastSettings(()=>({appearance:appearance()}));
 }
 
-function showWorkbench(page?:string) {
+function showWorkbench(page?:'automations'|'automation-overview') {
   if(!window || window.isDestroyed()) return;
   if(window.isMinimized()) window.restore();
   window.show(); window.focus();
-  if(page==='automations') window.webContents.send('deck:navigate',page);
+  if(page) window.webContents.send('deck:navigate',page);
 }
 
 function ensureTray() {
   if(tray && !tray.isDestroyed()) return true;
   try {
     tray=new Tray(path.join(__dirname,'scripts','agentdeck.ico'));
-    tray.setToolTip('AgentDeck · 自动化');
+    tray.setToolTip('AgentDeck · 协作工作台');
     tray.setContextMenu(Menu.buildFromTemplate([
       {label:'打开工作台',click:()=>showWorkbench()},
       {label:'查看自动化',click:()=>showWorkbench('automations')},
+      {label:'运行总览',click:()=>showWorkbench('automation-overview')},
       {type:'separator'},
       {label:'退出 AgentDeck',click:()=>app.quit()},
     ]));
@@ -128,8 +139,9 @@ function readStartup() {
   return {supported:true,enabled:own?own.enabled:registered.openAtLogin};
 }
 
-async function chooseDirectory() {
-  const result=await dialog.showOpenDialog(window,{title:'选择项目文件夹',defaultPath:engine.project || undefined,properties:['openDirectory']});
+async function chooseDirectory(purpose?:string) {
+  const title=purpose==='deliveryRecord'?'选择交付记录保存目录':'选择项目文件夹';
+  const result=await dialog.showOpenDialog(window,{title,defaultPath:engine.project || undefined,properties:['openDirectory']});
   return result.canceled?null:result.filePaths[0];
 }
 
@@ -199,21 +211,57 @@ function registerHandlers() {
   const handlers={
     snapshot:()=>snapshot(),
     workspaceState:()=>feed.state(),
-    taskBoard:()=>getTaskBoard(store.threads.values()),
+    taskBoard:options=>getTaskBoard(store.threads.values(),options,store.removedProjects,{
+      projectTeam:(project:string)=>store.projectTeam(project),
+      roles:store.roles,
+      tools:engine.tools,
+    }),
+    taskBoardDelivery:(threadId:string,runId:string)=>{
+      if(typeof threadId!=='string' || !threadId || typeof runId!=='string' || !runId) return null;
+      return finalDeliveryCopy(store.threads.get(threadId),runId);
+    },
     projectTeamVerification:async(project:string)=>verification.info(await directory(project)),
-    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string}|null})=>{
+    projectTeamDraft:(project:string,source:string)=>store.projectTeamDraft(project,source),
+    saveProjectTeam:async(ref:{project:string;team:{requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string;continueOriginalReview?:boolean;antigravityQuotaFallback?:{provider:string;model?:string;effort?:string;codexReservePercent?:number|null}|null}|null})=>{
       const project=await directory(ref.project);
-      await verification.validateRequiredTest(project,ref.team?.requiredTest);
+      const saved=store.projectTeam(project);
+      // An existing selection may outlive its script. Validate newly selected scripts against this project.
+      if(ref.team?.requiredTest!==saved?.requiredTest) await verification.validateRequiredTest(project,ref.team?.requiredTest);
+      if(ref.team?.autoReviewTest!==saved?.autoReviewTest ||
+          ref.team?.autoReviewTiming==='before-review' && saved?.autoReviewTiming!=='before-review') {
+        await verification.validateRequiredTest(project,ref.team?.autoReviewTest,'自动审查测试脚本');
+      }
       return engine.saveProjectTeam(project,ref.team);
     },
     adoptionUndoPreview:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>})=>engine.adoptionUndoPreview(ref),
     adoptionUndoApply:(ref:RunRef & {proposalId?:string;choices?:Record<string,unknown>;reviewKey:string})=>engine.adoptionUndoApply(ref),
     reviewDiff:(ref:RunRef & {stepId?:string;proposalId?:string;selection:unknown})=>engine.reviewDiff(ref),
     gitDeliveryPreview:(ref:RunRef & {files?:string[]})=>engine.gitDeliveryPreview(ref),
+    copyDelivery:(text:string)=>{
+      if(typeof text!=='string' || !text.trim()) throw new Error('没有可复制的交付正文。');
+      return clipboard.writeText(text);
+    },
+    saveDeliveryRecord:(ref:RunRef & {stepId:string;attempt:number})=>
+      saveDeliveryRecord(store,ref,options=>dialog.showSaveDialog(window,options)),
+    openAutomationDeliveryRecord:(ref:RunRef)=>openAutomationDeliveryRecord(store,ref,file=>shell.openPath(file)),
+    retryAutomationDeliveryRecord:(ref:RunRef)=>engine.retryAutomationDeliveryRecord(ref),
     gitDeliveryCommit:(ref:RunRef & {files:string[];reviewKey:string;message:string})=>engine.gitDeliveryAction('commit',ref),
     gitDeliveryPush:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('push',ref),
     gitDeliveryPullRequest:(ref:RunRef & {remote:string;title:string})=>engine.gitDeliveryAction('pullRequest',ref),
     gitDeliveryStatus:(ref:RunRef & {remote:string})=>engine.gitDeliveryAction('pullRequestStatus',ref),
+    gitDeliveryFailure:(ref:RunRef & {remote:string;commit:string;jobId:string})=>engine.gitDeliveryAction('failureDetails',ref),
+    gitDeliveryRepair:(ref:RunRef & {remote:string;commit:string;jobId:string;roleId:string})=>engine.gitDeliveryAction('repair',ref),
+    gitDeliveryOpenArtifact:async(ref:RunRef & {commit:string;artifactId:string})=>{
+      const {run,thread}=engine.resolve(ref);
+      const receipt=run.gitDelivery;
+      if(!receipt || receipt.commit!==ref.commit) throw new Error('请刷新当前提交的构建产物。');
+      const artifact=receipt.artifacts?.find((item:{id:string})=>item.id===ref.artifactId);
+      const {repository}=await engine.gitDelivery.ghContext({project:thread.project,receipt,remote:receipt.remote});
+      const prefix='https://'+repository+'/actions/runs/';
+      if(!artifact || !artifact.url.toLowerCase().startsWith(prefix.toLowerCase()) ||
+          !/^\d+\/artifacts\/\d+$/.test(artifact.url.slice(prefix.length)) || !artifact.url.endsWith('/'+ref.artifactId)) throw new Error('没有可打开的本次构建产物。');
+      await shell.openExternal(artifact.url);
+    },
     threadDetail:(ref:{threadId:string})=>feed.detail(ref),
     selectedDetail:(ref:{threadId:string;cursor?:string})=>feed.selectedDetail(ref),
     searchHistory:(ref:{query:string;kind?:string;project?:string;offset?:number;limit?:number})=>historySearch.query(ref,{latest:true}),
@@ -226,9 +274,24 @@ function registerHandlers() {
       return verification.browser.preview(ref.url);
     },
     verifyProject:(ref:RunRef & Record<string,unknown>)=>verification.run(ref),
+    verificationContinueReview:(ref:RunRef & {id:string})=>verification.continueReview(ref),
+    verificationReReview:(ref:RunRef & {stepId:string;expectedAttempt:number;previewKey:string})=>verification.reReview(ref),
     recheckRequiredTest:(ref:RunRef & {id?:string})=>verification.recheckRequired(ref),
     verificationCancel:(ref:RunRef & {id:string})=>verification.cancel(ref),
     verificationImage:(ref:RunRef & {id:string})=>verification.image(ref),
+    verificationRecord:(ref:RunRef & {id:string;boardInterruption?:boolean;boardFailure?:boolean})=>{
+      if(ref.boardInterruption!==true && ref.boardFailure!==true) return verification.record(ref);
+      const {thread,run}=engine.resolve(ref);
+      const row=getTaskBoard([thread],undefined,store.removedProjects).find(row=>row.runId===run.id);
+      const receipt=row?.verificationReceipt;
+      if(ref.boardInterruption===true) {
+        if(!receipt?.interruption || receipt.recordId!==ref.id) throw new Error('找不到这条绑定的中断回执。');
+      } else if(row?.status!=='review' || receipt?.state!=='failed' || receipt.interruption || receipt.legacy ||
+        receipt.recordId!==ref.id || !receipt.recordId.trim() || receipt.recordId.startsWith('index:')) {
+        throw new Error('找不到这条绑定的失败回执。');
+      }
+      return run.verifications.find(record=>record?.id===ref.id);
+    },
     startParallel:(input:Record<string,unknown>)=>parallel.start(input),
     parallelInfo:(ref:RunRef)=>parallel.info(ref),
     parallelConflictText:(ref:RunRef & {reviewKey:string;file:string})=>parallel.conflictText(ref),
@@ -264,6 +327,8 @@ function registerHandlers() {
     toggleAutomation:({id,enabled}:{id:string;enabled:boolean})=>automations.toggle(id,enabled),
     runAutomation:(id:string)=>automations.run(id),
     automationOverview:(query:Record<string,unknown>)=>automations.readOverview(query),
+    saveAutomationOverviewSummary:(filters:{range:string;project:string;category:string})=>
+      saveAutomationOverviewSummary(store,automations,filters,options=>dialog.showSaveDialog(window,options)),
     recheckDelivery:(ids:RunRef)=>engine.recheckDelivery(ids),
     remediateDelivery:(ids:RunRef & {stepId?:string; expectedCheckAt?:number})=>engine.remediateDelivery(ids),
     removeAutomation:(id:string)=>automations.remove(id),
@@ -335,14 +400,25 @@ function registerHandlers() {
       const result=await dialog.showOpenDialog(window,{title:'选择本机项目',defaultPath:engine.project||undefined,properties:['openDirectory']});
       return result.canceled?null:engine.setProject(result.filePaths[0]);
     },
+    switchProject:(project:string)=>engine.setProject(project,{listedOnly:true}),
+    pinProject:(ref:{project:string;pinned:boolean})=>engine.pinProject(ref?.project,ref?.pinned),
+    removeProject:(project:string)=>{
+      const removed=engine.removeProject(project,automations.projectRemovalSettings(project));
+      if (removed) automations.arm();
+      return removed;
+    },
     useSample:()=>engine.setProject(sampleProject()),
     previewInfo:async(threadId?: string,proposalId?: string)=>preview.info(await previewProject(threadId,proposalId)),
     previewOpen:async(threadId?: string,file?: string,proposalId?: string)=>preview.open(await previewProject(threadId,proposalId),file || ''),
-    listModels:(provider: Provider, threadId?: string)=>engine.listModels(provider,threadId),
+    listModels:async(provider: Provider, threadId?: string, project?: string)=>
+      engine.listModels(provider,threadId,false,project===undefined?undefined:await directory(project)),
     connectionModels:(provider: Provider)=>engine.listModels(provider,undefined,true),
     refreshTools:()=>engine.refreshTools(),
     checkConnection:(choice: ModelChoice & {provider:Provider})=>engine.connections.check(choice),
     cancelConnection:(provider:Provider)=>engine.connections.cancel(provider),
+    readCodexRateLimits:(request:{id:string;path:string})=>engine.readCodexRateLimits(request,dataDir),
+    cancelCodexRateLimits:(id:string)=>{if(typeof id==='string') void engine.cancelCodexRateLimits(id);},
+    antigravityQuotaStatus:()=>engine.antigravityQuotaStatus(),
     setBinary:async(provider: Provider)=>{
       if(!adapters.isBuiltin(provider)) throw new Error('要更换外部 CLI 程序，请重新导入适配器清单。');
       const result=await dialog.showOpenDialog(window,{title:'选择 '+(provider==='codex'?'codex.exe':'agy.exe'),properties:['openFile'],filters:[{name:'Windows 程序',extensions:['exe']}]});
@@ -392,10 +468,12 @@ function registerHandlers() {
     transferRunStep:(value:RunRef & {stepId:string;expectedAttempt:number;modelOverride:ModelChoice})=>engine.transferRunStep(value),
     visualSubmit:(value: Record<string,unknown>)=>engine.visualSubmit(value),
     visualAccept:(value: {threadId:string;proposalId:string})=>engine.visualAccept(value),
+    acceptNamedDraft:(value: RunRef & {version:string})=>engine.acceptNamedDraft(value),
     visualDiff:(value: {threadId:string;proposalId:string})=>engine.visualDiff(value),
     visualDiscard:(value: {threadId:string;proposalId:string})=>engine.visualDiscard(value),
     cancel:(value: RunRef)=>engine.cancel(value),
-    retry:(value: RunRef & {stepId: string; expectedAttempt?: number; modelOverride?: ModelChoice; previewNote?: string})=>engine.retry(value)
+    retry:(value: RunRef & {stepId: string; expectedAttempt?: number; modelOverride?: ModelChoice; previewNote?: string;
+      reviewEvidence?: string; verificationId?: string; useProjectConflictFallback?: boolean})=>engine.retry(value)
   };
   for(const [method,handle] of Object.entries(handlers)) {
     ipcMain.handle('deck:'+method,(event,...args)=>{
@@ -413,7 +491,10 @@ async function open() {
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir),observeDraft);
   engine.gitDelivery=new GitDelivery();
   verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:new LocalBrowser(BrowserWindow),dataDir});
+  engine.hasActiveProjectVerification=project=>verification.projectJobs(projectTeamKey(project)).length>0;
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
+  engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
+  engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
   parallel=new ParallelJobs({engine,workspaces:new ParallelWorkspaces(dataDir),commands:verification.commands});
   verification.recover();
   plugins=new Plugins({store,builtinDir:path.join(__dirname,'extensions'),onChange:broadcast});
@@ -421,12 +502,16 @@ async function open() {
   packs=new ExtensionPacks({store,plugins,workflows,onChange:broadcast});
   compatibility=new CliCompatibility({store,adapters,overrides:()=>engine.overrides,
     onChange:()=>broadcastSettings(()=>({compatibility:compatibility.snapshot()}))});
+  engine.readAutomationQuota=(signal:AbortSignal,reservePercent:number,expectedBinary?:string,project?:string)=>
+    engine.readAutomationCodexQuota(project ?? dataDir,signal,reservePercent,expectedBinary);
   automations=new Automations({store,
     dispatch:job=>job.workflow?engine.dispatchWorkflow(job):engine.dispatchAutomation(job),
+    readCodexQuota:engine.readAutomationQuota,
     resolveCommand:ref=>plugins.resolve(ref),resolveWorkflow:(ref,context)=>workflows.resolve(ref,context),
     onChange:()=>broadcastSettings(()=>({automations:automations.snapshot()}))});
   feed=new WorkspaceFeed({engine,globals:()=>({...engine.globals(),...workspaceSettings()}),automations:()=>automations.snapshot()});
   engine.isAutomationPaused=(id:string)=>!automations.rules.some(rule=>rule.id===id && rule.enabled);
+  engine.automationCodexReserve=(id:string)=>automations.rules.find(rule=>rule.id===id)?.codexReservePercent;
   startupPreference=readStartup();
   const background=app.commandLine.hasSwitch('background');
   if(background && !automations.hasScheduled()){app.quit();return;}
@@ -434,7 +519,7 @@ async function open() {
   await engine.recoverDeliveries();
   await parallel.recover();
   await engine.recoverAutomationRuns();
-  if(!engine.project) await engine.setProject(sampleProject());
+  if(!store.settings.has('project')) await engine.setProject(sampleProject(),{remember:false});
   registerHandlers();
   window=new BrowserWindow({
     title:'AgentDeck · 协作工作台',width:1340,height:870,minWidth:775,minHeight:555,
@@ -457,31 +542,63 @@ async function open() {
     if(current.enabled!==startupPreference.enabled){startupPreference=current;broadcastSettings(()=>({startupPreference}));}
   });
   window.on('close',event=>{
-    if(!closing && automations.hasScheduled() && ensureTray()){event.preventDefault();window?.hide();}
+    void engine.cancelCodexRateLimits();
+    if(!closing) {
+      const active=engine.hasActiveWork() || verification.active.size>0 ||
+        parallel.jobs.size>0 || automations.inFlight.size>0;
+      if(active || automations.hasScheduled()) {
+        const canHide=ensureTray();
+        // Keep the window available if active work cannot be moved to the tray.
+        if(active || canHide) {
+          event.preventDefault();
+          if(canHide) window?.hide();
+          return;
+        }
+      }
+    }
   });
   nativeTheme.on('updated',appearanceChanged);
   window.on('closed',()=>{nativeTheme.removeListener('updated',appearanceChanged);window=null;});
-  await Promise.all([engine.refreshTools(),window.loadFile(index)]);
+  // Do not let initial CLI probing delay background automation scheduling or delivery recovery.
+  void engine.refreshTools().catch(error=>{
+    if(!closing) console.error('工具连接检测失败',error?.message || String(error));
+  });
+  await window.loadFile(index);
+  if(closing) return;
   automations.start();
+  void engine.recoverAutomationDeliveryRecords();
   powerMonitor.on('resume',wakeScheduler);
   broadcast();
 }
 
 function wakeScheduler() {if(!closing) automations?.tick().catch(error=>console.error('自动化恢复失败',error.message));}
 
-if(app.requestSingleInstanceLock()) {
-  app.on('second-instance',(_event,argv)=>{if(!argv.includes('--background')) showWorkbench();});
+const singleInstanceData=buildSingleInstanceData({version:packageVersion,background:app.commandLine.hasSwitch('background')});
+if(singleInstanceData?app.requestSingleInstanceLock(singleInstanceData):app.requestSingleInstanceLock()) {
+  app.on('second-instance',(_event,argv,_workingDirectory,additionalData)=>{
+    const launch=resolveSecondInstanceLaunch({argv,additionalData,currentVersion:packageVersion});
+    if(!launch.show) return;
+    if(launch.mismatch) {
+      launchNotice={id:randomUUID(),...launch.mismatch,at:Date.now()};
+      broadcastSettings(()=>({launchNotice}));
+    }
+    showWorkbench();
+  });
   app.whenReady().then(open).catch(error=>{
     dialog.showErrorBox('AgentDeck 启动失败',error.message);app.quit();
   });
   app.on('window-all-closed',()=>app.quit());
   app.on('before-quit',event=>{
     if(closing || !engine) return;
-    event.preventDefault();closing=true;
+    event.preventDefault();closing=true;engine.beginClose();
     powerMonitor.removeListener('resume',wakeScheduler);
     tray?.destroy();tray=null;
     for(const child of loginChildren.values()) child.kill();
-    Promise.resolve(automations?.stop()).finally(()=>Promise.allSettled([engine.stop(),preview.close(),parallel?.close(),verification?.close(),compatibility?.close(),historySearch?.close()])).finally(()=>{store?.close();app.quit();}).catch(error=>console.error('工作台关闭失败',error.message));
+    Promise.resolve(automations?.stop()).finally(()=>Promise.allSettled([
+      // Keep the engine available until interrupted verification receipts are saved.
+      Promise.resolve(verification?.close()).finally(()=>engine.stop()),
+      preview.close(),parallel?.close(),compatibility?.close(),historySearch?.close(),
+    ])).finally(()=>{store?.close();app.quit();}).catch(error=>console.error('工作台关闭失败',error.message));
   });
 } else app.quit();
 

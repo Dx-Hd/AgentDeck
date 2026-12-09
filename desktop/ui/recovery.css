@@ -29,6 +29,7 @@
 .overview-categories button:hover { background: var(--hover); }
 .overview-categories [aria-pressed=true] { color: var(--text); border-color: var(--border); background: var(--selected); }
 .overview-categories button > span { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.overview-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 11px; font-size: 12px; }
 .overview-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
 .overview-dot.attention { background: var(--danger); }
 .overview-dot.running { background: var(--accent); }
@@ -38,13 +39,18 @@
 .overview-main { min-width: 0; flex: 1; }
 .overview-entry-head, .overview-meta { flex-wrap: wrap; gap: 3px 11px; }
 .overview-entry-head > strong { overflow-wrap: anywhere; color: var(--text); font-size: 13px; font-weight: 600; }
-.overview-state { gap: 5px; color: var(--text-secondary); font-size: 11px; }
+.overview-state { min-width: 0; gap: 5px; color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .overview-meta { margin-top: 3px; color: var(--text-muted); font-size: 11px; }
 .overview-meta > span { gap: 4px; overflow-wrap: anywhere; }
 .overview-links { flex: none; display: flex; gap: 5px 10px; flex-wrap: wrap; justify-content: flex-end; }
 .overview-links .automation-link:disabled { color: var(--text-muted); }
 .overview-error { color: var(--danger); font-size: 12px; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.original-review-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+.delivery-record-status .automation-link { display: inline-flex; }
+.delivery-record-status .delivery-record-open-error { color: var(--danger); }
 .overview-empty { margin-top: 15px; padding-block: 14px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 13px; }
+.overview-empty > [role=status] { margin: 0; }
+.overview-empty > [role=status] + button { margin-top: 8px; }
 .overview-more { margin-top: 12px; }
 .overview-pages { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 9px; margin-top: 13px; }
 .overview-pages > span { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }

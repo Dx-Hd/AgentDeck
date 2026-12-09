@@ -4,18 +4,43 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
-const { openRpc, abortError, deferred } = require('./rpc.cjs');
+const { openRpc, deferred, LocalReplyTimeout, LocalSessionResumeTimeout } = require('./rpc.cjs');
+const { antigravityEmpty, AntigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
-const { catalogue, selectModel, stateOf } = require('./acp-models.cjs');
+const { catalogue, selectModel, stateOf, confirmedStateOf } = require('./acp-models.cjs');
+const fileCommit = require('./antigravity-file-commit.cjs');
 const { version } = require('../../package.json');
+
+function antigravityQuotaFailure(text) {
+  if(typeof text!=='string') return '';
+  const trimmed=text.trim();
+  const quotaMatch=/^⚠[\uFE0E\uFE0F]?\s*Third-party quota reached\.\s*Please switch to Gemini models or upgrade your subscription to increase your limits\.(?:\s*Resets in\s+(\d+[wdhms](?:\s*\d+[wdhms]){0,4})\.?)?$/iu.exec(trimmed);
+  if(quotaMatch) {
+    const reset=quotaMatch[1]?.replace(/\s+/g,'');
+    return reset
+      ? `Antigravity 第三方模型额度已达上限（Third-party quota reached）。请切换至 Gemini 模型或升级订阅以提高额度，预计 ${reset} 后恢复。`
+      : 'Antigravity 第三方模型额度已达上限（Third-party quota reached）。请切换至 Gemini 模型或升级订阅以提高额度。';
+  }
+  const individualQuota=/^⚠[\uFE0E\uFE0F]?\s*Individual quota reached\.\s*Please upgrade your subscription to increase your limits\.(?:\s*Resets in\s+(\d+[wdhms](?:\s*\d+[wdhms]){0,4})\.?)?$/iu.exec(trimmed);
+  if(individualQuota) {
+    const reset=individualQuota[1]?.replace(/\s+/g,'');
+    return reset
+      ? `Antigravity 个人额度已达上限（Individual quota reached），服务预计 ${reset} 后恢复。`
+      : 'Antigravity 个人额度已达上限（Individual quota reached）。';
+  }
+  return '';
+}
 
 // Some ACP end_turn replies contain only the CLI's service warning, with no model output.
 function antigravityFailure(text) {
   if(typeof text!=='string') return '';
-  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(text.trim())) {
+  const trimmed=text.trim();
+  if(/^⚠[\uFE0E\uFE0F]?\s*Verification Required[.!]?$/iu.test(trimmed)) {
     return 'Antigravity 要求完成账号验证（Verification Required）。';
   }
-  const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(text.trim());
+  const quota=antigravityQuotaFailure(trimmed);
+  if(quota) return quota;
+  const match=/^⚠\uFE0F?\s*([A-Z][A-Z0-9_]{2,48})\s*\(code\s+([45]\d\d)\)\s*:\s*([^\r\n]{1,1400})$/u.exec(trimmed);
   if(!match) return '';
   const message=/user location is not supported/i.test(match[3])?'服务端拒绝了本次请求的地区资格。':match[3];
   return 'Antigravity 服务返回 '+match[2]+'（'+match[1]+'）。'+message;
@@ -43,13 +68,28 @@ async function installProfile(writable) {
   return name;
 }
 
+function fileAccessDenied(message) {
+  return Object.assign(new Error(message), { code: 'EACCES' });
+}
+
+class WorkspacePathDenied extends Error {
+  code = 'EACCES';
+}
+
+function resolveRequestedFile(root, filename) {
+  // Antigravity can report the pathname of a Windows file URL alongside a
+  // native or project-relative path. Keep the ordinary file checks below.
+  const local = process.platform === 'win32' && /^\/[a-z]:\//i.test(filename) ? filename.slice(1) : filename;
+  return path.resolve(root, local);
+}
+
 async function safeFile(root, filename, writing) {
   if (typeof filename !== 'string' || !filename || /[\0\r\n]/.test(filename)) throw new Error('文件请求缺少有效路径。');
-  const resolved = path.resolve(root, filename);
+  const resolved = resolveRequestedFile(root, filename);
   const relative = path.relative(root, resolved);
-  if (!relative || !within(root, resolved)) throw new Error('文件位于项目目录以外。');
+  if (!relative || !within(root, resolved)) throw new WorkspacePathDenied('文件位于项目目录以外。');
   if (process.platform === 'win32' && (relative.includes(':') || relative.split(/[\\/]/).some(part => /[. ]$|^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))) {
-    throw new Error('文件不是常规 Windows 路径。');
+    throw new WorkspacePathDenied('文件不是常规 Windows 路径。');
   }
   // Check every existing component. Neither a junction outside the project nor
   // a dangling symlink may be used to redirect a later write.
@@ -59,17 +99,27 @@ async function safeFile(root, filename, writing) {
     let stat;
     try { stat = await fs.lstat(current); }
     catch (error) { if (error.code === 'ENOENT' && writing) break; throw error; }
-    if (stat.isSymbolicLink() || !within(root, await fs.realpath(current))) throw new Error('项目中的链接不能用于此文件请求。');
+    if (stat.isSymbolicLink() || !within(root, await fs.realpath(current))) throw new WorkspacePathDenied('项目中的链接不能用于此文件请求。');
   }
   return resolved;
+}
+
+async function fileVersionKey(file) {
+  if (process.platform !== 'win32') return file;
+  try {
+    return await fs.realpath(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return file;
+    throw error;
+  }
 }
 
 const WRITE_KINDS = new Set(['edit', 'move', 'delete']);
 function toolPaths(call = {}) {
   const paths = new Set();
   const add = value => { if (typeof value === 'string' && value) paths.add(value); };
-  for (const item of call.locations || []) add(item.path);
-  for (const item of call.content || []) if (item.type === 'diff') add(item.path);
+  for (const item of Array.isArray(call.locations) ? call.locations : []) add(item?.path);
+  for (const item of Array.isArray(call.content) ? call.content : []) if (item?.type === 'diff') add(item.path);
   for (const [key, value] of Object.entries(call.rawInput || {})) {
     if (/^(?:path|file|filename|targetfile|filepath|source|destination|sourceFilePath|destinationFilePath|oldPath|newPath)$/i.test(key)) add(value);
   }
@@ -111,10 +161,105 @@ function resumeMethod(capabilities, replay) {
   throw new Error('此 Antigravity CLI 不支持恢复会话。');
 }
 
+function setModeTarget(writable) {
+  return writable ? 'default' : 'plan';
+}
+
 async function setRoleMode(rpc, session, sessionId, writable) {
-  const wanted = writable ? 'default' : 'plan';
+  const wanted = setModeTarget(writable);
   if (!session.modes?.availableModes?.some(mode => mode.id === wanted)) throw new Error('Antigravity 未提供职位需要的权限模式。');
   if (session.modes.currentModeId !== wanted) await rpc.request('session/set_mode', { sessionId, modeId: wanted });
+}
+
+// ACP configOptions in session responses, set_config_option responses, and
+// config_option_update notifications are full snapshots; omitted fields are
+// not clears, while explicit arrays (including []) replace prior state.
+function createConfigObserver(expectedSessionId) {
+  let seqCounter = 0;
+  let activeSessionId = '';
+  let sessionResponseSeq = 0;
+  let latestSeq = 0;
+  let latestConfigOptions;
+  let hasConfig = false;
+  let latestFromNotification = false;
+  const early = new Map();
+
+  function observeNotification(sessionId, update) {
+    if (typeof sessionId !== 'string' || !sessionId) return false;
+    if (update?.sessionUpdate !== 'config_option_update' || !Array.isArray(update.configOptions)) return false;
+    const seq = ++seqCounter;
+    if (!activeSessionId) {
+      if ((!expectedSessionId || sessionId === expectedSessionId) && (early.has(sessionId) || early.size < 8)) {
+        early.set(sessionId, { seq, configOptions: update.configOptions });
+      }
+      return false;
+    }
+    if (sessionId !== activeSessionId) return false;
+    latestSeq = seq;
+    latestConfigOptions = update.configOptions;
+    hasConfig = true;
+    latestFromNotification = true;
+    return true;
+  }
+
+  function beginSessionRequest() {
+    return ++seqCounter;
+  }
+
+  function acceptSessionResponse(sessionId, responseConfigOptions, responseSeq) {
+    activeSessionId = sessionId;
+    const effectiveResponseSeq = responseSeq || ++seqCounter;
+    sessionResponseSeq = effectiveResponseSeq;
+    const earlyEntry = early.get(sessionId);
+    early.clear();
+    const hasResponseConfig = Array.isArray(responseConfigOptions);
+    if (earlyEntry && (!hasResponseConfig || earlyEntry.seq > effectiveResponseSeq)) {
+      latestSeq = earlyEntry.seq;
+      latestConfigOptions = earlyEntry.configOptions;
+      hasConfig = true;
+      latestFromNotification = true;
+      return { source: 'notification', configOptions: latestConfigOptions };
+    }
+    if (hasResponseConfig) {
+      latestSeq = effectiveResponseSeq;
+      latestConfigOptions = responseConfigOptions;
+      hasConfig = true;
+      latestFromNotification = false;
+      return { source: 'response', configOptions: latestConfigOptions };
+    }
+    return { source: 'none', configOptions: undefined };
+  }
+
+  function nextResponseToken() {
+    const responseSeq = ++seqCounter;
+    return configOptions => {
+      if (responseSeq < latestSeq) return false;
+      latestSeq = responseSeq;
+      if (Array.isArray(configOptions)) {
+        latestConfigOptions = configOptions;
+        hasConfig = true;
+        latestFromNotification = false;
+      }
+      return true;
+    };
+  }
+
+  function applyToSession(session) {
+    if (!hasConfig) return session;
+    const next = { ...session, configOptions: latestConfigOptions };
+    if (latestFromNotification && latestSeq > sessionResponseSeq && next.models) delete next.models;
+    return next;
+  }
+
+  return {
+    observeNotification,
+    beginSessionRequest,
+    acceptSessionResponse,
+    nextResponseToken,
+    applyToSession,
+    get latestSeq() { return latestSeq; },
+    get hasConfig() { return hasConfig; },
+  };
 }
 
 function metadataObserver() {
@@ -142,6 +287,7 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
   const profile = await installProfile(writable);
   const params = { cwd: project, mcpServers: [], sessionId };
   let observer = metadataObserver(), commandActive = false, commandMessage = '';
+  const configObserver = compact ? createConfigObserver(sessionId) : null;
   const rpc = openAntigravity(binary, project, profile, signal, {
     onRequest(method) {
       if (method === 'session/request_permission') return { outcome: { outcome: 'cancelled' } };
@@ -150,6 +296,7 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
       if (method !== 'session/update' || message.sessionId !== sessionId) return;
       const update = message.update;
       observer.observe(update);
+      configObserver?.observeNotification(message.sessionId, update);
       if (commandActive && update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         commandMessage = (commandMessage + update.content.text).slice(0, 3000);
       }
@@ -159,7 +306,10 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
   try {
     const hello = await initializeAntigravity(rpc, false);
     const method = resumeMethod(hello.agentCapabilities, !compact);
-    const session = await rpc.request(method, params);
+    let sessionResponseSeq = 0;
+    let session = await rpc.request(method, params, undefined, undefined, compact ? () => {
+      sessionResponseSeq = configObserver.beginSessionRequest();
+    } : undefined);
     if (session.sessionId && session.sessionId !== sessionId) throw new Error('Antigravity 返回了另一条会话。');
     if (!compact) {
       const observations = method === 'session/load' ? [observer.commands, observer.usage] : [observer.commands];
@@ -167,8 +317,11 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
       return observer.values;
     }
 
+    configObserver.acceptSessionResponse(sessionId, session.configOptions, sessionResponseSeq);
+    session = configObserver.applyToSession({ ...session, sessionId });
     await setRoleMode(rpc, session, sessionId, writable);
-    await selectModel(rpc, { ...session, sessionId }, role.model, role.effort);
+    session = configObserver.applyToSession(session);
+    await selectModel(rpc, session, role.model, role.effort);
     await waitForMetadata(observer.commands, rpc);
     if (observer.values.canCompact !== true) {
       if (observer.values.canCompact === false) onUpdate?.({ canCompact: false });
@@ -202,13 +355,24 @@ function compactAntigravity(options) { return existingContext(options, true); }
 
 async function listAntigravityModels({ binary, project, signal }) {
   const profile = await installProfile(false);
-  const rpc = openAntigravity(binary, project, profile, signal);
+  const configObserver = createConfigObserver();
+  const rpc = openAntigravity(binary, project, profile, signal, {
+    onNotify(method, params) {
+      if (method !== 'session/update' || !params.sessionId) return;
+      configObserver.observeNotification(params.sessionId, params.update || {});
+    },
+  });
   let session, canClose = false;
   try {
     const hello = await initializeAntigravity(rpc, false);
     canClose = Boolean(hello.agentCapabilities?.sessionCapabilities?.close);
-    session = await rpc.request('session/new', { cwd: project, mcpServers: [] });
+    let sessionResponseSeq = 0;
+    session = await rpc.request('session/new', { cwd: project, mcpServers: [] }, undefined, undefined, () => {
+      sessionResponseSeq = configObserver.beginSessionRequest();
+    });
     if (!session.sessionId) throw new Error('Antigravity 未建立模型列表查询会话。');
+    configObserver.acceptSessionResponse(session.sessionId, session.configOptions, sessionResponseSeq);
+    session = configObserver.applyToSession(session);
     return await catalogue(rpc, session);
   } finally {
     if (canClose && session?.sessionId && !signal?.aborted) await rpc.request('session/close', { sessionId: session.sessionId }, 1500).catch(() => {});
@@ -216,60 +380,216 @@ async function listAntigravityModels({ binary, project, signal }) {
   }
 }
 
-async function runAntigravity({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle }) {
+async function runAntigravity({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, beforePrompt, persistFileReceipts }) {
   const writable = role.access === 'write';
   const profile = await installProfile(writable);
-  const files = new Set();
   const calls = new Map();
+  const anonymousCalls = new Map();
+  const fileVersions = new Map();
+  const writeReceipts = new Map();
   const context = {}, earlyContext = new Map();
-  let activeSession, model, effort, streaming = false, text = '';
+  const configObserver = createConfigObserver(sessionId);
+  let activeSession, model, effort, confirmedModel = '', confirmedEffort = '', promptStarted = false, streaming = false, text = '';
+  let deniedDuringPrompt = false, suppressReplyTimeoutRecovery = false, commitWriteConflict = false;
+  const denialReasons = new Set();
+
+  function observeDenial(duringPrompt, reason) {
+    if (!duringPrompt || !streaming) return;
+    deniedDuringPrompt = true;
+    if (reason) denialReasons.add(reason);
+  }
+
+  function recordDenial(duringPrompt, reason) {
+    suppressReplyTimeoutRecovery = true;
+    observeDenial(duringPrompt, reason);
+  }
+
+  function observeToolCall(call, notified) {
+    const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : '';
+    const kind = WRITE_KINDS.has(call.kind) ? call.kind : '';
+    const hasDiff = Array.isArray(call.content) && call.content.some(item => item?.type === 'diff');
+    const paths = toolPaths(call);
+    for (const [key, value] of Object.entries(call.rawInput || {})) {
+      if (/^(?:sourcePath|destinationPath|targetPath|from|to)$/i.test(key) && typeof value === 'string' && value) paths.push(value);
+    }
+    if (!id && (!notified || (!call.kind && !paths.length && !hasDiff))) return;
+    const records = id ? calls : anonymousCalls;
+    const key = id || JSON.stringify([call.kind, hasDiff, paths]);
+    let record = records.get(key);
+    if (!record) records.set(key, record = { toolCallId: id, kinds: new Set(), paths: new Set() });
+    record.notified ||= notified;
+    record.hasDiff ||= hasDiff;
+    record.kindKnown ||= typeof call.kind === 'string' && Boolean(call.kind) && call.kind !== 'other';
+    if (kind) record.kinds.add(kind);
+    for (const filename of paths) {
+      const absolute = resolveRequestedFile(project, filename);
+      const relative = path.relative(project, absolute).split(path.sep).join('/');
+      record.paths.add(relative && within(project, absolute) ? relative : filename);
+    }
+  }
+
+  function fileReceipt() {
+    // fs/write_text_file carries no toolCallId. Even a matching path cannot
+    // tell us whether the agent performed another edit through its native tools.
+    const reportedCalls = [...calls.values(), ...anonymousCalls.values()]
+      .filter(call => call.notified && (call.kinds.size || call.hasDiff || (!call.kindKnown && call.paths.size)))
+      .map(({ toolCallId, kinds, paths }) => ({ toolCallId, kinds: [...kinds], paths: [...paths] }));
+    const unverifiedFileChanges = [
+      ...uniqueWriteReceipts(),
+      ...reportedCalls,
+    ];
+    return { files: [], ...(unverifiedFileChanges.length ? { unverifiedFileChanges } : {}) };
+  }
+
+  function uniqueWriteReceipts() {
+    return [...new Map([...writeReceipts.values()].map(receipt => [JSON.stringify(receipt), receipt])).values()];
+  }
+
+  function recordWrite(file, outcome, operation) {
+    const filename = path.relative(project, file).split(path.sep).join('/');
+    if (outcome) {
+      const receipt = { ...outcome, paths: [filename] };
+      writeReceipts.set(operation || JSON.stringify(receipt), receipt);
+    } else writeReceipts.delete(operation);
+    if (!persistFileReceipts) return undefined;
+    try { return persistFileReceipts(uniqueWriteReceipts()) === true; }
+    catch { return false; }
+  }
 
   async function onRequest(method, params) {
     if (params.sessionId !== activeSession || !activeSession) throw new Error('当前会话无权执行这项操作。');
+    const duringPrompt = streaming;
     if (method === 'session/request_permission') {
       const call = params.toolCall || {};
+      if (duringPrompt) observeToolCall(call, false);
       const options = params.options || [];
       const targets = toolPaths(call);
       const writing = WRITE_KINDS.has(call.kind);
-      let permitted = streaming && targets.length > 0 && (call.kind === 'read' || call.kind === 'search' || (writable && writing));
+      const supported = call.kind === 'read' || call.kind === 'search' || writing;
+      const approved = new Map();
+      let denialDetail, reason;
+      if (writing && !writable) reason = 'read-only-write';
+      else if (!supported && typeof call.kind === 'string' && call.kind && call.kind !== 'other') reason = 'unsupported-tool';
+      let permitted = streaming && targets.length > 0 && supported && (!writing || writable);
       if (permitted) {
-        try { await Promise.all(targets.map(file => safeFile(project, file, writing))); }
-        catch { permitted = false; }
+        try {
+          for (const target of targets) {
+            const file = await safeFile(project, target, writing);
+            if (call.kind !== 'edit') continue;
+            const { bytes, ...version } = await fileCommit.inspect(file);
+            const key = await fileVersionKey(file);
+            const observed = fileVersions.get(key);
+            if (observed && !fileCommit.sameVersion(observed, version)) {
+              const conflictReason = fileCommit.versionDifference(observed, version);
+              recordWrite(file, {
+                status: 'conflict',
+                conflictStage: 'permission-check',
+                ...(conflictReason ? { conflictReason } : {}),
+              });
+              throw fileCommit.conflict(conflictReason);
+            }
+            approved.set(key, version);
+          }
+          permitted = streaming && !signal?.aborted;
+        }
+        catch (error) {
+          permitted = false;
+          if (error.code === 'ACP_WRITE_CONFLICT') {
+            denialDetail = error.message;
+            reason = 'write-conflict';
+          } else if (error instanceof WorkspacePathDenied) reason = 'workspace-path';
+        }
       }
       const option = options.find(choice => choice.kind === (permitted ? 'allow_once' : 'reject_once'));
-      if (!permitted || !option) onUpdate({ detail: '已按职位权限拒绝 Antigravity 的工具请求。' });
+      if (permitted && option) {
+        for (const [key, version] of approved) if (!fileVersions.has(key)) fileVersions.set(key, version);
+      }
+      if (!permitted || !option) {
+        recordDenial(duringPrompt, permitted ? 'missing-allow-once' : reason);
+        onUpdate({ detail: denialDetail || '已按职位权限拒绝 Antigravity 的工具请求。' });
+      }
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
     }
     if (method === 'fs/read_text_file') {
-      const file = await safeFile(project, params.path, false);
-      const stat = await fs.stat(file);
-      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error('仅支持读取项目内小于 4 MiB 的文本文件。');
-      const content = await fs.readFile(file, 'utf8');
-      if (content.includes('\0')) throw new Error('无法把二进制文件作为文本读取。');
-      if (!params.line && !params.limit) return { content };
-      const start = Math.max(0, (params.line || 1) - 1);
-      return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
+      try {
+        const file = await safeFile(project, params.path, false);
+        const { bytes, ...version } = await fileCommit.inspect(file, { requireFile: true });
+        const content = bytes.toString('utf8');
+        if (content.includes('\0')) throw new Error('无法把二进制文件作为文本读取。');
+        if (writable && duringPrompt && streaming) fileVersions.set(await fileVersionKey(file), version);
+        if (!params.line && !params.limit) return { content };
+        const start = Math.max(0, (params.line || 1) - 1);
+        return { content: content.split('\n').slice(start, params.limit ? start + params.limit : undefined).join('\n') };
+      } catch (error) {
+        if (duringPrompt && (error.code === 'EACCES' || error.code === 'EPERM')) {
+          recordDenial(duringPrompt, error instanceof WorkspacePathDenied ? 'workspace-path' : undefined);
+        }
+        throw error;
+      }
     }
     if (method === 'fs/write_text_file') {
-      if (!writable || !streaming) throw new Error('这个职位无权写入文件。');
+      if (!writable || !streaming) {
+        recordDenial(duringPrompt, writable ? undefined : 'read-only-write');
+        throw new Error('这个职位无权写入文件。');
+      }
       if (typeof params.content !== 'string') throw new Error('无效的文件内容。');
-      const file = await safeFile(project, params.path, true);
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const priorMode = await fs.stat(file).then(s => s.mode, e => { if (e.code !== 'ENOENT') throw e; return 0o644; });
-      // Replace our own temporary file so an existing hard link cannot redirect
-      // writes to a file outside the workspace.
-      const tmp = path.join(path.dirname(file), `.agentdeck-${randomUUID()}.tmp`);
       try {
-        await fs.writeFile(tmp, params.content, { flag: 'wx', mode: priorMode });
-        await safeFile(project, file, true);
-        if (signal?.aborted || !streaming) throw abortError();
-        await fs.rename(tmp, file);
-      } finally { await fs.rm(tmp, { force: true }); }
-      files.add(path.relative(project, file).split(path.sep).join('/'));
-      onUpdate({ files: [...files] });
+        const file = await safeFile(project, params.path, true);
+        const key = await fileVersionKey(file);
+        const operation = Symbol();
+        let recorded = false;
+        try {
+          const expected = fileVersions.get(key);
+          if (!expected) throw fileAccessDenied('写入前需要读取目标文件或获准编辑该路径。');
+          await fileCommit.commit(file, expected, Buffer.from(params.content), () => Boolean(signal?.aborted || !streaming), outcome => {
+            recorded = Boolean(outcome);
+            return recordWrite(file, outcome, operation);
+          });
+          // A subsequent edit needs an updated read or permission. An
+          // unlocked post-commit read here could adopt somebody else's save.
+          if (fileVersions.get(key) === expected) fileVersions.delete(key);
+        } catch (error) {
+          if (!recorded && error.code === 'ACP_WRITE_CONFLICT') {
+            const conflictReason = typeof error.conflictReason === 'string' && error.conflictReason ? error.conflictReason : '';
+            recordWrite(file, {
+              status: 'conflict',
+              conflictStage: 'commit-write',
+              ...(conflictReason ? { conflictReason } : {}),
+            });
+          } else if (!recorded && error.code === 'EBUSY') {
+            recordWrite(file, { status: 'conflict' });
+          }
+          throw error;
+        }
+      } catch (error) {
+        if (duringPrompt && streaming && error.code === 'ACP_WRITE_CONFLICT') {
+          commitWriteConflict = true;
+        } else if (error.code === 'EACCES' || error.code === 'EPERM') {
+          observeDenial(duringPrompt, error instanceof WorkspacePathDenied ? 'workspace-path' : undefined);
+        }
+        throw error;
+      }
       return {};
     }
     return undefined;
+  }
+
+  function applySnapshotState(snapshot, emitUpdate) {
+    const actual = stateOf(snapshot);
+    const confirmed = confirmedStateOf(snapshot);
+    confirmedModel = confirmed.model;
+    confirmedEffort = confirmed.effort;
+    const updatePatch = {
+      confirmedModel: confirmedModel || null,
+      confirmedEffort: confirmedEffort || null,
+    };
+    if (actual.model) {
+      model = actual.model;
+      effort = actual.effort;
+      updatePatch.model = model;
+      updatePatch.effort = effort;
+    }
+    if (emitUpdate) onUpdate(updatePatch);
   }
 
   function onNotify(method, params) {
@@ -282,6 +602,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       if (patch && (!sessionId || params.sessionId === sessionId) && (earlyContext.has(params.sessionId) || earlyContext.size < 8)) {
         earlyContext.set(params.sessionId, Object.assign(earlyContext.get(params.sessionId) || {}, patch));
       }
+      configObserver.observeNotification(params.sessionId, update);
       return;
     }
     if (params.sessionId !== activeSession) return;
@@ -289,28 +610,18 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
       Object.assign(context, patch);
       if (streaming) onUpdate(patch);
     }
+    if ((!promptStarted || streaming) && configObserver.observeNotification(params.sessionId, update)) {
+      applySnapshotState(update, streaming);
+      return;
+    }
+    const toolUpdate = update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update';
+    if (promptStarted && toolUpdate) observeToolCall(update, true);
     if (!streaming) return;
-    if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
-      const actual = stateOf(update);
-      if (actual.model) {
-        model = actual.model;
-        effort = actual.effort;
-        onUpdate({ model, effort });
-      }
-    } else if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+    if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
       text += update.content.text || '';
       onUpdate({ text });
-    } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-      const call = { ...calls.get(update.toolCallId), ...update };
-      calls.set(update.toolCallId, call);
-      if (update.sessionUpdate === 'tool_call') onUpdate({ detail: `Antigravity 正在使用${call.kind === 'read' || call.kind === 'search' ? '项目读取工具' : '工具'}。` });
-      if (writable && call.status === 'completed' && WRITE_KINDS.has(call.kind)) {
-        for (const filename of toolPaths(call)) {
-          const absolute = path.resolve(project, filename);
-          if (within(project, absolute)) files.add(path.relative(project, absolute).split(path.sep).join('/'));
-        }
-        if (files.size) onUpdate({ files: [...files] });
-      }
+    } else if (update.sessionUpdate === 'tool_call') {
+      onUpdate({ detail: `Antigravity 正在使用${update.kind === 'read' || update.kind === 'search' ? '项目读取工具' : '工具'}。` });
     }
   }
 
@@ -318,36 +629,82 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     onRequest, onNotify, onLifecycle,
     onCancel(client) { if (activeSession) client.notify('session/cancel', { sessionId: activeSession }); },
   });
+  let response, promptError;
   try {
     const hello = await initializeAntigravity(rpc, true);
     const sessionParams = { cwd: project, mcpServers: [] };
-    let session;
-    if (!sessionId) session = await rpc.request('session/new', sessionParams);
-    else {
+    let session, sessionResponseSeq = 0;
+    if (!sessionId) {
+      session = await rpc.request('session/new', sessionParams, undefined, undefined, () => {
+        sessionResponseSeq = configObserver.beginSessionRequest();
+      });
+    } else {
       const method = resumeMethod(hello.agentCapabilities, false);
-      session = await rpc.request(method, { ...sessionParams, sessionId });
+      session = await rpc.request(method, { ...sessionParams, sessionId }, undefined,
+        message => !signal?.aborted && !text.trim() ? new LocalSessionResumeTimeout(message) : undefined,
+        () => { sessionResponseSeq = configObserver.beginSessionRequest(); });
     }
     activeSession = session.sessionId || sessionId;
     if (!activeSession || (sessionId && activeSession !== sessionId)) throw new Error('Antigravity 未返回所请求的会话。');
     Object.assign(context, earlyContext.get(activeSession));
     earlyContext.clear();
-    await setRoleMode(rpc, session, activeSession, writable);
-
-    session = await selectModel(rpc, { ...session, sessionId: activeSession }, role.model, role.effort);
+    configObserver.acceptSessionResponse(activeSession, session.configOptions, sessionResponseSeq);
+    session = configObserver.applyToSession({ ...session, sessionId: activeSession });
     ({ model, effort } = stateOf(session));
-    onUpdate({ sessionId: activeSession, model, effort, detail: 'Antigravity 已连接。', ...context });
-    streaming = true;
+    ({ model: confirmedModel, effort: confirmedEffort } = confirmedStateOf(session));
+    await setRoleMode(rpc, session, activeSession, writable);
+    session = configObserver.applyToSession(session);
+
+    const seqBeforeSelect = configObserver.latestSeq;
+    session = await selectModel(rpc, session, role.model, role.effort, () => {
+      // A notification in the same stdout chunk can arrive before the response's await resumes.
+      const applyToken = configObserver.nextResponseToken();
+      return updated => {
+        if (!applyToken(updated.configOptions)) return;
+        ({ model, effort } = stateOf(updated));
+        ({ model: confirmedModel, effort: confirmedEffort } = confirmedStateOf({ configOptions: updated.configOptions }));
+      };
+    });
+    if (configObserver.latestSeq === seqBeforeSelect) {
+      ({ model, effort } = stateOf(session));
+      ({ model: confirmedModel, effort: confirmedEffort } = confirmedStateOf(session));
+    }
+    onUpdate({ sessionId: activeSession, model, effort, confirmedModel: confirmedModel || null,
+      confirmedEffort: confirmedEffort || null, detail: 'Antigravity 已连接。', ...context });
+    beforePrompt?.({sessionId:activeSession,model,effort});
+    signal?.throwIfAborted();
+    promptStarted = streaming = true;
     const requestText = schema ? `${prompt}\n\n请只返回符合以下 JSON Schema 的 JSON 对象。\n${JSON.stringify(schema)}` : prompt;
-    const result = await rpc.request('session/prompt', { sessionId: activeSession, prompt: [{ type: 'text', text: requestText }] }, 30 * 60_000);
+    // The ready session is established above. ACP sends no separate prompt
+    // acknowledgment, so require a successful local write of this request.
+    const result = await rpc.request('session/prompt', { sessionId: activeSession, prompt: [{ type: 'text', text: requestText }] }, 30 * 60_000,
+      (message, written) => written && !signal?.aborted && !text.trim()
+        ? new LocalReplyTimeout(message) : undefined, () => { streaming = false; });
     if (result.stopReason !== 'end_turn') throw new Error(`Antigravity 提前结束，结束原因为 ${result.stopReason || '未知'}。`);
-    if (!text.trim()) throw new Error('Antigravity 已结束，但未返回文本答复。');
+    if (!text.trim()) {
+      if (deniedDuringPrompt || commitWriteConflict) {
+        const reasons = [...denialReasons];
+        if (commitWriteConflict) reasons.push('write-conflict');
+        throw new AntigravityEmptyAfterDenial(activeSession,model,effort,reasons);
+      }
+      throw new Error(antigravityEmpty);
+    }
     const failure=antigravityFailure(text);
-    if(failure) throw Object.assign(new Error(failure),{providerOutput:text});
-    return { text, sessionId: activeSession, model, effort, files: [...files], ...context };
+    if(failure) throw Object.assign(new Error(failure),{providerOutput:text,observedPermissionDenial:deniedDuringPrompt});
+    response = { text, sessionId: activeSession, model, effort,
+      confirmedModel: confirmedModel || null, confirmedEffort: confirmedEffort || null, ...context };
+  } catch (error) {
+    promptError = error;
   } finally {
     streaming = false;
-    await rpc.close();
+    try { await rpc.close(); } catch (error) { promptError ||= error; }
   }
+  const receipt = fileReceipt();
+  if (!promptError) return { ...response, ...receipt };
+  // The existing reply-timeout policy includes setup denials. A pending read
+  // can also be denied while close drains RPC handlers.
+  if (promptError instanceof LocalReplyTimeout && suppressReplyTimeoutRecovery) promptError = new Error(promptError.message);
+  throw Object.assign(promptError, receipt);
 }
 
-module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, readAntigravityContext, compactAntigravity };
+module.exports = { runAntigravity, listAntigravityModels, antigravityFailure, antigravityQuotaFailure, readAntigravityContext, compactAntigravity };

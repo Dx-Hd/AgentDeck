@@ -9,13 +9,14 @@ const {createHash}=require('node:crypto');
 const {DatabaseSync}=require('node:sqlite');
 const {Store}=require('../core/store.cjs');
 const {HistorySearchIndex}=require('../core/history-search-index.cjs');
+const {replyTimeoutReason}=require('../core/summary-recovery-view.cjs');
 
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const thread=(id,body={})=>({id,title:'历史 '+id,project:'D:\\项目\\甲',updatedAt:42,runs:[],...body});
 function fixture(t) {
   const temp=fs.realpathSync(os.tmpdir()),dir=fs.mkdtempSync(path.join(temp,'ad-index-'));
   const database=path.join(dir,'history.sqlite');
-  const context={database,cacheFile:database+'.history-search-v1.sqlite',store:new Store(database),
+  const context={database,cacheFile:database+'.history-search-v2.sqlite',store:new Store(database),
     open(){this.index?.close();return this.index=new HistorySearchIndex({database});}};
   t.after(()=>{
     context.index?.close();context.store.close();
@@ -169,5 +170,485 @@ for(const type of ['sqlite','plain','empty']) test('occupied cache filename rema
     assert.deepEqual(read.prepare('SELECT name FROM sqlite_schema').all().map(x=>x.name),['unrelated']);
     assert.equal(read.prepare('SELECT value FROM unrelated').get().value,'important');
     read.close();
+  }
+});
+
+test('indexes visible summarySessionRecovery errors on step and attemptHistory with dedup and privacy',t=>{
+  const f=fixture(t);
+  f.store.save(thread('recovery-errors',{
+    title:'汇总恢复会话搜索',
+    runs:[{
+      id:'r1',
+      prompt:'汇总进度',
+      state:'failed',
+      steps:[
+        {
+          id:'s1',
+          kind:'summary',
+          role:'项目经理',
+          access:'read',
+          state:'failed',
+          error:'主步骤宿主错误',
+          summarySessionRecovery:{
+            state:'failed',
+            sessionId:'secret-session-id-step',
+            prompt:'secret prompt text',
+            params:{token:'secret-param'},
+            error:'触发恢复的唯一原因-STEP',
+            recoveryError:'新会话恢复失败原因-STEP',
+          },
+          attemptHistory:[
+            {
+              attempt:1,
+              state:'failed',
+              error:'历史宿主错误重复项',
+              summarySessionRecovery:{
+                state:'failed',
+                sessionId:'secret-session-id-attempt-1',
+                error:'历史宿主错误重复项',
+                recoveryError:'历史尝试恢复失败原因-A1',
+              },
+            },
+            {
+              attempt:2,
+              state:'completed',
+              error:'历史尝试错误',
+              summarySessionRecovery:{
+                state:'completed',
+                sessionId:'secret-session-id-attempt-2',
+                error:'历史尝试触发原因-A2',
+                recoveryError:'已完成状态不应索引此恢复错误-A2',
+              },
+            },
+            {
+              attempt:3,
+              state:'failed',
+              error:'历史宿主错误-A3',
+              summarySessionRecovery:{
+                state:'failed',
+                error:'历史重复原因-A3',
+                recoveryError:'历史重复原因-A3',
+              },
+            },
+          ],
+        },
+        {
+          id:'s2',
+          kind:'summary',
+          role:'项目经理',
+          access:'read',
+          state:'completed',
+          output:'无恢复记录步骤',
+        },
+      ],
+    }],
+  }));
+
+  const index=f.open();
+
+  const stepTrigger=index.query({query:'触发恢复的唯一原因-STEP'});
+  assert.equal(stepTrigger.total,1);
+  assert.deepEqual(
+    {
+      scope:stepTrigger.results[0].scope,
+      field:stepTrigger.results[0].field,
+      attempt:stepTrigger.results[0].attempt,
+      valuePath:stepTrigger.results[0].valuePath,
+      matchOffset:stepTrigger.results[0].matchOffset,
+    },
+    {
+      scope:'step',
+      field:'error',
+      attempt:1,
+      valuePath:['runs',0,'steps',0,'summarySessionRecovery','error'],
+      matchOffset:0,
+    },
+  );
+  assert.match(stepTrigger.results[0].snippet,/触发恢复的唯一原因-STEP/);
+
+  const stepRecovery=index.query({query:'新会话恢复失败原因-STEP'});
+  assert.equal(stepRecovery.total,1);
+  assert.equal(stepRecovery.results[0].scope,'step');
+  assert.equal(stepRecovery.results[0].field,'error');
+  assert.equal(stepRecovery.results[0].attempt,1);
+  assert.deepEqual(stepRecovery.results[0].valuePath,['runs',0,'steps',0,'summarySessionRecovery','recoveryError']);
+
+  const attempt1Recovery=index.query({query:'历史尝试恢复失败原因-A1'});
+  assert.equal(attempt1Recovery.total,1);
+  assert.equal(attempt1Recovery.results[0].scope,'attempt');
+  assert.equal(attempt1Recovery.results[0].field,'error');
+  assert.equal(attempt1Recovery.results[0].attempt,1);
+  assert.deepEqual(attempt1Recovery.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'summarySessionRecovery','recoveryError']);
+
+  // attempt 1 的 summarySessionRecovery.error 与宿主 error 完全一致时去重，仅保留宿主 error 一条命中
+  const dedupedHostError=index.query({query:'历史宿主错误重复项'});
+  assert.equal(dedupedHostError.total,1);
+  assert.deepEqual(dedupedHostError.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'error']);
+
+  // state === 'completed' 时 summarySessionRecovery.error 可见，但 recoveryError 不可见，不索引
+  assert.equal(index.query({query:'历史尝试触发原因-A2'}).total,1);
+  assert.equal(index.query({query:'已完成状态不应索引此恢复错误-A2'}).total,0);
+
+  // attempt 3 中 recoveryError 与 record.error 相同，去重后仅索引 summarySessionRecovery.error 一条
+  const dedupedSame=index.query({query:'历史重复原因-A3'});
+  assert.equal(dedupedSame.total,1);
+  assert.deepEqual(dedupedSame.results[0].valuePath,['runs',0,'steps',0,'attemptHistory',2,'summarySessionRecovery','error']);
+
+  // 隐私字段（sessionId、prompt、params）不进入索引
+  assert.equal(index.query({query:'secret-session-id-step'}).total,0);
+  assert.equal(index.query({query:'secret-session-id-attempt-1'}).total,0);
+  assert.equal(index.query({query:'secret prompt text'}).total,0);
+  assert.equal(index.query({query:'secret-param'}).total,0);
+});
+
+test('upgrades already indexed file paths and treats separators as equivalent only in file fields',t=>{
+  const f=fixture(t);
+  const gitPath='desktop/ui/TaskBoard.jsx',windowsPath=gitPath.replaceAll('/','\\');
+  const originals=new Map([['git-path',gitPath],['windows-path',windowsPath]]);
+  for(const [id,file] of originals) {
+    const git=file===gitPath;
+    f.store.save(thread(id,{runs:[{id:id+'-run',
+      steps:[{id:id+'-step',files:[file],...(git?{output:'修改 '+file,diff:'+++ '+file}:{})}],
+      verifications:git?[{id:file}]:[],
+    }]}));
+  }
+  const first=f.open();
+  assert.equal(first.persistent,true);
+  first.synchronize();
+
+  // Restore the literal file keys and trigrams that v5 persisted for these rows.
+  const cache=first.cache;
+  const files=cache.prepare("SELECT id,body FROM entries WHERE field='file'").all();
+  assert.equal(files.length,2);
+  for(const {id,body} of files) {
+    const lower=body.toLowerCase();
+    cache.prepare('UPDATE entries SET folded=? WHERE id=?').run(lower,id);
+    if(first.trigrams) {
+      cache.prepare('DELETE FROM grams WHERE rowid=?').run(id);
+      cache.prepare('INSERT INTO grams(rowid,value) VALUES(?,?)').run(id,lower);
+    }
+  }
+  cache.exec("UPDATE indexed_threads SET revision='v5:' || substr(revision,4)");
+
+  const upgraded=f.open();
+  for(const query of [gitPath,windowsPath]) {
+    const {total,results}=upgraded.query({query,kind:'file'});
+    assert.equal(total,2);
+    assert.deepEqual(results.map(hit=>hit.threadId),[...originals.keys()]);
+    for(const hit of results) {
+      assert.equal(hit.runId,hit.threadId+'-run');
+      assert.equal(hit.stepId,hit.threadId+'-step');
+      assert.deepEqual(hit.valuePath,['runs',0,'steps',0,'files',0]);
+      assert.equal(hit.matchOffset,0);
+      assert.equal(hit.snippet.slice(hit.matchStart,hit.matchEnd),originals.get(hit.threadId));
+    }
+  }
+  assert.deepEqual(upgraded.query({query:windowsPath}).results.map(hit=>hit.field),['file','file']);
+  assert.deepEqual(upgraded.query({query:gitPath}).results.map(hit=>hit.field).sort(),['diff','file','file','reply','verification']);
+  for(const kind of ['reply','diff','verification']) {
+    assert.equal(upgraded.query({query:windowsPath,kind}).total,0);
+    assert.equal(upgraded.query({query:gitPath,kind}).total,1);
+  }
+});
+
+test('matches build locations as file paths and preserves literal verification log matches',t=>{
+  const f=fixture(t);
+  const file='desktop/ui/TaskBoard.jsx',stored=file.replaceAll('/','\\');
+  const location=file+':42:7',otherLocation=file+':43:7';
+  f.store.save(thread('build',{runs:[{id:'build-run',steps:[{id:'build-step',files:[stored,'qz']}],
+    verifications:[{id:'matching',log:'Error at '+location},{id:'different',log:'Error at '+otherLocation}],
+  }]}));
+  const index=f.open();
+  const highlighted=hit=>hit.snippet.slice(hit.matchStart,hit.matchEnd);
+  for(const query of [file,file+':42',stored+':42:7']) {
+    const {total,results}=index.query({query,kind:'file'});
+    assert.equal(total,1);
+    assert.deepEqual(results.map(hit=>[hit.runId,hit.stepId,highlighted(hit)]),[['build-run','build-step',stored]]);
+  }
+  const {total,results}=index.query({query:location});
+  assert.equal(total,2);
+  assert.deepEqual(results.map(hit=>[hit.field,hit.recordId,highlighted(hit)]),[
+    ['file',undefined,stored],['verification','matching',location],
+  ]);
+  assert.deepEqual(index.query({query:stored+':42:7'}).results.map(hit=>hit.field),['file']);
+  assert.deepEqual(index.query({query:'qz:42'}).results.map(hit=>[hit.field,highlighted(hit)]),[['file','qz']]);
+});
+
+test('uses isolated v2 cache without deleting legacy v1 cache and upgrades stale entries cleanly',t=>{
+  const f=fixture(t);
+  const conflictPath='desktop/项目归档/'+ '长路径段'.repeat(40) +'/冲突 文件.cjs';
+  const savedId='524af1ae-edea-4f62-8179-1269d81bc440',checkedAt=1675049608206;
+  f.store.save(thread('legacy-cache',{
+    title:'旧缓存升级验证',
+    runs:[{
+      id:'r1',
+      prompt:'p',
+      state:'failed',
+      verifications:[{id:savedId,log:'原验证日志'},{checkedAt,log:'旧验证没有 ID'},{log:'旧验证按位置导航'}],
+      steps:[{
+        id:'s1',
+        kind:'summary',
+        role:'项目经理',
+        access:'read',
+        state:'failed',
+        summarySessionRecovery:{
+          state:'failed',
+          error:'旧缓存未索引的恢复原因-V2',
+        },
+      },{
+        id:'s2',provider:'antigravity',state:'failed',
+        failure:{kind:'empty',observedPermissionDenial:true,denialReasons:['write-conflict']},
+        unverifiedFileChanges:[{status:'conflict',paths:[conflictPath]}],
+      }],
+    }],
+  }));
+
+  // 模拟旧版程序已在同一工作区生成 .history-search-v1.sqlite，且源数据库不再发生修订
+  const legacyV1File=f.database+'.history-search-v1.sqlite';
+  const legacyV1=new DatabaseSync(legacyV1File);
+  legacyV1.exec("CREATE TABLE indexed_threads(id TEXT PRIMARY KEY, revision TEXT NOT NULL); INSERT INTO indexed_threads VALUES('legacy-cache','legacy-rev');");
+  legacyV1.close();
+  const v1Before=sha(legacyV1File);
+
+  // 新版首次打开时创建独立 .history-search-v2.sqlite 并完成索引，同时保留旧版 v1 文件不变
+  const first=f.open();
+  assert.equal(first.persistent,true);
+  assert.equal(first.query({query:'旧缓存未索引的恢复原因-V2'}).total,1);
+  assert.equal(fs.existsSync(f.cacheFile),true);
+  assert.equal(sha(legacyV1File),v1Before);
+
+  // 模拟旧版在并发/交错打开时改写 v1 缓存且源数据库 data_version 未变化，新版查询仍保持准确
+  const concurrentV1=new DatabaseSync(legacyV1File);
+  concurrentV1.exec("DELETE FROM indexed_threads; INSERT INTO indexed_threads VALUES('legacy-cache','old-v1-overwrite');");
+  concurrentV1.close();
+  assert.equal(first.query({query:'旧缓存未索引的恢复原因-V2'}).total,1);
+  first.close();
+
+  // 若 v2 缓存中的行修订使用旧版本前缀（模拟内容版本升级），无需源表修订也应自动重建
+  const db=new DatabaseSync(f.cacheFile);
+  const storedRow=db.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache');
+  assert.ok(storedRow && storedRow.revision.startsWith('v8:'));
+  const rawRevision=storedRow.revision.slice(3);
+  db.prepare('UPDATE indexed_threads SET revision=? WHERE id=?').run('v4:'+rawRevision,'legacy-cache');
+  if(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grams'").get()) {
+    db.prepare('DELETE FROM grams WHERE rowid IN(SELECT id FROM entries WHERE thread_id=?)').run('legacy-cache');
+  }
+  db.prepare('DELETE FROM entries WHERE thread_id=?').run('legacy-cache');
+  db.close();
+
+  const upgraded=f.open();
+  const hit=upgraded.query({query:'旧缓存未索引的恢复原因-V2'});
+  assert.equal(hit.total,1);
+  assert.deepEqual(hit.results[0].valuePath,['runs',0,'steps',0,'summarySessionRecovery','error']);
+  const conflict=upgraded.query({query:conflictPath,kind:'file'});
+  assert.equal(conflict.total,1);
+  assert.equal(conflict.results[0].snippet,conflictPath);
+  assert.deepEqual(conflict.results[0].valuePath,['runs',0,'steps',1,'unverifiedFileChanges',0,'paths',0]);
+  const receipts=upgraded.query({query:savedId,kind:'verification'});
+  assert.equal(receipts.total,1);
+  assert.equal(receipts.results[0].recordId,savedId);
+  assert.deepEqual(receipts.results[0].valuePath,['runs',0,'verifications',0,'id']);
+  for(const [key,log] of [[String(checkedAt),'旧验证没有 ID'],['index:2','旧验证按位置导航']]) {
+    assert.equal(upgraded.query({query:key,kind:'verification'}).total,0);
+    assert.equal(upgraded.query({query:log,kind:'verification'}).results[0].recordId,key);
+  }
+
+  const verifyDb=new DatabaseSync(f.cacheFile,{readOnly:true});
+  const upgradedRevision=verifyDb.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache').revision;
+  verifyDb.close();
+  assert.equal(upgradedRevision,'v8:'+rawRevision);
+});
+
+test('upgrades 2.5.212 cached receipts to search saved script IDs across runs and projects',t=>{
+  const f=fixture(t);
+  const scriptId='npm:test:review',command='npm run test:review',project='D:\\项目\\甲',otherProject='D:\\项目\\乙';
+  const run=(id,record)=>({id,verifications:[{kind:'test',id:id+'-receipt',command,log:'测试完成',...record}]});
+  f.store.save(thread('main-project',{project,runs:[run('first',{scriptId}),run('second',{scriptId}),run('legacy')]}));
+  f.store.save(thread('other-project',{project:otherProject,runs:[run('other',{scriptId})]}));
+  const first=f.open();
+  assert.equal(first.persistent,true);
+  assert.equal(first.query({query:scriptId}).total,3);
+  first.close();
+
+  // Recreate the old cache contents while keeping the source revisions intact.
+  const cache=new DatabaseSync(f.cacheFile);
+  if(cache.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grams'").get()) {
+    cache.prepare('DELETE FROM grams WHERE rowid IN(SELECT id FROM entries WHERE body=?)').run(scriptId);
+  }
+  cache.prepare('DELETE FROM entries WHERE body=?').run(scriptId);
+  cache.exec("UPDATE indexed_threads SET revision='v6:' || substr(revision,4)");
+  cache.close();
+
+  const upgraded=f.open();
+  for(const kind of ['all','verification']) {
+    assert.equal(upgraded.query({query:scriptId,kind}).total,3);
+    const {results}=upgraded.query({query:scriptId,kind,project});
+    assert.deepEqual(results.map(({runId,recordId,scope,field,valuePath})=>[runId,recordId,scope,field,valuePath]),[
+      ['first','first-receipt','verification','verification',['runs',0,'verifications',0,'scriptId']],
+      ['second','second-receipt','verification','verification',['runs',1,'verifications',0,'scriptId']],
+    ]);
+    assert.deepEqual(upgraded.query({query:scriptId,kind,project:otherProject}).results.map(hit=>hit.recordId),['other-receipt']);
+  }
+  assert.deepEqual(upgraded.query({query:command,project}).results.map(hit=>hit.recordId),
+    ['first-receipt','second-receipt','legacy-receipt']);
+  const {results}=upgraded.query({query:'first-receipt'});
+  assert.deepEqual(results.map(({runId,valuePath})=>[runId,valuePath]),[['first',['runs',0,'verifications',0,'id']]]);
+});
+
+test('upgrades 2.5.216 cached receipts to search review continuation reasons without saving the thread again',t=>{
+  const f=fixture(t);
+  const reason='工作台关闭前未接回原审查。',duplicate='测试与接续记录使用相同原因。';
+  f.store.save(thread('continuation-history',{runs:[
+    {id:'first',verifications:[{id:'earlier',kind:'test',state:'passed'}]},
+    {id:'second',verifications:[
+      {id:'passed',kind:'test',state:'passed',reviewContinuation:{state:'skipped',error:reason}},
+      {id:'failed',kind:'test',state:'failed',error:duplicate,reviewContinuation:{state:'skipped',error:duplicate}},
+    ]},
+  ]}));
+  const source=f.store.db.prepare('SELECT body, revision FROM threads JOIN history_search_revisions USING(id)');
+  const before=source.get();
+  const first=f.open();
+  assert.equal(first.persistent,true);
+  assert.equal(first.query({query:'earlier'}).total,1);
+  first.close();
+
+  // Recreate the 2.5.216 derivative, including its FTS rows and unchanged source revision.
+  const cache=new DatabaseSync(f.cacheFile);
+  if(cache.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grams'").get()) {
+    cache.prepare('DELETE FROM grams WHERE rowid IN(SELECT id FROM entries WHERE body=?)').run(reason);
+  }
+  cache.prepare('DELETE FROM entries WHERE body=?').run(reason);
+  cache.exec("UPDATE indexed_threads SET revision='v7:' || substr(revision,4)");
+  cache.close();
+
+  const upgraded=f.open();
+  for(const kind of ['error','all']) {
+    const query='关闭前未接回';
+    const found=upgraded.query({query,kind});
+    assert.equal(found.total,1);
+    const [hit]=found.results;
+    assert.deepEqual([hit.runId,hit.recordId,hit.scope,hit.field,hit.valuePath],
+      ['second','passed','verification','error',['runs',1,'verifications',0,'reviewContinuation','error']]);
+    assert.equal(hit.snippet.slice(hit.matchStart,hit.matchEnd),query);
+    const identical=upgraded.query({query:'使用相同原因',kind});
+    assert.equal(identical.total,1);
+    assert.equal(identical.results[0].recordId,'failed');
+    assert.deepEqual(identical.results[0].valuePath,['runs',1,'verifications',1,'error']);
+  }
+  assert.deepEqual(source.get(),before);
+});
+
+test('indexes visible summary recovery errors according to the displayed timeout reason',t=>{
+  const f=fixture(t);
+  f.store.save(thread('timeout-visibility',{runs:[{id:'run',steps:[{id:'step',attempt:2,attemptHistory:[{
+    attempt:1,state:'failed',error:'底层原始错误',failure:{recoverableKind:'reply-timeout'},
+    summarySessionRecovery:{state:'failed',error:replyTimeoutReason,recoveryError:'底层原始错误'},
+  }]}]}]}));
+  const index=f.open();
+  assert.equal(index.query({query:replyTimeoutReason}).total,0);
+  const recovered=index.query({query:'底层原始错误'}).results.filter(hit=>hit.valuePath.includes('summarySessionRecovery'));
+  assert.equal(recovered.length,1);
+  assert.deepEqual(recovered[0].valuePath,['runs',0,'steps',0,'attemptHistory',0,'summarySessionRecovery','recoveryError']);
+});
+
+test('indexes visible stderrExcerpt on failed workbench tests and isolates invisible or non-workbench records',t=>{
+  const f=fixture(t);
+  f.store.save(thread('stderr-search',{
+    title:'标准错误节选搜索',
+    runs:[{
+      id:'run-stderr',
+      prompt:'运行项目测试',
+      state:'failed',
+      verifications:[
+        {
+          id:'wb-failed-with-stderr',
+          kind:'test',
+          workbenchTest:true,
+          state:'failed',
+          command:'npm run test:review',
+          log:'MAIN-LOG-ONLY\n中间输出已省略\nTAIL-ONLY',
+          stderrExcerpt:'AssertionError: 节选独有错误-STDERR\n    at check (spec.cjs:3:9)\n',
+          error:'进程退出码为 2。',
+        },
+        {
+          id:'wb-failed-no-stderr',
+          kind:'test',
+          workbenchTest:true,
+          state:'failed',
+          log:'NO-STDERR-LOG',
+          error:'无节选原错误-OLD',
+        },
+        {
+          id:'wb-passed-hidden-stderr',
+          kind:'test',
+          workbenchTest:true,
+          state:'passed',
+          log:'PASSED-LOG',
+          stderrExcerpt:'成功回执隐藏节选-HIDDEN',
+        },
+        {
+          id:'non-wb-failed-stderr',
+          kind:'test',
+          workbenchTest:false,
+          state:'failed',
+          log:'NON-WB-LOG',
+          stderrExcerpt:'非工作台测试节选-HIDDEN',
+        },
+        {
+          id:'browser-failed-stderr',
+          kind:'browser',
+          workbenchTest:true,
+          state:'failed',
+          url:'http://localhost:3000',
+          stderrExcerpt:'浏览器记录不应索引节选-HIDDEN',
+        },
+      ],
+    }],
+  }));
+
+  const index=f.open();
+
+  const stderrErrorHit=index.query({query:'节选独有错误-STDERR',kind:'error'});
+  assert.equal(stderrErrorHit.total,1);
+  assert.deepEqual(
+    {
+      threadId:stderrErrorHit.results[0].threadId,
+      runId:stderrErrorHit.results[0].runId,
+      scope:stderrErrorHit.results[0].scope,
+      field:stderrErrorHit.results[0].field,
+      recordId:stderrErrorHit.results[0].recordId,
+      valuePath:stderrErrorHit.results[0].valuePath,
+      matchOffset:stderrErrorHit.results[0].matchOffset,
+    },
+    {
+      threadId:'stderr-search',
+      runId:'run-stderr',
+      scope:'verification',
+      field:'error',
+      recordId:'wb-failed-with-stderr',
+      valuePath:['runs',0,'verifications',0,'stderrExcerpt'],
+      matchOffset:'AssertionError: '.length,
+    },
+  );
+  assert.equal(stderrErrorHit.results[0].snippet.slice(stderrErrorHit.results[0].matchStart,stderrErrorHit.results[0].matchEnd),'节选独有错误-STDERR');
+
+  assert.equal(index.query({query:'节选独有错误-STDERR',kind:'all'}).total,1);
+  assert.equal(index.query({query:'节选独有错误-STDERR',kind:'verification'}).total,0);
+
+  const mainLogHit=index.query({query:'MAIN-LOG-ONLY',kind:'verification'});
+  assert.equal(mainLogHit.total,1);
+  assert.equal(mainLogHit.results[0].recordId,'wb-failed-with-stderr');
+  assert.equal(mainLogHit.results[0].field,'verification');
+  assert.deepEqual(mainLogHit.results[0].valuePath,['runs',0,'verifications',0,'log']);
+  assert.equal(index.query({query:'MAIN-LOG-ONLY',kind:'error'}).total,0);
+
+  const oldErrorHit=index.query({query:'无节选原错误-OLD',kind:'error'});
+  assert.equal(oldErrorHit.total,1);
+  assert.equal(oldErrorHit.results[0].recordId,'wb-failed-no-stderr');
+  assert.deepEqual(oldErrorHit.results[0].valuePath,['runs',0,'verifications',1,'error']);
+
+  for(const hidden of ['成功回执隐藏节选-HIDDEN','非工作台测试节选-HIDDEN','浏览器记录不应索引节选-HIDDEN']) {
+    assert.equal(index.query({query:hidden,kind:'all'}).total,0,hidden);
+    assert.equal(index.query({query:hidden,kind:'error'}).total,0,hidden);
   }
 });

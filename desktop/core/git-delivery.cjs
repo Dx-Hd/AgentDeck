@@ -8,6 +8,7 @@ const {createHash}=require('node:crypto');
 const {directory,within}=require('./workspace.cjs');
 const {developmentWorkspace:W}=require('./proposal-workspace.cjs');
 const {printable}=require('./rpc.cjs');
+const {normalizeCheck,failedLogExcerpt}=require('./github-checks.cjs');
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const oid=value=>typeof value==='string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(value);
@@ -137,14 +138,16 @@ class GitDelivery {
     }));
   }
 
-  async snapshots({root,selected,prefix},head,changes) {
+  async snapshots({root,selected,prefix},head,changes,checkoutHead=head) {
     const gitFiles=changes.map(({file})=>prefix?prefix+'/'+file:file);
-    const [tree,index,ignored]=await Promise.all([
+    const [tree,index,ignored,checkout]=await Promise.all([
       head?this.command(root,['ls-tree','-rz','--full-tree',head],{limit:32*1024*1024}):null,
       this.command(root,['ls-files','--stage','-z'],{limit:32*1024*1024}),
       this.command(root,['check-ignore','--no-index','-z','--stdin'],{input:gitFiles.join('\0')+'\0',allow:[0,1]}),
+      checkoutHead && checkoutHead!==head?this.command(root,['ls-tree','-rz','--full-tree',checkoutHead],{limit:32*1024*1024}):null,
     ]);
     const baseline=parseEntries(tree?.stdout || Buffer.alloc(0),true),staged=parseEntries(index.stdout,false);
+    const checkoutTree=checkout?parseEntries(checkout.stdout,true):baseline;
     const existing=[...new Set([...baseline.keys(),...staged.keys()])],ignoredFiles=new Set(nullSeparated(ignored.stdout));
     const result=[];
     for(const [i,change] of changes.entries()) {
@@ -153,7 +156,8 @@ class GitDelivery {
       if (relationCollisions(existing,gitFile) || old && !['100644','100755'].includes(old.mode)) {
         result.push(block(entry,'此路径与 Git 中的目录、链接或同名文件冲突。'));continue;
       }
-      if (old ? pending.length!==1 || pending[0].stage!==0 || pending[0].mode!==old.mode || pending[0].hash!==old.hash : pending.length>0) {
+      const indexed=checkoutTree.get(gitFile)?.[0];
+      if (indexed ? pending.length!==1 || pending[0].stage!==0 || pending[0].mode!==indexed.mode || pending[0].hash!==indexed.hash : pending.length>0) {
         result.push(block(entry,'此文件在暂存区另有改动。'));continue;
       }
       if (!old && ignoredFiles.has(gitFile)) {
@@ -192,9 +196,14 @@ class GitDelivery {
     try {repo=await this.repo(input.project);base=await this.base(repo.root);}
     catch(error) {return {view:{state:'blocked',reason:error.message,files:[],selectedFiles:[],diff:'',remotes:[]}};}
     const remoteEntries=await this.remotes(repo.root);
-    const display={baseBranch:base.branch,baseCommit:base.head,branch,files:[],selectedFiles:[],diff:'',remotes:remoteEntries.map(({name,github,single})=>({name,github,single}))};
+    const previous=input.previous;
+    const parent=previous?.commit || base.head;
+    const display={baseBranch:base.branch,baseCommit:previous?.baseCommit || base.head,branch,files:[],selectedFiles:[],diff:'',remotes:remoteEntries.map(({name,github,single})=>({name,github,single}))};
+    if(previous && (!oid(previous.commit) || previous.branch!==branch || base.branch!==previous.baseBranch || !previous.pr?.number)) {
+      throw new Error('请回到原任务的基准分支，核对要更新的 PR。');
+    }
     if (!changes.length) return {view:{...display,state:'blocked',reason:'这轮没有可核对的任务文件变更。'}};
-    const candidates=await this.snapshots(repo,base.head,changes);
+    const candidates=await this.snapshots(repo,parent,changes,base.head);
     const objects=path.join(folder,'objects'),index=path.join(folder,'index');
     const originalObjects=await this.text(repo.root,['rev-parse','--path-format=absolute','--git-path','objects']);
     await fs.mkdir(path.join(objects,'info'),{recursive:true});
@@ -209,12 +218,12 @@ class GitDelivery {
     display.files=candidates.map(({file,kind,status,reason})=>({file,kind,status,...(reason?{reason}:{})}));
     display.selectedFiles=selected.map(item=>item.file);
     if (!selected.length || selected.some(item=>item.status!=='available')) return {view:{...display,state:'blocked',reason:selected.length?'请取消选择无法核对的文件。':'请选择至少一个已核对的改动文件。'}};
-    await this.command(repo.root,['read-tree',base.head || '--empty'],{extra:env});
+    await this.command(repo.root,['read-tree',parent || '--empty'],{extra:env});
     const entries=selected.map(item=>`${item.object?item.mode:'0'} ${item.object || base.zero}\t${item.gitFile}\0`).join('');
     await this.command(repo.root,['update-index','-z','--index-info'],{extra:env,input:entries});
-    const diff=(await this.command(repo.root,['diff','--cached','--no-color','--no-ext-diff','--no-textconv','--no-renames','--full-index'],{extra:env})).stdout.toString('utf8');
-    const reviewKey=sha(JSON.stringify([repo.root,base.ref,base.head,branch,selected.map(item=>[item.file,item.before,item.after,item.mode,item.object])]));
-    return {view:{...display,state:'ready',diff,reviewKey},repo,base,index,selected};
+    const diff=(await this.command(repo.root,['diff','--cached','--no-color','--no-ext-diff','--no-textconv','--no-renames','--full-index',...(parent?[parent]:[])],{extra:env})).stdout.toString('utf8');
+    const reviewKey=sha(JSON.stringify([repo.root,base.ref,base.head,parent,branch,selected.map(item=>[item.file,item.before,item.after,item.mode,item.object])]));
+    return {view:{...display,state:'ready',diff,reviewKey},repo,base,parent,index,selected};
   }
 
   preview(input) {return scratch(async folder=>(await this.plan(input,folder)).view);}
@@ -223,7 +232,7 @@ class GitDelivery {
     const message=typeof input.message==='string'?input.message.trim():'';
     if(!message || message.length>4000 || message.includes('\0')) throw new Error('请填写提交说明。');
     return scratch(async folder=>{
-      const {view,repo,base,index,selected}=await this.plan(input,folder);
+      const {view,repo,base,parent,index,selected}=await this.plan(input,folder);
       if (view.state!=='ready') throw new Error(view.reason);
       if (view.reviewKey!==input.reviewKey) throw W.staleReview('工作区或基准分支已变化，请重新预览提交。');
       for (const item of selected) {
@@ -234,20 +243,33 @@ class GitDelivery {
       const tree=await this.text(repo.root,['write-tree'],{extra:{GIT_INDEX_FILE:index}});
       const ref='refs/heads/'+view.branch;
       let commit=await this.text(repo.root,['rev-parse','--verify','--quiet',ref+'^{commit}'],{allow:[0,1]});
-      if (commit) {
+      const previous=input.previous;
+      if(previous) {
+        const worktrees=await this.command(repo.root,['worktree','list','--porcelain','-z']);
+        if(nullSeparated(worktrees.stdout).includes('branch '+ref)) throw new Error('交付分支正在另一个工作目录中检出，请先切回其他分支。');
+        if(!commit) throw new Error('原交付分支已移除，请核对当前 PR。');
+      }
+      if (commit && commit!==previous?.commit) {
         const existing=await this.text(repo.root,['show','-s','--format=%T%n%P%n%B',commit]);
-        const [oldTree,parent,...body]=existing.split('\n');
-        if (oldTree!==tree || parent!==base.head || body.join('\n').trim()!==message) throw new Error('这轮交付分支已包含一条不同的提交。');
+        const [oldTree,oldParent,...body]=existing.split('\n');
+        if (oldTree!==tree || oldParent!==parent || body.join('\n').trim()!==message) throw new Error('这轮交付分支已包含一条不同的提交。');
       } else {
         const signing=await this.text(repo.root,['config','--bool','--get','commit.gpgsign'],{allow:[0,1]});
-        const args=['commit-tree',tree,...(base.head?['-p',base.head]:[]),...(signing==='true'?['-S']:[]),'-F','-'];
+        const args=['commit-tree',tree,...(parent?['-p',parent]:[]),...(signing==='true'?['-S']:[]),'-F','-'];
         commit=await this.text(repo.root,args,{input:message+'\n'});
         if (!oid(commit)) throw new Error('Git 未返回有效的提交编号。');
-        const command=`start\nverify ${base.ref} ${base.head || base.zero}\ncreate ${ref} ${commit}\ncommit\n`;
+        const update=previous?`update ${ref} ${commit} ${parent}`:`create ${ref} ${commit}`;
+        const command=`start\nverify ${base.ref} ${base.head || base.zero}\n${update}\ncommit\n`;
         await this.command(repo.root,['update-ref','-m','AgentDeck task delivery','--stdin'],{input:command});
       }
       const at=Number(await this.text(repo.root,['show','-s','--format=%ct',commit]))*1000;
-      return {branch:view.branch,baseBranch:base.branch,baseCommit:base.head,commit,files:view.selectedFiles,reviewKey:view.reviewKey,at,message,remotes:view.remotes};
+      const receipt={branch:view.branch,baseBranch:base.branch,baseCommit:view.baseCommit,commit,files:view.selectedFiles,reviewKey:view.reviewKey,at,message,remotes:view.remotes};
+      if(previous) {
+        receipt.remote=previous.remote;
+        const {commit,pr,failure,at,message,files}=previous;
+        receipt.history=[...(previous.history || []),{commit,pr,failure,at,message,files}];
+      }
+      return receipt;
     });
   }
 
@@ -262,7 +284,15 @@ class GitDelivery {
   }
 
   async push({project,receipt,remote}) {
-    const {root}=await this.remoteFor(project,receipt,remote);
+    const {root,config}=await this.remoteFor(project,receipt,remote);
+    const prior=receipt.history?.at(-1);
+    if(prior) {
+      if(remote!==receipt.remote || prior.pr?.url?.toLowerCase()!==('https://'+config.repository+'/pull/'+prior.pr?.number).toLowerCase()) throw new Error('修复提交只能推送到原 PR 的仓库。');
+      const remoteHead=(await this.text(root,['ls-remote','--refs',remote,'refs/heads/'+receipt.branch],{timeout:60000})).split('\t')[0];
+      if(remoteHead!==prior.commit && remoteHead!==receipt.commit) throw new Error('远端 PR 分支已经变化，请先核对其他人的提交。');
+      const pr=await this.findPR({root,repository:config.repository},{...receipt,commit:remoteHead});
+      if(pr?.state!=='OPEN') throw new Error('原 PR 已关闭或发生变化，请核对后再推送。');
+    }
     await this.command(root,['push','--porcelain','--no-follow-tags','--recurse-submodules=no','--',remote,`${receipt.commit}:refs/heads/${receipt.branch}`],{timeout:60000});
     return {...receipt,remote,pushedAt:Date.now(),...(receipt.remote===remote?{}:{pr:null,prCheckedAt:null})};
   }
@@ -277,20 +307,64 @@ class GitDelivery {
     const fields='number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup';
     const {stdout}=await this.ghCommand(root,['pr','list','--repo',repository,'--state','all','--head',receipt.branch,'--base',receipt.baseBranch,'--json',fields]);
     const rows=JSON.parse(clean(stdout));
-    const row=rows.find(item=>item.headRefOid===receipt.commit && item.headRefName===receipt.branch && item.baseRefName===receipt.baseBranch);
-    if (!row || typeof row.url!=='string' || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(row.url)) return null;
-    return {url:row.url,number:row.number,state:row.state,isDraft:Boolean(row.isDraft),checkedAt:Date.now(),checks:(row.statusCheckRollup || []).map(item=>({name:item.name || item.context,state:item.conclusion || item.state || item.status}))};
+    const expected=receipt.history?.at(-1)?.pr?.number || receipt.pr?.number;
+    const row=rows.find(item=>item.headRefOid===receipt.commit && item.headRefName===receipt.branch && item.baseRefName===receipt.baseBranch && (!expected || item.number===expected));
+    if (!row || !Number.isSafeInteger(row.number) || typeof row.url!=='string' || row.url.toLowerCase()!==('https://'+repository+'/pull/'+row.number).toLowerCase()) return null;
+    return {url:row.url,number:row.number,state:row.state,isDraft:Boolean(row.isDraft),checkedAt:Date.now(),checks:(row.statusCheckRollup || []).filter(Boolean).map(item=>normalizeCheck(item,repository)).filter(Boolean)};
+  }
+
+  async failureDetails(input) {
+    const context=await this.ghContext(input),pr=await this.findPR(context,input.receipt);
+    const check=pr?.checks.find(item=>item.jobId===input.jobId && ['FAILURE','TIMED_OUT','ACTION_REQUIRED'].includes(item.state));
+    if(pr?.state!=='OPEN' || input.commit!==input.receipt.commit || !check) throw new Error('这项失败检查已变化，请刷新当前 PR。');
+    const {stdout}=await this.ghCommand(context.root,['run','view','--repo',context.repository,'--job',check.jobId,'--log-failed'],{timeout:90000,limit:16*1024*1024});
+    const excerpt=failedLogExcerpt(clean(stdout));
+    if(!excerpt) throw new Error('GitHub 尚未提供失败日志，请稍后重试。');
+    return {...input.receipt,pr,prCheckedAt:pr.checkedAt,failure:{commit:input.commit,...check,excerpt}};
   }
 
   async pullRequestStatus(input) {
     const context=await this.ghContext(input),pr=await this.findPR(context,input.receipt);
-    return {...input.receipt,pr,prCheckedAt:Date.now()};
+    const runsPath=`repos/${context.repository.slice('github.com/'.length)}/actions/runs`;
+    const candidates=[],runs=new Set(pr?.checks.filter(c=>c.state==='SUCCESS' && c.runId).map(c=>c.runId));
+    let artifactError='';
+    for(const id of [...runs].slice(0,12)) {
+      try {
+        const {stdout}=await this.ghCommand(context.root,['api',`${runsPath}/${id}/artifacts?per_page=100`]);
+        for(const item of JSON.parse(clean(stdout)).artifacts || []) {
+          if(item.expired || !Number.isSafeInteger(item.id) || item.workflow_run?.head_sha && item.workflow_run.head_sha!==input.receipt.commit) continue;
+          const name=String(item.name);
+          const artifact={id:String(item.id),name:name.slice(0,160),url:`https://${context.repository}/actions/runs/${id}/artifacts/${item.id}`};
+          candidates.push({runId:id,name,artifact});
+        }
+      } catch {artifactError='暂时无法读取部分构建产物，可刷新重试。';}
+    }
+    const duplicateRuns=new Set([...Map.groupBy(candidates,item=>item.name).values()]
+      .filter(group=>group.length>1)
+      .flatMap(group=>group.map(item=>item.runId)));
+    const events=new Map(await Promise.all([...duplicateRuns].map(async id=>{
+      try {
+        const {stdout}=await this.ghCommand(context.root,['api',`${runsPath}/${id}`]);
+        const run=JSON.parse(clean(stdout));
+        return [id,run?.head_sha===input.receipt.commit?run.event:null];
+      } catch {
+        artifactError ||= '暂时无法确认部分构建产物的来源，可刷新重试。';
+        return [id,null];
+      }
+    })));
+    const pullRequestNames=new Set(candidates.filter(item=>events.get(item.runId)==='pull_request').map(item=>item.name));
+    const artifacts=candidates
+      .filter(item=>events.get(item.runId)!=='push' || !pullRequestNames.has(item.name))
+      .map(item=>item.artifact);
+    const failure=pr?.state==='OPEN' && pr.checks.some(c=>c.jobId===input.receipt.failure?.jobId && ['FAILURE','TIMED_OUT','ACTION_REQUIRED'].includes(c.state))?input.receipt.failure:null;
+    return {...input.receipt,pr,prCheckedAt:Date.now(),failure,artifacts,artifactError};
   }
 
   async pullRequest(input) {
     const {receipt,title}=input,context=await this.ghContext(input);
     const existing=await this.findPR(context,receipt);
     if(existing) return {...receipt,pr:existing,prCheckedAt:existing.checkedAt};
+    if(receipt.history?.length) throw new Error('请刷新已有 PR，核对最新修复提交。');
     const remoteHead=await this.text(context.root,['ls-remote','--refs',input.remote,'refs/heads/'+receipt.branch],{timeout:60000});
     if(remoteHead.split('\t')[0]!==receipt.commit) throw new Error('远程交付分支已经变化，请核对推送结果。');
     const heading=typeof title==='string'?title.trim():'';

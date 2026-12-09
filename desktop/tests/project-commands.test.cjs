@@ -84,16 +84,62 @@ test('a project without package.json executes its actual named Node fixtures and
   await assert.rejects(f.commands.catalog(dir),/JSON/);
 });
 
+test('real streamed test output keeps the exact log through 64 KiB and preserves Unicode-safe head and tail above it',async t=>{
+  const f=await fixture(t),dir=await f.project('streamed output',{test:'node output.cjs'});
+  await fs.writeFile(path.join(dir,'.npmrc'),'loglevel=silent\n');
+  await fs.writeFile(path.join(dir,'output.cjs'),`
+    const fs=require('node:fs/promises');
+    const {setTimeout:delay}=require('node:timers/promises');
+    (async()=>{
+      const {parts,exitCode}=JSON.parse(await fs.readFile('output.json','utf8'));
+      for(const part of parts) {
+        await new Promise((resolve,reject)=>process.stdout.write(part,error=>error?reject(error):resolve()));
+        await delay(10);
+      }
+      process.exitCode=exitCode;
+    })().catch(error=>{console.error(error);process.exitCode=1;});
+  `);
+  const first='FIRST-TEST-EVIDENCE\n',last='\nLAST-TEST-EVIDENCE\n';
+  const marker='\n… 中间输出已省略 …\n',limit=65536;
+  async function run(parts,exitCode=0) {
+    await fs.writeFile(path.join(dir,'output.json'),JSON.stringify({parts,exitCode}));
+    const result=await f.commands.runTest(dir,'npm:test');
+    assert.equal(result.state,exitCode?'failed':'passed',result.error || '');
+    assert.equal(result.exitCode,exitCode);
+    assert.equal(result.log.isWellFormed(),true);
+    return result.log;
+  }
+  assert.equal(await run([first,'短输出 🧪',last]),first+'短输出 🧪'+last);
+  for(const length of [limit-1,limit,limit+1]) {
+    const middle='a'.repeat(length-first.length-last.length);
+    const original=first+middle+last;
+    const log=await run([first,middle.slice(0,32000),middle.slice(32000),last]);
+    assert.equal(log,length<=limit?original:original.slice(0,3000)+marker+original.slice(3000+marker.length+1));
+  }
+  const head=first+'h'.repeat(2999-first.length);
+  const tailLimit=limit-head.length-marker.length;
+  const tail='t'.repeat(tailLimit-1-last.length)+last;
+  const log=await run([head,'🧪','A'.repeat(40000),'B'.repeat(40000),'🌙',tail.slice(0,30000),tail.slice(30000)],7);
+  assert.equal(log,head+marker+tail);
+  assert.equal(log.length,limit-1);
+});
+
 test('two real npm servers stay isolated by project; starting twice reuses one PID and stopping or closing releases their ports',async t=>{
   const updates=[];const f=await fixture(t,{onChange:(project,state)=>updates.push([project,state.state])});
   const a=await f.project('first repo',{dev:'node service.cjs',preview:'node service.cjs'}),b=await f.project('second repo',{dev:'node service.cjs'});
-  await Promise.all([a,b].map(dir=>fs.writeFile(path.join(dir,'service.cjs'),serverCode)));
+  await Promise.all([
+    fs.writeFile(path.join(a,'service.cjs'),"console.log('early server output');console.log('x'.repeat(70000));\n"+serverCode),
+    fs.writeFile(path.join(b,'service.cjs'),serverCode),
+  ]);
   const [a1,a2,b1]=await Promise.all([f.commands.startServer(a,'npm:dev'),f.commands.startServer(a,'npm:dev'),f.commands.startServer(b,'npm:dev')]);
   assert.equal(a1.pid,a2.pid);assert.notEqual(a1.pid,b1.pid);assert.equal(a1.state,'running');
   await assert.rejects(f.commands.startServer(a,'npm:preview'),/先停止/);
   const [urlA,urlB]=await Promise.all([a,b].map(dir=>until(()=>f.commands.serverState(dir).url)));
   assert.notEqual(urlA,urlB);
   assert.equal(await (await fetch(urlA)).text(),'PROJECT:'+a);assert.equal(await (await fetch(urlB)).text(),'PROJECT:'+b);
+  const longLog=f.commands.serverState(a).log;
+  assert.equal(longLog.length,65536);assert.match(longLog,/^… 已截去较早的输出 …\n/);
+  assert.doesNotMatch(longLog,/early server output/);assert.ok(longLog.includes(urlA));
   const [portA,portB]=[urlA,urlB].map(url=>Number(new URL(url).port));
   assert.ok(f.commands.serverState(b).log.includes('Remote:'));assert.ok(!urlB.includes('example.invalid'));
   assert.equal((await f.commands.stopServer(b)).state,'stopped');assert.equal(await socketOpen(portB),false);

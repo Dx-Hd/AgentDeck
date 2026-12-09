@@ -9,6 +9,8 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { Store } = require('../core/store.cjs');
 const { Engine } = require('../core/engine.cjs');
 const { reviewOnly, noDelegation } = require('../core/planning.cjs');
+const { ensureSample } = require('../core/workspace.cjs');
+const { request: shopRequest, shopCase } = require('./fixtures/dispatch-access-shop.cjs');
 const H = require('../core/handoff.cjs');
 
 async function fixture(t, runStep) {
@@ -119,10 +121,29 @@ test('a plain-text mention never dispatches, and disabled longer names cannot re
 
 test('read-only propagation, scoped review wording, and the structured receipt prevent role escalation and cycles', async t => {
   assert.equal(reviewOnly('先修改页面，最后请同事只读验收。'), false);
+  assert.equal(reviewOnly('先修改页面，最后，请同事只读验收。'), false);
   assert.equal(reviewOnly('全程只读，最后请同事只读验收。'), true);
+  assert.equal(reviewOnly('请实际实现项目的备用模型，但全程只读。'), true);
+  assert.equal(reviewOnly('请修改页面，最后请同事只读验收，但本轮全程只读。'), true);
+  assert.equal(reviewOnly('请修改页面。最后，本轮全程只读，审查员只读验收。'), true);
+  assert.equal(reviewOnly('请只分析代码并说明如何修改页面。'), true);
+  assert.equal(reviewOnly('请实现备用模型，但明确不改任何文件。'), true);
+  assert.equal(reviewOnly('请修改页面，但不要改任何文件。'), true);
+  assert.equal(reviewOnly('讨论备用模型，验收：仅在只读审查步骤中启用。'), true);
+  assert.equal(reviewOnly('考虑一下『只读模式』设置。'), true);
+  assert.equal(reviewOnly('请实际实现备用模型，验收：仅在只读审查步骤中启用，但不要修改文件。'), true);
+  assert.equal(reviewOnly('给页面添加『只读模式』设置，并写入现有配置，但只分析代码。'), true);
   assert.equal(reviewOnly('用北架的方案分别修改《上架标签》和《归架位置》两份文本。'), false);
   assert.equal(reviewOnly('分别修改两个文件，但先别编辑目录说明。'), true);
   assert.equal(reviewOnly('别直接修改文件。'), true);
+  assert.equal(reviewOnly('本轮只读。这是接续任务。请在当前项目实施修改。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('这是接续任务。请在当前项目实施修改。验收：\n1. 仅在只读审查阶段使用备用工具。\n2. 本轮仅允许只读访问。'), true);
+  assert.equal(reviewOnly('请在当前项目实施修改。验收：本轮仅在只读审查阶段执行工作。'), true);
+  assert.equal(reviewOnly('这是修改安排。请在项目根目录实际实现功能。验收：仅在只读验收阶段启用。全程只读。'), true);
+  assert.equal(reviewOnly('请在当前项目实施修改。验收：仅在审查步骤的既有读取权限上使用备用工具，但本轮禁止改动。'), true);
+  assert.equal(reviewOnly('这是接续任务。讨论备用模型。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('检查是否需要修改。请在当前项目考虑实际实现备用模型。验收：仅在只读审查阶段使用备用工具。'), true);
+  assert.equal(reviewOnly('讨论具有只读能力的备用工具。'), true);
   assert.equal(noDelegation('请分别委派两位工程师。'), false);
   assert.equal(noDelegation('这次先别委派。'), true);
   assert.equal(noDelegation('修复后让审查员独立完成验收。'), false);
@@ -138,6 +159,192 @@ test('read-only propagation, scoped review wording, and the structured receipt p
   assert.equal(run.state, 'failed'); assert.match(run.error, /可委派范围/);
   assert.equal(run.steps.length, 3); assert.equal(run.steps.at(-1).state, 'queued');
 });
+
+test('the historical project fallback request dispatches the developer with write access and no handoff', async t => {
+  const text = "@开发工程师 这是 AgentDeck 自开发第 1 轮。请在当前 AgentDeck Windows 源码目录实际实现“项目可选审查备用模型，主审查工具空答复时，在原位置由备用模型自动接手一次”。允许直接编辑所需源文件并加针对性回归测试，禁止二次委派。请勿提交、推送、版本变更、打包、删除文件或扩大任务范围，主代理收尾验证。\n验收：\n1. 在现有「项目团队」窗口给普通用户提供简短选项，选择已连接且有\u53ea\u8bfb能力的备用工具和模型，可以关闭。存储在项目配置，旧项目默认关闭。使用现有 ModelField/EffortField 和项目团队权限校验。命名建议 projectTeam.reviewFallback={provider,model,effort}。\n2. 复用 engine 与 run-recovery/step-retry 的回执、重试、权限、可用模型和会话隔离逻辑。普通任务中真实 provider 出现已结束但无最终文本（包括已识别 Antigravity 原文和 Codex 同类准确错误）时，仅在\u53ea\u8bfb审查步骤（step.kind==='review' 或内置 reviewer，包括上一轮实测里的委托 kind=work）使用显式备用模型。保留上游完成步骤、文件和角色权限，原位置只补一次额外调用（同一轮至多 1 次），无需点击。采用持久化预留防重复，重启后仅安全可知的预留可恢复，权限/取消/终止前检查及原自动化行为应保持。非空但验收不通过、超时、网络、其他错误、写步骤、无设置、同一模型、空答复的备用本身都不能触发额外调用于这个新规则。若现存自动化规则已自选恢复设置，保留其规则行为优先。可在 run.recovery 中区分项目回落与自动化规则，复用 RecoveryLog 并正常显示空答复原因，没发生时别额外刷屏。\n3. 给现有 run-recovery.test.cjs 加真实流程回归，最少覆盖普通任务接到写后审查空答复，备用以原\u53ea\u8bfb权限和前序交付重新开始并成功、留住原尝试、只写一次，以及仍为空时不递归。只跑本轮相关测试，确保通过。输出改动文件、设计决定和命令结果。";
+  const calls = [];
+  const { engine } = await fixture(t, async call => {
+    calls.push([call.role.id, call.role.access, call.schema]);
+    return { text: '已完成实施' };
+  });
+  const ids = await engine.send({ text });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'completed', run.error);
+  assert.deepEqual(calls, [['developer', 'write', undefined]]);
+  assert.equal(run.steps.length, 1);
+});
+
+test('a request to restore the original review entry keeps both named workers within the user’s current scope', async t => {
+  const calls=[];
+  const {engine,dir}=await fixture(t,async ({role,schema,project,prompt})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'已分工',tasks:[
+      {key:'edit',role:'developer',goal:'写入交付',access:'write',after:[]},
+      {key:'check',role:'reviewer',goal:'核对交付',access:'write',after:['edit']},
+    ]})};
+    if(role.id==='manager') return {text:'已汇总'};
+    calls.push({role:role.id,access:role.access,prompt});
+    if(role.access==='write') await fs.appendFile(path.join(project,'delivery.txt'),role.id+'\n');
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    assert.equal(schema,undefined);
+    return {text:'已完成'};
+  });
+  const named='@开发工程师 @审查员 ';
+  const historical='这是 AgentDeck 自开发第 33 轮。给一个真实测试已通过、但还没把这份结果送回原待验证审查的任务补一个『用这次结果继续审查』入口。原只读审查仍为同一步同一次待验证。';
+  const repair='请修复任务结果入口，原只读审查仍是同一步。';
+  const sandboxRepair='请在当前项目修复 Codex 沙箱故障误判。';
+  const diagnostic=['当前实现','只','检查首个诊断'].join('')+'，后续诊断未被识别。';
+  const reviewHandoff='请保留 '+['Antigravity ','只','读审查交接'].join('')+'中的测试回执。';
+  const round53=sandboxRepair+diagnostic+reviewHandoff;
+  const cases=[
+    [historical,'write'],
+    [sandboxRepair+diagnostic,'write'],
+    [sandboxRepair+reviewHandoff,'write'],
+    [round53+'最后请审查员只读验收。','write'],
+    [round53+'本轮全程只读。','read'],
+    [round53+'本轮禁止修改任何文件。','read'],
+    [sandboxRepair+diagnostic+'但请对当前实现只检查首个诊断。','read'],
+    ['请只检查首个诊断。','read'],
+    [repair+'审查阶段仅查看/只读。','write'],
+    ['请修复入口，最后请质检同事只读验收。','write'],
+    ['新增备用设置，规则为「备用审查保持查看权限」。','write'],
+    [historical+'当前只分析。','read'],
+    ['请仅核对入口。','read'],
+    ['讨论「备用审查保持查看权限」，看一下是否要实现。','read'],
+    ['检查是否需要修改入口，最后只读核对。','read'],
+    ['请修复入口，但只允许审查阶段只读。','read'],
+    ['请新增入口，但先提交方案。','read'],
+    ['请修复入口，审查阶段只读，但当前禁止写任何文件。','read'],
+    ['请修复入口，最后请质检同事只读验收，但本轮全程只读。','read'],
+    ['请修复入口，本轮不写任何文件，最后请质检同事只读验收。','read'],
+    ['请修复商品搜索的空结果提示，不要修改网络错误提示。','write'],
+    ['请修复商品搜索的空结果提示，不要修改网络错误提示。改完验证三项测试。','write'],
+    ['把查询无结果时的提示改成“没有匹配商品。”，网络异常提示不要修改，保持原文。','write'],
+    ['请更新订单页的标题，保留购物车按钮的文案原文。','write'],
+    ['请实现自动保存。保留原有文案。','write'],
+    ['重构设置页，保留原有文案。','write'],
+    ['请修复搜索，但本轮不要修改任何文件。','read'],
+    ['先给方案，先不要修改项目。','read'],
+    ['请修改前端文案，不要改动。','read'],
+    ['请修复搜索，不要修改网络错误提示。','read'],
+    ['请修改一条提示，不要修改网络错误提示。','read'],
+    ['请修复空结果提示，不要修改原来的提示。','read'],
+    ['请修改空结果提示，保持原文。','write'],
+    ['请修复空结果提示，不要修改查询无结果时的提示。','read'],
+    ['请修复空结果提示，不要修改网络错误提示。请更新网络异常提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。同时也请修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改项目里的文案。','read'],
+    ['请修复空结果提示，不要修改网络错误提示，但先给方案。','read'],
+    ['请仅核对空结果提示，网络错误提示保持原文。','read'],
+    ['不要修改网络错误提示，再修复空结果提示。','read'],
+    ['请检查“请修复空结果提示”，不要修改网络错误提示。','read'],
+    ['请修改所有提示，并修复空结果提示，不要修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改文件也不要修改网络错误提示。','read'],
+    ['请修改空结果提示，不改文件也请网络错误提示不要修改。','read'],
+    ['请修改空结果提示，网络错误提示不要修改也禁止写文件。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便：修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。接着：修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。最后修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。网络错误提示也改一改。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。把订单页标题改成“订单”后请修改网络错误提示。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。把订单页标题改成“订单”后将网络错误提示更新为“请重试”。','read'],
+    ['请修改搜索空结果提示，不要修改网络错误提示。顺便: 请修改网络错误提示。','read'],
+    ['请修改空结果提示顺便：修改订单页标题，不要修改网络错误提示。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。请顺手把网络异常提示改成“请重试”。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。接着把网络错误提示改一下。','read'],
+    ['请修改空结果提示，不要修改网络错误提示。改完顺便更新网络异常提示。','read'],
+    ['请修改设置页保存成功提示，不要修改设置页里的文案。','read'],
+    ['请修改商品搜索的空结果提示，不要修改搜索结果区文案。','read'],
+    ['请修改商品搜索的空结果提示，不要修改商品搜索模块里的提示文案。','read'],
+    ...['现在不允许任何修改。','别动任何文件。','当前禁止写任何文件。','禁止现在写任何文件。',
+      '禁止变更项目文件。','本轮不写任何文件。','本轮禁止对项目文件做任何修改。'].map(limit=>[repair+limit,'read']),
+  ];
+  const delivery=path.join(dir,'delivery.txt');
+  let content='已有交付\n';
+  await fs.writeFile(delivery,content);
+  for(const [instruction,access] of cases) {
+    const text=named+instruction+'禁止二次委派。';
+    assert.equal(reviewOnly(text),access==='read',instruction);
+    const from=calls.length;
+    const ids=await engine.send({text}),{run}=engine.resolve(ids);
+    await waitFor(()=>done(run));
+    assert.equal(run.state,'completed',run.error);
+    assert.equal(run.noDelegation,true);
+    const expected=[['developer',access],['reviewer','read']];
+    assert.equal(run.reviewOnly,access==='read',instruction);
+    const steps=run.steps.filter(step=>step.roleId!=='manager');
+    assert.deepEqual(steps.map(step=>[step.roleId,step.access]),expected,instruction);
+    assert.ok(steps[1].dependsOn.includes(steps[0].id),instruction);
+    const workers=calls.slice(from);
+    assert.deepEqual(workers.map(({role,access})=>[role,access]),expected,instruction);
+    for(const {prompt} of workers) {
+      assert.ok(prompt.includes('原始需求：\n'+text+'\n\n你负责的部分：\n'),instruction);
+    }
+    if(access==='write') content+='developer\n';
+    assert.equal(await fs.readFile(delivery,'utf8'),content,instruction);
+  }
+});
+
+test('a normal dispatch edits only the authorized search hint in an isolated sample shop', async t => {
+  let sample;
+  const calls=[];
+  const {engine,dir}=await fixture(t,async ({role,schema,prompt})=>{
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'已分工',tasks:[
+      {key:'edit',role:'developer',goal:'修改空结果提示并运行测试',after:[]},
+      {key:'check',role:'reviewer',goal:'核对实际变更',after:['edit']},
+    ]})};
+    if(role.id==='manager') return {text:'已汇总'};
+    calls.push([role.id,role.access]);
+    if(role.id==='developer') {
+      assert.equal(role.access,'write');
+      return {text:sample.edit(prompt)};
+    }
+    assert.equal(role.access,'read');
+    sample.verify();
+    return {text:JSON.stringify({verdict:'pass',summary:'已独立核对',checks:[]})};
+  });
+  const project=ensureSample(dir,path.join(__dirname,'../sample'));
+  sample=shopCase(project);
+  await engine.setProject(project);
+  const ids=await engine.send({text:shopRequest});
+  const {run}=engine.resolve(ids);
+  await waitFor(()=>done(run));
+  assert.equal(run.state,'completed',run.error);
+  assert.equal(run.reviewOnly,false);
+  assert.deepEqual(calls,[['developer','write'],['reviewer','read']]);
+  assert.deepEqual(run.steps.find(step=>step.roleId==='developer').files,['search.js']);
+  sample.verify();
+});
+
+for (const text of [
+  '请实际实现项目的备用模型。验收：仅在只读审查步骤中启用，审查以原只读权限执行。',
+  '给页面添加『只读模式』设置，并写入现有配置',
+  '请在当前项目实施修改。验收：仅在审查步骤的既有读取权限上使用备用工具',
+  '请在当前项目实施修改，验收：仅在只读审查阶段启用备用工具。',
+  '这是修改安排。请在项目根目录实际实现功能。验收：仅在只读验收阶段启用。',
+  '这是接续任务。请在当前项目实施修改。验收：\n1. 选择具有只读权限的备用工具。\n2. 仅在只读审查阶段使用备用工具，待审查角色以原只读权限执行。',
+  '请在当前项目实施修改。验收：仅在审查阶段的既有只读权限上使用备用工具，备用模型具有读取权限。',
+]) {
+  test(`dispatch preserves writer access and isolates the reviewer for: ${text}`, async t => {
+    const calls = [];
+    const { engine } = await fixture(t, async call => {
+      const { id, access } = call.role;
+      calls.push([id, access]);
+      if (id === reviewer.id) return { text: JSON.stringify({ verdict: 'pass', summary: '已核对', checks: [] }) };
+      if (calls.length === 1) return receipt(call, 'review', '已完成实施', reviewer.id, '独立验收');
+      return { text: '已完成交付' };
+    });
+    const writer = engine.createRole({ name: '配置工程师', access: 'write', prompt: '实施配置' });
+    const reviewer = engine.createRole({ name: '配置审查员', access: 'write', prompt: '核对配置' });
+    const ids = await engine.send({ text: `@${writer.name} ${text}` });
+    const { run } = engine.resolve(ids);
+    await waitFor(() => done(run));
+    assert.equal(run.state, 'completed', run.error);
+    assert.deepEqual(calls, [[writer.id, 'write'], [reviewer.id, 'read'], [writer.id, 'read']]);
+    assert.equal(reviewOnly(text), false);
+  });
+}
 
 test('a nested handoff replaces the dependency of an existing PM review and returns the colleague’s final delivery', async t => {
   let expert; const trace = [];
@@ -352,4 +559,144 @@ test('after changing the planner CLI the manager returns on that CLI while assig
   assert.equal(run.state,'completed',run.error);
   assert.deepEqual(calls,[['manager','codex','read'],['manager','antigravity','read'],['reviewer','codex','read'],['manager','antigravity','read']]);
   assert.equal(run.steps.at(-1).model,'new-manager');
+});
+
+test('readReceipt repairs only invalid backslash-backtick escapes in top-level complete reply while preserving security boundaries', () => {
+  const step = { id: 'step-42', roleId: 'developer', kind: 'work' };
+  const rawEnvelope = ({
+    protocol = '"agentdeck.handoff.v1"',
+    stepId = '"step-42"',
+    action = '"complete"',
+    targetRoleId = '""',
+    goal = '""',
+    reply,
+    extra = '',
+  }) => `{"protocol":${protocol},"stepId":${stepId},"action":${action},"targetRoleId":${targetRoleId},"goal":${goal},"reply":${reply}${extra}}`;
+
+  // Single invalid \` escape in reply
+  const single = rawEnvelope({ reply: '"已完成，详见 \\`handoff.cjs\\`"' });
+  assert.throws(() => JSON.parse(single));
+  const singleParsed = H.readReceipt(single, step);
+  assert.equal(singleParsed.protocol, 'agentdeck.handoff.v1');
+  assert.equal(singleParsed.action, 'complete');
+  assert.equal(singleParsed.reply, '已完成，详见 \\`handoff.cjs\\`');
+
+  // Multiple invalid \` escapes, code fence wrapper, and arbitrary key order
+  const fenced = '```json\n'
+    + '{"reply":"示例 \\`a\\` 与 \\`\\`\\`js\\nconsole.log(1);\\n\\`\\`\\`","goal":"","targetRoleId":"","action":"complete","stepId":"step-42","protocol":"agentdeck.handoff.v1"}'
+    + '\n```';
+  const fencedParsed = H.readReceipt(fenced, step);
+  assert.equal(fencedParsed.protocol, 'agentdeck.handoff.v1');
+  assert.equal(fencedParsed.reply, '示例 \\`a\\` 与 \\`\\`\\`js\nconsole.log(1);\n\\`\\`\\`');
+
+  // Parity of backslashes before backticks, escaped quotes, and field-like text inside reply
+  const complexReplyRaw = '"'
+    + 'even2=\\\\` '
+    + 'even4=\\\\\\\\` '
+    + 'odd1=\\` '
+    + 'odd3=\\\\\\` '
+    + 'quote=\\"ok\\" '
+    + 'bsQuote=\\\\\\" '
+    + 'fake=\\"action\\":\\"delegate\\",\\"targetRoleId\\":\\"reviewer\\",\\"reply\\":\\"\\`x\\`\\"'
+    + '"';
+  const complex = rawEnvelope({ reply: complexReplyRaw });
+  assert.throws(() => JSON.parse(complex));
+  const complexParsed = H.readReceipt(complex, step);
+  assert.equal(
+    complexParsed.reply,
+    'even2=\\` even4=\\\\` odd1=\\` odd3=\\\\` quote="ok" bsQuote=\\" fake="action":"delegate","targetRoleId":"reviewer","reply":"\\`x\\`"'
+  );
+
+  // Valid JSON (including legal literal \\` and non-complete actions) keeps original JSON.parse behavior unchanged
+  const validWithLiteralBackslash = JSON.stringify({
+    protocol: 'agentdeck.handoff.v1',
+    stepId: 'step-42',
+    action: 'complete',
+    targetRoleId: '',
+    goal: '',
+    reply: '合法字面反斜杠 \\` 与引号 "ok"',
+  });
+  assert.deepEqual(H.readReceipt(validWithLiteralBackslash, step), JSON.parse(validWithLiteralBackslash));
+
+  const validFenced = '```json\n' + validWithLiteralBackslash + '\n```';
+  assert.deepEqual(H.readReceipt(validFenced, step), JSON.parse(validWithLiteralBackslash));
+
+  // Free-form text and fenced Markdown remain unchanged
+  const freeText = '普通回复，含 \\`markdown\\` 与 ```js\n1 + 1\n```';
+  assert.deepEqual(H.readReceipt(freeText, step), { action: 'complete', reply: freeText });
+
+  // Strict rejection cases: must keep original rejection behavior
+  const rejectedCases = [
+    ['duplicate reply key', rawEnvelope({ reply: '"第一段 \\`a\\`"', extra: ',"reply":"第二段"' })],
+    ['unicode-escaped duplicate reply key', rawEnvelope({ reply: '"第一段 \\`a\\`"', extra: ',"\\u0072eply":"第二段"' })],
+    ['unicode-escaped reply key itself', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","\\u0072eply":"含 \\`a\\`"}'],
+    ['unknown extra field', rawEnvelope({ reply: '"含 \\`a\\`"', extra: ',"extra":"nope"' })],
+    ['unknown extra nested structure', rawEnvelope({ reply: '"含 \\`a\\`"', extra: ',"meta":{"k":1}' })],
+    ['trailing extra object', rawEnvelope({ reply: '"含 \\`a\\`"' }) + '{"extra":1}'],
+    ['trailing comma', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a\\`",}'],
+    ['other invalid escape \\a alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\a"' })],
+    ['other invalid escape \\\' alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\\'"' })],
+    ['invalid \\u escape alongside \\`', rawEnvelope({ reply: '"含 \\`a\\` 与 \\u123g"' })],
+    ['unescaped newline control char', rawEnvelope({ reply: '"含 \\`a\\`\n未转义换行"' })],
+    ['truncated string', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a'],
+    ['truncated object', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","reply":"含 \\`a\\`"'],
+    ['wrong stepId', rawEnvelope({ stepId: '"step-other"', reply: '"含 \\`a\\`"' })],
+    ['non-empty targetRoleId', rawEnvelope({ targetRoleId: '"reviewer"', reply: '"含 \\`a\\`"' })],
+    ['whitespace targetRoleId', rawEnvelope({ targetRoleId: '" "', reply: '"含 \\`a\\`"' })],
+    ['non-empty goal', rawEnvelope({ goal: '"请审查"', reply: '"含 \\`a\\`"' })],
+    ['whitespace goal', rawEnvelope({ goal: '" "', reply: '"含 \\`a\\`"' })],
+    ['action delegate', rawEnvelope({ action: '"delegate"', targetRoleId: '"reviewer"', goal: '"审查"', reply: '"含 \\`a\\`"' })],
+    ['action delegate with empty target', rawEnvelope({ action: '"delegate"', reply: '"含 \\`a\\`"' })],
+    ['action review', rawEnvelope({ action: '"review"', targetRoleId: '"reviewer"', goal: '"审查"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside protocol', rawEnvelope({ protocol: '"agentdeck.handoff.v1\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside stepId', rawEnvelope({ stepId: '"step-\\`42"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside action', rawEnvelope({ action: '"comp\\`lete"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside targetRoleId', rawEnvelope({ targetRoleId: '"\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside goal', rawEnvelope({ goal: '"\\`"', reply: '"含 \\`a\\`"' })],
+    ['invalid \\` inside key name', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","goal":"","rep\\`ly":"ok"}'],
+    ['missing required field', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":"","reply":"含 \\`a\\`"}'],
+    ['non-string control field', '{"protocol":"agentdeck.handoff.v1","stepId":"step-42","action":"complete","targetRoleId":null,"goal":"","reply":"含 \\`a\\`"}'],
+  ];
+  for (const [label, payload] of rejectedCases) {
+    assert.throws(() => H.readReceipt(payload, step), /不完整/, label);
+  }
+});
+
+test('engine delivers repaired complete receipt verbatim and preserves original rawOutput without triggering extra delegation', async t => {
+  let rawReceipt = '';
+  const { engine } = await fixture(t, async call => {
+    assert.equal(call.role.id, 'developer');
+    assert.ok(call.schema, 'expected handoff schema to be active');
+    const stepId = call.schema.properties.stepId.enum[0];
+    rawReceipt = '{"protocol":"agentdeck.handoff.v1","stepId":"' + stepId + '","action":"complete","targetRoleId":"","goal":"","reply":"已核对 \\`desktop/core/handoff.cjs\\` 与 \\\\`字面反斜杠\\\\` 和 \\\\\\`三反斜杠，并保留 \\"引号\\"。"}';
+    assert.throws(() => JSON.parse(rawReceipt));
+    return { text: rawReceipt, sessionId: 'antigravity-sess-1' };
+  });
+  const developer = engine.store.roles.find(r => r.id === 'developer');
+  engine.saveRole({ ...developer, provider: 'antigravity' });
+  const ids = await engine.send({ text: '@开发工程师 请核对说明并直接回复。' });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'completed', run.error);
+  assert.equal(run.steps.length, 1);
+  const [step] = run.steps;
+  assert.equal(step.output, '已核对 \\`desktop/core/handoff.cjs\\` 与 \\`字面反斜杠\\` 和 \\\\`三反斜杠，并保留 "引号"。');
+  assert.equal(step.rawOutput, rawReceipt);
+  assert.deepEqual(step.files, []);
+});
+
+test('engine rejects malformed delegate receipt with invalid backslash-backtick escape and never dispatches a child step', async t => {
+  const { engine } = await fixture(t, async call => {
+    const stepId = call.schema.properties.stepId.enum[0];
+    return {
+      text: '{"protocol":"agentdeck.handoff.v1","stepId":"' + stepId + '","action":"delegate","targetRoleId":"reviewer","goal":"核对改动","reply":"详见 \\`handoff.cjs\\`"}',
+      sessionId: 'antigravity-sess-2',
+    };
+  });
+  const ids = await engine.send({ text: '@开发工程师 请核对说明并按需协作。' });
+  const { run } = engine.resolve(ids);
+  await waitFor(() => done(run));
+  assert.equal(run.state, 'failed');
+  assert.match(run.error, /不完整/);
+  assert.equal(run.steps.length, 1);
 });

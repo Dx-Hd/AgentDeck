@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Icon, providerOptions, useProviderName} from './components.jsx';
 import {effortDefaults as strength} from './model-defaults.mjs';
+import {extractRoleMentions} from '../core/mention-text.cjs';
 
 const idle={status:'idle',models:[],defaultModel:'',defaultEffort:''};
 const effortNames={none:'无',minimal:'极低',low:'低',medium:'中等',high:'高',xhigh:'超高',max:'最高',ultra:'极高'};
@@ -12,7 +13,7 @@ export function matchingCheck(tool,check) {
   return normalize(check.binary)===normalize(tool.path);
 }
 
-export function useModelCatalogs(api,project,threadId,tools) {
+export function useModelCatalogs(api,project,threadId,tools,scopeToProject=false) {
   const cache=useRef(new Map());
   const [,redraw]=useState(0);
   const providers=providerOptions(tools);
@@ -21,16 +22,19 @@ export function useModelCatalogs(api,project,threadId,tools) {
     (project || '').toLowerCase().replaceAll('/','\\'),id,binary,config
   ])])),[project,signature]);
 
-  const load=useCallback(async (provider,retry=false)=>{
+  const load=useCallback(async (provider,retry=false,refresh=false)=>{
     const key=keys[provider];
-    if(!key || (!retry && cache.current.has(key))) return;
-    const request={...idle,provider,status:'loading'};
+    const previous=cache.current.get(key);
+    if(!key || previous?.loading || (!retry && !refresh && previous)) return;
+    const request={...(refresh && previous?.status==='ready' ? previous : {...idle,provider,status:'loading'}),loading:true};
     cache.current.set(key,request);
     redraw(n=>n+1);
     let result;
     try {
       if(!api?.listModels) throw new Error('模型目录连接未就绪。');
-      const data=await api.listModels(provider,threadId || '');
+      const data=scopeToProject
+        ? await api.listModels(provider,'',project)
+        : await api.listModels(provider,threadId || '');
       if(!Array.isArray(data?.models)) throw new Error('CLI 返回的模型目录无效。');
       result={...idle,provider,status:'ready',models:data.models.filter(m=>m && typeof m.id==='string' && m.id),
         defaultModel:data.defaultModel || '',defaultEffort:data.defaultEffort || ''};
@@ -42,7 +46,8 @@ export function useModelCatalogs(api,project,threadId,tools) {
       cache.current.set(key,result);
       redraw(n=>n+1);
     }
-  },[api,keys,threadId]);
+    return result;
+  },[api,keys,threadId,project,scopeToProject]);
   const invalidate=useCallback(provider=>{
     for(const [key,entry] of cache.current) if(!provider || entry.provider===provider) cache.current.delete(key);
     redraw(n=>n+1);
@@ -58,15 +63,8 @@ export function useVisibleCatalogs(catalogs,visible) {
 }
 
 export function draftContext(text,roles) {
-  const visible=text.replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60/g,' ');
-  const byLength=[...roles].sort((a,b)=>b.name.length-a.name.length);
-  const ids=new Set();
-  for(const match of visible.matchAll(/[@＠]([\p{L}\p{N}_-]+)/gu)) {
-    if(match.index>0 && /[A-Za-z0-9_.+%-]/.test(visible[match.index-1])) continue;
-    const role=byLength.find(r=>match[1].startsWith(r.name));
-    if(role) ids.add(role.id);
-  }
-  return {key:Array.from(ids).sort().join('|'),roleId:ids.size===1?[...ids][0]:roles.find(r=>r.id==='manager')?.id || roles[0]?.id};
+  const ids=new Set(extractRoleMentions(text,roles));
+  return {ids,key:Array.from(ids).sort().join('|'),roleId:ids.size===1?[...ids][0]:roles.find(r=>r.id==='manager')?.id || roles[0]?.id};
 }
 
 export function roleProfile(role,overrides) {
@@ -83,12 +81,12 @@ export function modelName(entry=idle,id) {
   return active?.label || active?.id || id || entry.defaultModel || 'CLI 默认';
 }
 
-export function ModelField({entry=idle,current,configured=[],onChange,onRetry,testId,label='模型'}) {
+export function ModelField({entry=idle,current,configured=[],onChange,onRetry,testId,label='模型',requireExplicit=false}) {
   const missing=[...new Set([...configured,current])].filter(id=>id && !entry.models.some(m=>m.id===id));
   return <div className="model-field">
     <label className="field">{label}
       <select value={current || ''} onChange={e=>onChange(e.target.value)} data-testid={testId}>
-        <option value="">{entry.defaultModel?'CLI 默认（'+modelName(entry,'')+'）':'CLI 默认'}</option>
+        <option value="" disabled={requireExplicit}>{requireExplicit?'请选择模型':entry.defaultModel?'CLI 默认（'+modelName(entry,'')+'）':'CLI 默认'}</option>
         {entry.models.map(m=><option key={m.id} value={m.id} title={m.id}>{m.label && m.label.toLowerCase()!==m.id.toLowerCase()?m.label+' · '+m.id:m.label || m.id}</option>)}
         {missing.map(id=><option key={id} value={id}>{id}（已配置）</option>)}
       </select>
@@ -119,6 +117,11 @@ export function RoundModels({roles,role,overrides,onRole,onProfile,catalogs}) {
   const provider=profile?.provider;
   const entry=catalogs.entries[provider] || idle;
   useVisibleCatalogs(catalogs,[provider]);
+  const {load}=catalogs;
+  useEffect(()=>{
+    // Model lookup can recover a Codex path after the last tool probe failed.
+    if(open && provider==='codex') load(provider,false,true);
+  },[open,provider,load]);
   const {efforts,defaultEffort}=strength(entry,profile?.model);
   const label=modelName(entry,profile?.model);
   const chosenEffort=effortName(profile?.effort || defaultEffort);

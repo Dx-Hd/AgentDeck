@@ -1,4 +1,5 @@
 import React from 'react';
+import {Badge} from './affectui/index.jsx';
 
 const shapes = {
   stack: <><path d="m3 8 9-5 9 5-9 5-9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></>,
@@ -31,6 +32,7 @@ const shapes = {
   clock: <><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.5 2"/></>,
   search: <><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5"/></>,
   more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
+  pin: <><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></>,
 };
 
 export function Icon({name,size=18,className=''}) {
@@ -67,8 +69,11 @@ export function Avatar({role,small=false}) {
   return <span aria-hidden="true" className={'role-avatar '+roleTone(role)+(small?' small':'')}>{Array.from(text)[0]}</span>;
 }
 
+const stateTones={running:'info',completed:'success',failed:'danger',interrupted:'danger',
+  queued:'warning',waiting:'warning',blocked:'warning'};
+
 export function StateLabel({state}) {
-  return <span className={'state state-'+state}><i aria-hidden="true"/>{stateName(state)}</span>;
+  return <Badge className={'state state-'+state} tone={stateTones[state] || 'neutral'} dot>{stateName(state)}</Badge>;
 }
 
 export function timeText(value) {
@@ -83,15 +88,27 @@ export function EmptyNote({icon,title,children}) {
   return <div className="empty-note"><span className="note-icon"><Icon name={icon}/></span><div><strong>{title}</strong>{children && <p>{children}</p>}</div></div>;
 }
 
+const windowsTarget = character => {
+  const segment = String.raw`${character}+(?<! )`;
+  const prefix = String.raw`(?:[a-z]:[\\/]|\\\\${segment}[\\/]${segment}[\\/])`;
+  return String.raw`${prefix}(?:${segment}[\\/])*${segment}(?::[0-9]+)?`;
+};
+const windowsAngleTarget = windowsTarget(String.raw`[^\\/:<>"|?*\x00-\x1f]`);
+const windowsBareTarget = windowsTarget(String.raw`[^\\/:<>"|?*\s()]`);
+const fileTarget = String.raw`<file:\/\/[^>\n]+>|file:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+?|<${windowsAngleTarget}>|${windowsBareTarget}`;
+const inlinePieces = new RegExp(String.raw`(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:${fileTarget})\))`, 'gi');
+
 function Inline({text}) {
   // Small display-only subset. File paths and text returned by CLIs stay inert.
-  const pieces = String(text).split(/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:<file:\/\/[^>\n]+>|file:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+?)\))/gi);
+  const pieces = String(text).split(inlinePieces);
   return pieces.map((s,i)=>{
     if (s.charCodeAt(0)===96 && s.charCodeAt(s.length-1)===96) return <code key={i}>{s.slice(1,-1)}</code>;
     if (s.startsWith('**') && s.endsWith('**')) return <strong key={i}><Inline text={s.slice(2,-2)}/></strong>;
     if (i%2===1 && s.startsWith('[')) {
-      const match=/^\[([^\]\n]+)\]\(<?(file:\/\/.+?)>?\)$/i.exec(s);
-      if (match) return <span key={i} className="inline-file" title={match[2]}><Icon name="file" size={13}/>{match[1]}</span>;
+      const labelEnd = s.indexOf('](');
+      const target = s.slice(labelEnd + 2, -1);
+      const title = target.startsWith('<') ? target.slice(1, -1) : target;
+      return <span key={i} className="inline-file" title={title}><Icon name="file" size={13}/>{s.slice(1,labelEnd)}</span>;
     }
     return s;
   });

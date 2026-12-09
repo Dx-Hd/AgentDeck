@@ -1,7 +1,25 @@
 'use strict';
 
+const {attemptDisplayError,summaryRecoveryVisibleErrors}=require('./summary-recovery-view.cjs');
+const {parseExpectedCount}=require('./verification-results.cjs');
+const {antigravityConfirmedWriteConflictPaths,normalizeConflictRelativePath}=require('./provider-errors.cjs');
 const array=value=>Array.isArray(value)?value:[];
-const recordId=(record,index)=>String(record.id ?? record.checkedAt ?? 'index:'+index);
+const receiptId=(record,index)=>String((record?.id || record?.checkedAt) ?? 'index:'+index);
+const savedVerificationId=record=>!record.legacy && typeof record.id==='string' && record.id.trim()?record.id:null;
+
+function searchableWriteConflictPaths(attempt,project) {
+  const conflicts=antigravityConfirmedWriteConflictPaths(attempt);
+  if(!conflicts.length) return conflicts;
+  const windowsPath=typeof project==='string' && /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(project);
+  const key=relative=>windowsPath?relative.toLowerCase():relative;
+  const seen=new Set(array(attempt.files).map(file=>key(normalizeConflictRelativePath(file))));
+  return conflicts.filter(({relative})=>{
+    const pathKey=key(relative);
+    if(seen.has(pathKey)) return false;
+    seen.add(pathKey);
+    return true;
+  });
+}
 
 // The source is a conversation archive, not a document to stringify. Only
 // index fields that have a user-visible surface; keep the exact navigation
@@ -16,6 +34,12 @@ function searchContent(thread) {
   }
   function files(location,object,base) {
     for(const [i,name] of array(object?.files).entries()) add('file',location,[...base,'files',i],name);
+  }
+  function attemptFiles(location,attempt,base) {
+    files(location,attempt,base);
+    for(const {recordIndex,pathIndex,rawPath} of searchableWriteConflictPaths(attempt,thread.project)) {
+      add('file',location,[...base,'unverifiedFileChanges',recordIndex,'paths',pathIndex],rawPath);
+    }
   }
   function evidence(location,entry,base) {
     fields('file',location,entry,base,'path');
@@ -39,7 +63,7 @@ function searchContent(thread) {
     else requirement(receipt,run.source?.acceptance,[...r,'source','acceptance']);
     evidence(receipt,run.deliveryBaseline,[...r,'deliveryBaseline']);
     for(const [i,check] of array(run.deliveryChecks).entries()) {
-      if(check) evidence({...receipt,recordId:recordId(check,i)},check,[...r,'deliveryChecks',i]);
+      if(check) evidence({...receipt,recordId:receiptId(check,i)},check,[...r,'deliveryChecks',i]);
     }
     for(const [si,step] of array(run.steps).entries()) {
       if(!step) continue;
@@ -52,35 +76,58 @@ function searchContent(thread) {
       if(step.rawOutput!==step.output) fields('reply',current,step,s,'rawOutput');
       fields('error',current,step,s,'error');
       if(step.error && step.failure?.kind!=='other') fields('error',current,step.failure,[...s,'failure'],'hint');
+      const stepRecovery=summaryRecoveryVisibleErrors(step.summarySessionRecovery,step.state,step.error);
+      fields('error',current,stepRecovery,[...s,'summarySessionRecovery'],'error','recoveryError');
       fields('diff',current,step,s,'diff');
-      files(current,step,s);
+      attemptFiles(current,step,s);
       for(const [j,old] of array(step.attemptHistory).entries()) {
         if(!old) continue;
         const a=[...s,'attemptHistory',j],loc={...current,scope:'attempt',attempt:old.attempt || j+1};
         fields('reply',loc,old,a,'output');
         fields('error',loc,old,a,'error');
+        const oldRecovery=summaryRecoveryVisibleErrors(old.summarySessionRecovery,old.state,attemptDisplayError(old));
+        fields('error',loc,oldRecovery,[...a,'summarySessionRecovery'],'error','recoveryError');
         fields('diff',loc,old,a,'diff');
-        files(loc,old,a);
+        attemptFiles(loc,old,a);
       }
       const branch={...current,scope:'branch-delivery'};
       requirement(branch,step.branchAcceptance,[...s,'branchAcceptance']);
       evidence(branch,step.branchBaseline,[...s,'branchBaseline']);
       for(const [j,check] of array(step.branchChecks).entries()) {
-        if(check) evidence({...branch,attempt:check.attempt || 1,recordId:recordId(check,j)},check,[...s,'branchChecks',j]);
+        if(check) evidence({...branch,attempt:check.attempt || 1,recordId:receiptId(check,j)},check,[...s,'branchChecks',j]);
       }
     }
     for(const [i,record] of array(run.verifications).entries()) {
       if(!record) continue;
-      const b=[...r,'verifications',i],loc={...runLocation,scope:'verification',recordId:recordId(record,i)};
+      const b=[...r,'verifications',i],loc={...runLocation,scope:'verification',recordId:receiptId(record,i)};
+      add('verification',loc,[...b,'id'],savedVerificationId(record));
+      if(record.kind==='test') fields('verification',loc,record,b,'scriptId');
       fields('verification',loc,record,b,'command','url','log');
       if(record.hasImage) fields('verification',loc,record,b,'imageSHA256');
       if(record.finalUrl!==record.url) fields('verification',loc,record,b,'finalUrl');
       fields('error',loc,record,b,'error','evidenceError');
+      if(record.reviewContinuation?.error!==record.error) {
+        fields('error',loc,record.reviewContinuation,[...b,'reviewContinuation'],'error');
+      }
+      if(record.kind==='test' && record.workbenchTest && record.state==='failed') {
+        fields('error',loc,record,b,'stderrExcerpt');
+      }
       const results=array(record.results),plan=array(record.steps);
       for(let j=0;j<Math.max(plan.length,results.length);j++) {
+        const action=results[j]?.action || plan[j]?.action;
         if(results[j]?.selector) fields('verification',loc,results[j],[...b,'results',j],'selector');
         else fields('verification',loc,plan[j],[...b,'steps',j],'selector');
         if(plan[j]?.action==='assertText') fields('verification',loc,plan[j],[...b,'steps',j],'value');
+        else if(action==='assertCount') {
+          const expected=parseExpectedCount(plan[j]?.value);
+          if(expected!==null) add('verification',loc,[...b,'steps',j,'value'],String(expected));
+          else if(Number.isSafeInteger(results[j]?.expectedCount) && results[j].expectedCount>=0) {
+            add('verification',loc,[...b,'results',j,'expectedCount'],String(results[j].expectedCount));
+          }
+          if(Number.isSafeInteger(results[j]?.actualCount) && results[j].actualCount>=0) {
+            add('verification',loc,[...b,'results',j,'actualCount'],String(results[j].actualCount));
+          }
+        }
         fields('verification',loc,results[j],[...b,'results',j],'detail');
       }
     }
@@ -100,7 +147,7 @@ function searchContent(thread) {
     }
     for(const [i,check] of array(parallel.checks).entries()) {
       if(!check) continue;
-      const b=[...p,'checks',i],loc={...runLocation,scope:'parallel-check',recordId:recordId(check,i)};
+      const b=[...p,'checks',i],loc={...runLocation,scope:'parallel-check',recordId:receiptId(check,i)};
       fields('verification',loc,check,b,'command','log');
       if(!check.command) fields('verification',loc,check,b,'scriptId');
       fields('error',loc,check,b,'error');
@@ -112,4 +159,4 @@ function searchContent(thread) {
   return entries;
 }
 
-module.exports={searchContent};
+module.exports={searchContent,receiptId,savedVerificationId,searchableWriteConflictPaths};

@@ -1,5 +1,6 @@
 import React, {useId} from 'react';
 import {Icon} from './components.jsx';
+import {Button} from './affectui/index.jsx';
 import './appearance.css';
 
 const defaults = {mode:'system', accent:'graphite', fontSize:'standard'};
@@ -59,8 +60,8 @@ export default function Appearance({appearance, onChange}) {
     <div className="appearance-content">
       <header className="appearance-header">
         <h2 id={group+'-title'}>外观</h2>
-        <button className="appearance-reset" type="button" onClick={()=>onChange({...defaults})}
-          disabled={isDefault} data-testid="appearance-reset"><Icon name="retry" size={14}/>恢复默认</button>
+        <Button className="appearance-reset" size="sm" variant="secondary" onClick={()=>onChange({...defaults})}
+          disabled={isDefault} data-testid="appearance-reset" icon={<Icon name="retry" size={14}/>}>恢复默认</Button>
       </header>
       <fieldset className="appearance-themes">
         <legend>界面主题</legend>

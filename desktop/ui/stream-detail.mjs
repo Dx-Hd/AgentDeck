@@ -1,6 +1,6 @@
 const contextFields=new Set(['contextUsage','canCompact','compactSupportKnown','compaction']);
-const stepFields=new Set(['output','diff','detail','sessionId','model','effort','files','requestedProfile','supplementSubmissions',...contextFields]);
-const textFields=new Set(['output','diff','detail','sessionId','model','effort']);
+const stepFields=new Set(['output','diff','detail','sessionId','model','effort','confirmedModel','confirmedEffort','files','requestedProfile','supplementSubmissions',...contextFields]);
+const textFields=new Set(['output','diff','detail','sessionId','model','effort','confirmedModel','confirmedEffort']);
 const record=value=>value!==null && typeof value==='object' && !Array.isArray(value);
 const contextKey=(proposal,provider,session)=>JSON.stringify([proposal || '',provider,session]);
 

@@ -3,7 +3,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {createHash}=require('node:crypto');
-const {diffRows,stepChanges,linesInRange}=require('../core/diff-lines.cjs');
+const {diffPatchKey,diffRows,stepChanges,linesInRange,validReviewPatch}=require('../core/diff-lines.cjs');
 const {resolveDiffReview}=require('../core/diff-review.cjs');
 
 const hash=patch=>createHash('sha256').update(patch).digest('hex');
@@ -49,6 +49,24 @@ test('rejects stale diff blocks, other files, tampered text and ranges crossing 
   assert.throws(()=>run({side:'before'}),/选区/);
   assert.throws(()=>run({lines:['replacement','return filtered;']}),/选区/);
   assert.throws(()=>resolveDiffReview({step:{...sample,diff:sample.diff.replace('+new','+other')},project,selection:reference}),/差异已变化/);
+});
+
+test('browser fingerprint and stored range identify the selected block and hunk after the fold',async()=>{
+  const file='src/search.js';
+  const block=label=>['--- a/'+file,'+++ b/'+file,'@@ -1,250 +1,250 @@',
+    ...Array.from({length:250},(_,i)=>' context '+i),'@@ -260,2 +260,2 @@','-'+label,'+replacement',' shared context'].join('\n');
+  const step={files:[file],diff:block('first block')+'\n'+block('second block')};
+  const reference=selection(step,file,1,'before',260,261);
+  const {note,lines,instruction,...saved}=resolveDiffReview({step,project,selection:reference});
+  const [first,second]=stepChanges(step,project).get(file);
+  assert.ok(validReviewPatch(saved));
+  assert.equal(saved.patchKey,await diffPatchKey(second));
+  assert.notEqual(saved.patchKey,await diffPatchKey(first));
+  assert.equal(saved.block,1);
+  assert.ok(saved.hunk>240);
+  assert.deepEqual(linesInRange(diffRows(second),saved),['second block','shared context']);
+  assert.equal(linesInRange(diffRows(second),{...saved,hunk:2}),null);
+  assert.ok(!validReviewPatch({...saved,patchKey:undefined}));
 });
 
 test('references for added and deleted files use only the existing side and keep dispatch instructions bounded',()=>{

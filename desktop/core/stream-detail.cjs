@@ -5,7 +5,7 @@ const {contextView}=require('./session-context.cjs');
 const {requestedProfile}=require('./step-retry.cjs');
 
 const contextKeys=['contextUsage','canCompact','compactSupportKnown','compaction'];
-const stepKeys=['output','diff','detail','sessionId','model','effort','files','requestedProfile','supplementSubmissions',...contextKeys];
+const stepKeys=['output','diff','detail','sessionId','model','effort','confirmedModel','confirmedEffort','files','requestedProfile','supplementSubmissions',...contextKeys];
 const stepKey=(runId,stepId)=>JSON.stringify([runId,stepId]);
 
 function values(source,keys) {

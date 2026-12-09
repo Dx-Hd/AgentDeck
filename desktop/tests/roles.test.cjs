@@ -171,3 +171,41 @@ test('invalid team edits preserve the saved selection and obsolete provider over
   assert.equal(store.rolesForRun(undefined,project).find(role=>role.id==='developer').provider,'codex');
 });
 
+test('team drafts read only another saved project and report stale settings without changing either record',t=>{
+  const {store}=database(t);
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'agentdeck-team-draft-')));
+  const target=path.join(root,'target'),source=path.join(root,'source');
+  fs.mkdirSync(target);
+  fs.mkdirSync(source);
+  t.after(()=>{
+    if(fs.existsSync(source)) fs.rmdirSync(source);
+    fs.rmdirSync(target);
+    fs.rmdirSync(root);
+  });
+  store.set('cliAdaptersV1',[{id:'adapter',access:['read','write']}]);
+  store.saveProjectTeam(target,{roleIds:['developer'],requiredTest:'npm:test:target'});
+  store.saveProjectTeam(source,{
+    roleIds:['designer','developer','reviewer'],
+    profiles:{developer:{provider:'adapter',model:'removed'},reviewer:{provider:'codex',model:'explicit',effort:'low'}},
+    reviewFallback:{provider:'adapter',model:'removed'},requiredTest:'npm:test:source',autoReviewTest:'node:test',
+  });
+  store.setRoleEnabled('designer',false);
+  store.set('cliAdaptersV1',[]);
+  const records=structuredClone(store.settings.get('projectTeamsV1'));
+  fs.rmdirSync(source);
+  const sourceKey=projectTeamKey(source);
+  assert.deepEqual(store.projectTeamDraft(target,sourceKey),{
+    roleIds:['manager','developer','reviewer'],
+    profiles:{reviewer:{provider:'codex',model:'explicit',effort:'low'}},
+    reviewFallback:null,
+    skipped:['职位「交互设计师」已停用或不存在','「开发工程师」的项目模型设置已失效','备用审查模型设置已失效'],
+  });
+  for(const invalid of [projectTeamKey(target),root,'__proto__',null]) {
+    assert.throws(()=>store.projectTeamDraft(target,invalid),/找不到可沿用/);
+  }
+  if(process.platform==='win32') {
+    assert.throws(()=>store.projectTeamDraft(source.toUpperCase().replaceAll('\\','/'),sourceKey),/找不到可沿用/);
+  }
+  assert.deepEqual(store.settings.get('projectTeamsV1'),records);
+});
+

@@ -1,5 +1,5 @@
 import React,{useMemo,useRef,useState} from 'react';
-import {linesInRange,maxReviewNote} from '../core/diff-lines.cjs';
+import {diffPatchKey,linesInRange,maxReviewNote} from '../core/diff-lines.cjs';
 import PluginDialog from './PluginDialog.jsx';
 
 const labelOf=side=>side==='before'?'修改前':'修改后';
@@ -46,8 +46,7 @@ export default function DiffReview({text,rows,review,start,onClose}) {
     if(submitLock.current || !lines || !note.trim()) return;
     submitLock.current=true;setBusy(true);setError('');
     try {
-      const bytes=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
-      const patchKey=Array.from(new Uint8Array(bytes),byte=>byte.toString(16).padStart(2,'0')).join('');
+      const patchKey=await diffPatchKey(text);
       const result=await review.onSubmit({...selection,file:review.file,block:review.block ?? 0,lines,note,patchKey});
       if(result===false || result?.ok===false) throw new Error('返工任务未启动，请重新核对所选行。');
       onClose();

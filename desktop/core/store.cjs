@@ -111,6 +111,29 @@ function installHistoryRevisions(db) {
   }
 }
 
+function clearRemovedCommitBackups(run) {
+  if (process.platform!=='win32') return false;
+  let changed=false;
+  for (const step of run.steps) {
+    for (const attempt of [step,...(step.attemptHistory || [])]) {
+      for (const receipt of attempt.unverifiedFileChanges || []) {
+        const recoveryPath=receipt?.recoveryPath;
+        if (receipt?.committed!==true || receipt.recoveryPending!==true || typeof recoveryPath!=='string' ||
+            !/^[a-z]:\\/i.test(recoveryPath) ||
+            !/^\.agentdeck-acp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(path.basename(recoveryPath))) continue;
+        try { fs.lstatSync(recoveryPath); }
+        catch(error) {
+          if (!['ENOENT','ENOTDIR'].includes(error.code)) continue;
+          delete receipt.recoveryPath;
+          delete receipt.recoveryPending;
+          changed=true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 // The sidebar can detect also the import and recovery paths that write to
 // this Map directly. SQLite changes to settings or indexes do not affect it.
 class ThreadRecords extends Map {
@@ -138,6 +161,7 @@ class Store {
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000; CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, body TEXT NOT NULL);');
     installHistoryRevisions(this.db);
     this.putThread = this.db.prepare('INSERT INTO threads(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body');
+    this.getThread = this.db.prepare('SELECT body FROM threads WHERE id=?');
     this.putSetting = this.db.prepare('INSERT INTO settings(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
     this.settings = new Map(this.db.prepare('SELECT key,body FROM settings').all().map(row => [row.key, JSON.parse(row.body)]));
     this.threads = new ThreadRecords(this.db.prepare('SELECT id,body FROM threads').iterate());
@@ -147,10 +171,20 @@ class Store {
     for (const thread of this.threads.values()) {
       let changed = recoverCompactions(thread);
       for (const run of thread.runs) {
+        if (clearRemovedCommitBackups(run)) changed = true;
         if (!['running', 'queued'].includes(run.state)) continue;
+        delete run.waitingForProject;
         run.state = 'interrupted';
         run.error = '上次运行中断。可核对已完成的步骤后继续。';
         for (const step of run.steps) {
+          if (step.summarySessionRecovery?.state === 'running') {
+            const state = ['completed','failed','cancelled'].includes(step.state) ? step.state : 'interrupted';
+            Object.assign(step.summarySessionRecovery,{state,finishedAt:step.finishedAt || Date.now()});
+            if (state === 'failed' && step.error) step.summarySessionRecovery.recoveryError = step.error;
+          }
+          if (['connecting','running'].includes(step.originalReviewContinuation?.state)) {
+            Object.assign(step.originalReviewContinuation,{state:'interrupted',finishedAt:Date.now()});
+          }
           if (step.state === 'running') {
             step.state = 'interrupted';
             step.error = '应用关闭前该步骤尚未取得完成回执。';
@@ -170,10 +204,51 @@ class Store {
       if (changed) this.save(thread);
     }
   }
+  readArchivedThread(id) {
+    const row=this.getThread.get(id);
+    return row ? JSON.parse(row.body) : null;
+  }
 
   set(key, value) {
     this.putSetting.run(key, JSON.stringify(value));
     this.settings.set(key, value);
+  }
+  setMany(entries) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [key,value] of entries) this.putSetting.run(key,JSON.stringify(value));
+      this.db.exec('COMMIT');
+    } catch(error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+    for (const [key,value] of entries) this.settings.set(key,value);
+  }
+  get removedProjects() { return this.settings.get('removedProjectsV1') || []; }
+  get pinnedProjects() {
+    const saved=this.settings.get('pinnedProjectsV1');
+    if (!Array.isArray(saved)) return [];
+    const removed=new Set(this.removedProjects);
+    const seen=new Set();
+    const result=[];
+    for (const item of saved) {
+      const key=projectTeamKey(item);
+      if (!key || removed.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      result.push(key);
+    }
+    return result;
+  }
+  get selectedProjects() {
+    const saved=this.settings.get('selectedProjectsV1');
+    if (Array.isArray(saved)) return saved;
+    // Older profiles only saved the current project.
+    const current=this.settings.get('project');
+    return projectKey(current) && !this.isProjectRemoved(current) ? [current] : [];
+  }
+  isProjectRemoved(project) { return this.removedProjects.includes(projectKey(project)); }
+  assertProjectAvailable(project) {
+    if (this.isProjectRemoved(project)) throw new Error('该项目已从工作台删除，请重新选择项目文件夹。');
   }
   save(thread) {
     this.putThread.run(thread.id, JSON.stringify(thread));
@@ -222,6 +297,27 @@ class Store {
     this.assertProviderAccess(profile.provider,role.access);
     return profile;
   }
+  checkedReviewFallback(choice) {
+    const profile=this.checkedTeamProfile({access:'read'},choice);
+    if (!profile.model) throw new Error('请选择明确的备用审查模型。');
+    return profile;
+  }
+  checkedAntigravityQuotaFallback(choice) {
+    if (!plainRecord(choice) || Object.keys(choice).some(key=>!['provider','model','effort','codexReservePercent'].includes(key))) {
+      throw new Error('Antigravity 额度不足接续配置只接受 Codex 模型、思考强度和最低剩余额度保留百分比。');
+    }
+    if (choice.provider!=='codex') throw new Error('Antigravity 额度不足自动接续仅支持选择 Codex。');
+    const profile=modelSettings({provider:'codex',model:'',effort:''},choice,id=>this.hasProvider(id));
+    this.assertProviderAccess(profile.provider,'read');
+    const reserve=choice.codexReservePercent;
+    if (reserve!==undefined && reserve!==null) {
+      if (typeof reserve!=='number' || !Number.isFinite(reserve) || reserve<0 || reserve>100) {
+        throw new Error('请输入 0 至 100 之间的 Codex 最低剩余额度保留百分比。');
+      }
+      return {...profile,codexReservePercent:reserve};
+    }
+    return profile;
+  }
   readProjectTeam(saved) {
     if (!plainRecord(saved) || !Array.isArray(saved.roleIds)) return null;
     const members=new Set(['manager',...saved.roleIds]);
@@ -232,12 +328,27 @@ class Store {
       try { profiles.push([role.id,this.checkedTeamProfile(role,choices[role.id])]); }
       catch { /* A removed provider or changed role returns to the current global profile. */ }
     }
-    return {roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
-      ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{})};
+    const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
+      ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{}),
+      ...(isRequiredTestId(saved.autoReviewTest)?{autoReviewTest:saved.autoReviewTest}:{})};
+    if(team.autoReviewTest && saved.autoReviewTiming==='before-review') team.autoReviewTiming=saved.autoReviewTiming;
+    if(saved.continueOriginalReview===true) team.continueOriginalReview=true;
+    if (saved.reviewFallback) {
+      try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
+      catch { /* A removed provider or one without read access cannot serve as a fallback. */ }
+    }
+    if (saved.antigravityQuotaFallback) {
+      try {team.antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(saved.antigravityQuotaFallback);}
+      catch { /* An invalid quota fallback setting stays disabled. */ }
+    }
+    return team;
+  }
+  projectTeamSnapshot(project) {
+    const key=projectKey(project),records=this.settings.get(projectTeamsKey);
+    return key && plainRecord(records) && Object.hasOwn(records,key)?records[key]:null;
   }
   projectTeam(project) {
-    const key=projectKey(project),records=this.settings.get(projectTeamsKey);
-    return key && plainRecord(records) && Object.hasOwn(records,key)?this.readProjectTeam(records[key]):null;
+    return this.readProjectTeam(this.projectTeamSnapshot(project));
   }
   projectTeams() {
     const records=this.settings.get(projectTeamsKey);
@@ -246,6 +357,39 @@ class Store {
       const team=this.readProjectTeam(value);
       return team?[[key,team]]:[];
     }));
+  }
+  projectTeamDraft(project,source) {
+    const key=projectKey(project),records=this.settings.get(projectTeamsKey);
+    // Source IDs are existing Store keys. Looking one up never opens its directory.
+    const saved=key && typeof source==='string' && source!==key && plainRecord(records) &&
+      Object.hasOwn(records,source)?records[source]:null;
+    if (!plainRecord(saved) || !Array.isArray(saved.roleIds)) throw new Error('找不到可沿用的其他项目团队。');
+
+    const members=new Set(['manager',...saved.roleIds]);
+    const roles=this.roles.filter(role=>members.has(role.id) && role.enabled!==false);
+    const roleIds=roles.map(role=>role.id);
+    const names=new Map(this.roles.map(role=>[role.id,role.name]));
+    const skipped=[...members].filter(id=>!roleIds.includes(id))
+      .map(id=>'职位「'+(names.get(id) || id)+'」已停用或不存在');
+    const choices=plainRecord(saved.profiles)?saved.profiles:{};
+    const profiles=[];
+    for(const role of roles) {
+      if(!Object.hasOwn(choices,role.id)) continue;
+      try { profiles.push([role.id,this.checkedTeamProfile(role,choices[role.id])]); }
+      catch { skipped.push('「'+role.name+'」的项目模型设置已失效'); }
+    }
+    let reviewFallback=null;
+    if (saved.reviewFallback!=null) {
+      try { reviewFallback=this.checkedReviewFallback(saved.reviewFallback); }
+      catch { skipped.push('备用审查模型设置已失效'); }
+    }
+    let antigravityQuotaFallback=null;
+    if (saved.antigravityQuotaFallback!=null) {
+      try { antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(saved.antigravityQuotaFallback); }
+      catch { skipped.push('Antigravity 额度不足 Codex 接续设置已失效'); }
+    }
+    return {roleIds,profiles:Object.fromEntries(profiles),reviewFallback,
+      ...(antigravityQuotaFallback?{antigravityQuotaFallback}:{}),skipped};
   }
   projectRoles(project) {
     return projectRolesFor(this.roles,this.projectTeam(project));
@@ -264,7 +408,7 @@ class Store {
       this.set(projectTeamsKey,records);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -277,10 +421,19 @@ class Store {
       if (!role) throw new Error('项目模型设置包含不存在的职位。');
       return [id,this.checkedTeamProfile(role,choice)];
     }));
-    const requiredTest=input.requiredTest ?? '';
+    const requiredTest=input.requiredTest ?? '',autoReviewTest=input.autoReviewTest ?? '';
     if(requiredTest!=='' && !isRequiredTestId(requiredTest)) throw new Error('请选择本项目清单中的必跑测试。');
+    if(autoReviewTest!=='' && !isRequiredTestId(autoReviewTest)) throw new Error('请选择本项目清单中的自动补测脚本。');
+    if(input.autoReviewTiming!==undefined && (input.autoReviewTiming!=='before-review' || !autoReviewTest))
+      throw new Error('请选择本项目的测试脚本和执行时机。');
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles,
-      ...(requiredTest?{requiredTest}:{})};
+      ...(requiredTest?{requiredTest}:{}),...(autoReviewTest?{autoReviewTest}:{})};
+    if(input.autoReviewTiming) team.autoReviewTiming=input.autoReviewTiming;
+    if(input.continueOriginalReview!==undefined && typeof input.continueOriginalReview!=='boolean')
+      throw new Error('请选择是否自动继续原审查。');
+    if(input.continueOriginalReview) team.continueOriginalReview=true;
+    if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
+    if (input.antigravityQuotaFallback!=null) team.antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(input.antigravityQuotaFallback);
     this.set(projectTeamsKey,{...records,[key]:team});
     return structuredClone(team);
   }

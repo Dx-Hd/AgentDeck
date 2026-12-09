@@ -1,3 +1,5 @@
+import { projectTeamKey } from '../core/project-team.cjs';
+
 function startTime(run, thread) {
   for (const value of [run.createdAt, thread.createdAt, thread.updatedAt]) {
     if (value == null || value === '') continue;
@@ -52,14 +54,19 @@ export function historyBlocks(threads) {
   return blocks;
 }
 
-export function filterHistory(blocks, projectLabel, filter, stateName) {
-  const terms = filter.trim().toLowerCase().split(/\s+/);
-  const project = projectLabel.toLowerCase();
-  if (terms.every(term => project.includes(term))) return blocks;
+function searchTerms(filter) {
+  const query = filter.trim().toLowerCase();
+  return query ? query.split(/\s+/) : [];
+}
+
+function filterHistoryItems(blocks, project, terms, stateName) {
   const result = [];
   for (const block of blocks) {
     const items = block.items.filter(({thread, run, at}) => {
-      const text = [project, thread.title, run?.source.name, run && stateName(run.state)].join(' ').toLowerCase();
+      const latestState = thread.latestRunState ?? thread.runs?.at(-1)?.state;
+      const latestStatus = latestState && latestState !== run?.state ? stateName(latestState) : '';
+      const automationStatus = run ? stateName(run.state) : '';
+      const text = [project, thread.title, run?.source.name, automationStatus, latestStatus].join(' ').toLowerCase();
       if (terms.every(term => text.includes(term))) return true;
       if (!run) return false;
       const time = historyTime(at)?.full || '';
@@ -68,6 +75,37 @@ export function filterHistory(blocks, projectLabel, filter, stateName) {
     if (items.length) result.push({...block, items});
   }
   return result;
+}
+
+export function filterHistory(blocks, projectLabel, filter, stateName) {
+  const terms = searchTerms(filter);
+  const project = projectLabel.toLowerCase();
+  if (terms.every(term => project.includes(term))) return blocks;
+  return filterHistoryItems(blocks, project, terms, stateName);
+}
+
+export function filterProjectGroups(groups, filter, stateName) {
+  const quotedPath = /^"([^"\r\n]+)"$/.exec(filter.trim())?.[1];
+  if (quotedPath && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/])/i.test(quotedPath)) {
+    const key = projectTeamKey(quotedPath);
+    return groups.filter(group => projectTeamKey(group.path) === key);
+  }
+
+  const terms = searchTerms(filter);
+  if (!terms.length) return groups;
+  const matches = [];
+  for (const group of groups) {
+    const project = (group.name + ' ' + group.path).toLowerCase();
+    const path = group.path.toLowerCase().replaceAll('\\', '/');
+    const historyTerms = terms.filter(term => !project.includes(term) && !path.includes(term.replaceAll('\\', '/')));
+    if (!historyTerms.length) {
+      matches.push(group);
+      continue;
+    }
+    const history = filterHistoryItems(group.history, project, historyTerms, stateName);
+    if (history.length) matches.push({...group, history, historyFiltered:true});
+  }
+  return matches;
 }
 
 export function visibleHistory(items, selected, reveal) {

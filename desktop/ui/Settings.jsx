@@ -4,6 +4,8 @@ import {ProviderImport, RemoveProvider} from './ProviderImport.jsx';
 import {EffortField, ModelField, effortName, modelName, useVisibleCatalogs} from './ModelChoices.jsx';
 import './roles-v3.css';
 import ConnectionCheck from './ConnectionCheck.jsx';
+import CodexRateLimits from './CodexRateLimits.jsx';
+import AntigravityQuotaStatus from './AntigravityQuotaStatus.jsx';
 import CompatibilityCheck from './CompatibilityCheck.jsx';
 import ProjectTeam from './ProjectTeam.jsx';
 
@@ -87,7 +89,7 @@ function RoleEditor({editing,roles,pending,onSave,onClose,catalogs}) {
   </dialog>;
 }
 
-export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,onProjectTeam,fetchVerification}) {
+export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,teamSources,fetchTeamDraft,onProjectTeam,fetchVerification}) {
   const providerName=useProviderName();
   const [editing,setEditing]=useState(null);
   const [teamOpen,setTeamOpen]=useState(false);
@@ -114,7 +116,7 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
         <div className="role-card-head"><Avatar role={role}/><h2>{role.name}</h2>{!enabled && <span className="inactive-label">已停用</span>}<button className="icon-btn" type="button" aria-label={'编辑'+role.name} title="编辑职位" disabled={pending} data-testid={'edit-role-'+role.id} onClick={()=>setEditing({mode:'edit',initial:role})}><Icon name="edit" size={16}/></button></div>
         <p>{role.prompt}</p>
         <div className="role-card-foot"><span><Icon name="terminal" size={14}/>{providerName(role.provider)}</span><span>{role.access==='write'?'可修改文件':'只读'}</span></div>
-        <div className="role-model">{role.model?modelName(catalog,role.model):'CLI 默认'+(catalog.defaultModel?' · '+modelName(catalog,''):'')}{role.effort?' · '+effortName(role.effort):''}</div>
+        <div className="role-model">{role.model?modelName(catalog,role.model):'CLI 默认'+(catalog?.defaultModel?' · '+modelName(catalog,''):'')}{role.effort?' · '+effortName(role.effort):''}</div>
         <div className="role-card-actions">
           <button type="button" disabled={pending} aria-label={'复制'+role.name} data-testid={'duplicate-role-'+role.id} onClick={()=>copy(role)}>复制职位</button>
           <button type="button" disabled={pending || manager} title={manager?'该职位负责调度，始终启用':undefined} data-testid={'toggle-role-'+role.id} onClick={()=>toggle(role)}>{manager?'调度入口 · 始终启用':enabled?'停用':'重新启用'}</button>
@@ -123,11 +125,12 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
     })}</div>
     {editing && <RoleEditor editing={editing} roles={roles} onSave={editing.mode==='edit'?onSave:onCreate} onClose={()=>setEditing(null)} pending={pending} catalogs={catalogs}/>}
     {teamOpen && project && <ProjectTeam key={project} project={project} roles={roles} team={team} catalogs={catalogs}
-      onSave={onProjectTeam} fetchVerification={fetchVerification} onClose={()=>setTeamOpen(false)}/>}
+      teamSources={teamSources} fetchTeamDraft={fetchTeamDraft} onSave={onProjectTeam}
+      fetchVerification={fetchVerification} onClose={()=>setTeamOpen(false)}/>}
   </div></div>;
 }
 
-export function Tools({version,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,pending,api=window.agentDeck}) {
+export function Tools({version,userDataDir,executablePath,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,pending,active,api=window.agentDeck}) {
   const providerName=useProviderName();
   useVisibleCatalogs(catalogs,tools.filter(tool=>tool.available).map(tool=>tool.id));
   return <div className="settings-scroll"><div className="settings-content tools-content">
@@ -141,10 +144,28 @@ export function Tools({version,tools,roles,checks,compatibility={},catalogs,onCh
         {tool?.detail && <p className="tool-detail">{tool.detail}</p>}
         {tool?.path && <div className="tool-path" title={tool.path}>{tool.path}</div>}
         <div className="tool-actions">{tool.external?<RemoveProvider id={id} api={api}/>:<><button className="subtle small-button" type="button" disabled={pending} onClick={()=>onBinary(id)} data-testid={'binary-'+id}><Icon name="folder" size={14}/>选择 CLI 文件</button><button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button></>}</div>
+        {id==='codex' && active && <CodexRateLimits key={tool.path || ''} path={tool.path} pending={pending} api={api}/>}
+        {id==='antigravity' && active && <AntigravityQuotaStatus api={api} catalogs={catalogs} check={checks?.antigravity} active={active}/>}
         <ConnectionCheck provider={id} tool={tool} roles={roles} check={checks?.[id]} catalogs={catalogs} onCheck={onCheck} onCancel={onCancelCheck} pending={pending}/>
         <CompatibilityCheck provider={id} tool={tool} roles={roles} result={compatibility[id]} catalogs={catalogs} api={api}/>
       </article>;
     })}</div>
-    <p className="connection-version">AgentDeck {version || ''} · Windows</p>
+    <div className="connection-meta">
+      <p className="connection-version">AgentDeck {version || ''} · Windows</p>
+      {executablePath && <details className="connection-data-dir" data-testid="workbench-exe-path-details">
+        <summary title={executablePath} aria-label={'客户端程序位置 · ' + executablePath}>
+          <span className="connection-data-label">客户端程序位置</span>
+          <code className="connection-data-path" data-testid="workbench-exe-path" dir="auto">{executablePath}</code>
+        </summary>
+        <code className="connection-data-full" data-testid="workbench-exe-path-full" dir="auto">{executablePath}</code>
+      </details>}
+      {userDataDir && <details className="connection-data-dir" data-testid="workbench-data-dir-details">
+        <summary title={userDataDir} aria-label={'工作台数据目录 · ' + userDataDir}>
+          <span className="connection-data-label">工作台数据目录</span>
+          <code className="connection-data-path" data-testid="workbench-data-dir" dir="auto">{userDataDir}</code>
+        </summary>
+        <code className="connection-data-full" data-testid="workbench-data-dir-full" dir="auto">{userDataDir}</code>
+      </details>}
+    </div>
   </div></div>;
 }

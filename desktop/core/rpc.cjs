@@ -16,6 +16,16 @@ function abortError() {
   return Object.assign(new Error('任务已取消。'), { name: 'AbortError' });
 }
 
+// Only the local provider timers create this type. RPC errors carry an
+// untrusted code and are always reconstructed as plain Error instances.
+class LocalReplyTimeout extends Error {
+  code = 'LOCAL_REPLY_TIMEOUT';
+}
+
+class LocalSessionResumeTimeout extends Error {
+  code = 'LOCAL_SESSION_RESUME_TIMEOUT';
+}
+
 function deferred() {
   let resolve, reject;
   const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -33,10 +43,10 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   const handling = new Set();
   let seq = 0, buffer = '', diagnostic = '', failure, closing = false;
 
-  function send(message) {
+  function send(message, onWritten) {
     if (failure) throw failure;
     if (closing || !child.stdin.writable) throw new Error('CLI 的协议连接已关闭。');
-    child.stdin.write(JSON.stringify(version ? { jsonrpc: '2.0', ...message } : message) + '\n');
+    child.stdin.write(JSON.stringify(version ? { jsonrpc: '2.0', ...message } : message) + '\n', onWritten);
   }
 
   function fail(error) {
@@ -47,14 +57,26 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     stopped.reject(error);
   }
 
-  function request(method, params, timeout = 45_000) {
+  function request(method, params, timeout = 45_000, timeoutError, onResponse) {
     const id = ++seq;
     const item = deferred();
-    const timer = setTimeout(() => item.reject(new Error(`${method} 等待 CLI 响应超时。`)), timeout);
-    pending.set(id, item);
+    let written = false;
+    const timer = setTimeout(() => {
+      const message = `${method} 等待 CLI 响应超时。`;
+      item.reject(timeoutError?.(message, written) ?? new Error(message));
+    }, timeout);
+    pending.set(id, {...item,onResponse});
     try {
-      send({id,method,params});
-      if(method==='turn/start' || method==='session/prompt') onLifecycle?.({type:'submitted',pid:child.pid,method});
+      const promptSubmission = method === 'session/prompt' && onLifecycle;
+      send({id,method,params}, timeoutError || promptSubmission ? error => {
+        if (error) return;
+        written = true;
+        if (promptSubmission) {
+          try { promptSubmission({type:'submitted',pid:child.pid,method}); }
+          catch (error) { item.reject(error); }
+        }
+      } : undefined);
+      if (method === 'turn/start') onLifecycle?.({type:'submitted',pid:child.pid,method});
     } catch (error) { item.reject(error); }
     return item.promise.finally(() => { pending.delete(id); clearTimeout(timer); });
   }
@@ -80,6 +102,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     }
     const waiting = hasId && pending.get(message.id);
     if (!waiting) return;
+    waiting.onResponse?.();
     if (message.error) {
       const data = message.error.data;
       const detail = typeof data === 'string' ? data : typeof data?.message === 'string' ? data.message : '';
@@ -133,17 +156,20 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     fail(new Error('CLI 的协议连接已关闭。'));
     child.stdin.end();
     const mustKill = () => child.pid && child.exitCode === null && child.signalCode === null;
+    let termination;
     const timer = setTimeout(() => {
       if (!mustKill()) return;
       if (process.platform === 'win32') {
         const kill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-        execFile(kill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: 4000 }, () => {
+        termination = new Promise(resolve => execFile(kill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: 4000 }, () => {
           if (mustKill()) child.kill();
-        });
+          resolve();
+        }));
       } else child.kill('SIGKILL');
     }, 500);
     try {
       await ended.promise;
+      await termination;
       await Promise.allSettled([...handling]);
     } finally { clearTimeout(timer); }
   }
@@ -151,4 +177,4 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   return { request, notify, close, stopped: stopped.promise };
 }
 
-module.exports = { openRpc, deferred, printable, abortError };
+module.exports = { openRpc, deferred, printable, abortError, LocalReplyTimeout, LocalSessionResumeTimeout };
