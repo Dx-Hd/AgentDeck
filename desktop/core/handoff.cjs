@@ -205,6 +205,10 @@ function add(run, source, receipt, createStep) {
   const child = createStep(target, review ? 'review' : 'work', receipt.goal.trim(), [source.id], run.reviewOnly || source.access === 'read' || review);
   Object.assign(child, { parentStepId: source.id, relation: review ? 'review' : 'delegation', depth: (source.depth || 0) + 1 });
   const resume = createStep(source.role, 'continue', source.goal, [child.id], review || source.access === 'read' || run.reviewOnly);
+  if (source.explicitRetryModel && source.modelDecision?.selected) {
+    const { provider, model, effort } = source.modelDecision.selected;
+    resume.explicitRetryModel = { provider, model, effort };
+  }
   Object.assign(resume, { relation: 'return', resumeFromStepId: source.id, returnFromStepId: child.id,
     originStepId: logicalId(source), depth: source.depth || 0, noDelegation: review });
   if (source.parentStepId) resume.parentStepId = source.parentStepId;

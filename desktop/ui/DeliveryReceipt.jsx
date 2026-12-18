@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {Icon, isActive} from './components.jsx';
 import {conditionLines} from './DeliveryConditions.jsx';
 import {Origin,receiptId,useHistoryHit} from './HistoryOrigin.jsx';
+import ChecklistReceipt from './ChecklistReceipt.jsx';
 
 export const baselineStates={present:'已有文件',missing:'文件尚不存在',unreadable:'无法读取文件'};
 export const fileChanges={created:'本轮新建',changed:'内容已变更',unchanged:'内容未变化',missing:'文件缺失',unknown:'无法判断变化'};
@@ -34,11 +35,14 @@ function Remediation({runId,last,targets,pending,onRemediate}) {
   </>;
 }
 
-export default function DeliveryReceipt({run,onCheck,onRemediate,onFile,pending,isLatest}) {
+export default function DeliveryReceipt({run,onCheck,onRemediate,onFile,onVerification,onInspect,onVerifyCriteria,pending,isLatest}) {
   const hit=useHistoryHit('delivery',run.id);
   const spec=run.acceptance || run.source?.acceptance;
   if(!spec && !hit) return null;
   if(!spec) return <section className="file-receipt"><Origin hit={hit} record={run} anchor="run" as="pre"/></section>;
+  if(spec.version===1 && Array.isArray(spec.items)) return <ChecklistReceipt run={run} hit={hit}
+    onCheck={onCheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria} onVerification={onVerification}
+    onInspect={onInspect} onFile={onFile} pending={pending} isLatest={isLatest} fileChanges={fileChanges}/>;
   const checks=run.deliveryChecks || [];
   const last=checks.at(-1);
   const actions=run.deliveryActions;

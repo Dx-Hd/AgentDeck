@@ -10,6 +10,15 @@
   padding: 24px clamp(14px,4%,42px) 30px;
   container: task-board / inline-size;
 }
+.task-board .task-board-views {
+  --ui-tglc-gap: 5px;
+  --ui-tglc-line: transparent;
+  --ui-tglc-fill: var(--selected);
+  margin-bottom: 12px;
+}
+.task-board-views .ui-tglc__item { min-height: 32px; padding-inline: 10px; }
+.task-board-views .ui-tglc__item[aria-pressed="true"] { color: var(--glass-blue); font-weight: 650; }
+.task-board-context { color: var(--text-secondary); font-size: 13px; }
 .task-board-controls {
   display: flex;
   align-items: center;
@@ -225,6 +234,7 @@
 .task-board-empty, .task-board-error { color: var(--text-muted); margin-top: 18px; font-size: 13px; }
 .task-board-error { color: var(--danger); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 @container task-board (max-width: 650px) {
+  .task-board-views .ui-tglc__item { padding-inline: 6px; }
   .task-board-controls { gap: 9px; padding: 8px; }
   .task-board-filters .ui-tglc__item { min-height: 30px; padding-inline: 6px; }
   .task-board-workspace { grid-template-columns: minmax(0,1fr); gap: 10px; }

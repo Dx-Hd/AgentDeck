@@ -71,8 +71,9 @@ async function putManual(group,file,draft,bytes) {
   } finally {await fs.rm(tmp,{force:true});}
 }
 
-function branchSpecs(branches) {
-  if(!Array.isArray(branches) || branches.length<2 || branches.length>4) throw new Error('并行开发需要 2 至 4 个独立步骤。');
+function branchSpecs(branches,trial=false) {
+  if(trial && (!Array.isArray(branches) || branches.length!==1)) throw new Error('方案试改只能有一个独立步骤。');
+  if(!trial && (!Array.isArray(branches) || branches.length<2 || branches.length>4)) throw new Error('并行开发需要 2 至 4 个独立步骤。');
   const ids=new Set();
   return branches.map(branch=>{
     if(!branch || typeof branch.id!=='string' || !branch.id.trim() || branch.id.length>256 || branch.id==='base' || ids.has(branch.id) ||
@@ -177,10 +178,10 @@ async function checkedIdentity(parent,name,wanted) {
 }
 
 class ParallelWorkspaces {
-  constructor(dataDir) {this.proposals=new ProposalWorkspaces(dataDir);}
+  constructor(dataDir,relayLock) {this.proposals=new ProposalWorkspaces(dataDir,relayLock);}
   reference(id) {return 'parallel-integration:'+W.keyFor(id);}
-  async prepare(id,project,branches) {
-    const defs=branchSpecs(branches),reference=this.reference(id);
+  async prepare(id,project,branches,{trial=false}={}) {
+    const defs=branchSpecs(branches,trial),reference=this.reference(id);
     await this.proposals.createDevelopment(reference,project);
     const loc=await this.proposals.locate(reference,project);
     return W.locked(loc.locks,'parallel-'+loc.key,async()=>{
@@ -199,21 +200,21 @@ class ParallelWorkspaces {
             identities[W.keyFor(def.id)]=W.identity(await W.statAt(dir));
           }
           await W.checkedFolder(tmp,'views',true);await W.checkedFolder(tmp,'tests',true);
-          await W.writeJSON(path.join(tmp,'group.json'),{version:1,id,project:loc.identity,branches:defs,identities,baseIdentity:W.identity(await W.statAt(seed)),
+          await W.writeJSON(path.join(tmp,'group.json'),{version:1,id,project:loc.identity,branches:defs,identities,baseIdentity:W.identity(await W.statAt(seed)),...(trial?{trial:true}:{}),
             baseline:[...base],baseDigest:sha(JSON.stringify(order(base.keys()).map(name=>[name,base.get(name)])))});
           await fs.rename(tmp,home);
         } finally {await fs.rm(tmp,{recursive:true,force:true});}
       }
       const group=await this.group(loc,id);
       if(JSON.stringify(group.state.branches)!==JSON.stringify(defs)) throw new Error('这一组已经绑定了不同的职位或任务。');
-      return {directories:Object.fromEntries(group.dirs)};
+      return {directories:Object.fromEntries(group.dirs),...(trial?{baseDigest:group.state.baseDigest}:{})};
     });
   }
   async group(loc,id,stepId) {
     const home=await W.checkedFolder(loc.folder,'parallel'),metadata=path.join(home,'group.json');
     const state=await W.jsonAt(metadata);
     if(!state || state.version!==1 || state.id!==id || state.project!==loc.identity || !Array.isArray(state.baseline)) throw new Error('并行副本与原项目不匹配。');
-    branchSpecs(state.branches);
+    branchSpecs(state.branches,state.trial===true);
     const base=new Map(state.baseline);
     for(const [file,hash] of base) {W.assertTracked(file,true);if(!keyFormat(hash)) throw new Error('并行基线无效。');}
     if(sha(JSON.stringify(order(base.keys()).map(name=>[name,base.get(name)])))!==state.baseDigest) throw new Error('并行基线的清单已变化。');
@@ -517,9 +518,10 @@ class ParallelWorkspaces {
     });
   }
 
-  accept(id,project,key) {
+  accept(id,project,key,trialDigest) {
     return this.withGroup(id,project,async group=>{
       const {state,loc}=group;
+      if(state.trial===true?trialDigest!==state.baseDigest:trialDigest!==undefined) throw W.staleReview('方案试改基线与保存的记录不匹配。');
       if(state.accepted) {
         if(state.accepted.key===key) return [...state.accepted.files];
         throw stale();
@@ -540,7 +542,7 @@ class ParallelWorkspaces {
         state.accepted={key,files:[]};await W.writeJSON(group.metadata,state);return [];
       }
       state.pending={key,proposalKey:native.reviewKey};await W.writeJSON(group.metadata,state);
-      const files=await this.proposals.accept(loc.id,loc.root,native.reviewKey,verify);
+      const files=await this.proposals.accept(loc.id,loc.root,native.reviewKey,verify,state.trial===true?group.base:undefined);
       state.accepted={key,files};delete state.pending;await W.writeJSON(group.metadata,state);
       return [...files];
     });

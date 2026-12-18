@@ -432,10 +432,11 @@ async function verify() {
   await wait('第一页',async()=>(await read('automation-overview-page'))==='1–60 / 145');
   await click('automation-overview-more');
   await wait('第二页',async()=>(await read('automation-overview-page'))==='61–120 / 145');
-  const originalThread=liveStore.threads.get('recent');
+  const originalThread=structuredClone(liveStore.threads.get('recent'));
   const row='overview-state-recent-70',page='automation-overview-page';
-  const updateProgress=(state,steps,details)=>liveEngine.save({...originalThread,runs:originalThread.runs.map(item=>item.id==='recent-70'?
-    {...item,...details,state,steps:[...steps,{id:'next-summary',kind:'summary',roleName:'项目经理',state:'queued'}]}:item)});
+  const updateProgress=(state,steps,details)=>liveEngine.save(Object.assign(liveStore.threads.get('recent'),{
+    runs:originalThread.runs.map(item=>item.id==='recent-70'?
+    {...item,...details,state,steps:[...steps,{id:'next-summary',kind:'summary',roleName:'项目经理',state:'queued'}]}:item)}));
   const writerStep={id:'active-write',kind:'work',access:'write',state:'running'};
   const reviewStep={id:'active-review',kind:'review',access:'read',state:'running'};
   updateProgress('queued',[{...writerStep,state:'queued'}]);
@@ -477,7 +478,8 @@ async function verify() {
   await click('return-automation-overview');
   await wait('失败时返回第二页并恢复入口焦点',async()=>(await read(page))==='61–120 / 145' &&
     (await focused())==='overview-original-review-recent-70-open');
-  liveEngine.save(originalThread);
+  liveEngine.save(Object.assign(liveStore.threads.get('recent'),originalThread));
+  assert.deepEqual(liveStore.readArchivedThread('recent').runs,originalThread.runs);
   await wait('第二页恢复真实档案的原记录',async()=>(await read(row))==='已交付');
   console.log('PASS · 分页总览在第二页收到等待、并行和完成状态推送，页码保持不变。');
   await click('automation-overview-more');
@@ -639,17 +641,18 @@ async function verify() {
   assert.equal(await read('overview-original-review-recent-63-open'),undefined);
   await checkOriginalReview(originalReviewLink);
   await checkSecondPageReturn(originalReviewLink);
-  const intactThread=liveStore.threads.get('recent');
-  liveStore.save({...intactThread,runs:intactThread.runs.map(item=>item.id!=='recent-66'?item:{
+  const intactThread=structuredClone(liveStore.threads.get('recent'));
+  liveStore.save(Object.assign(liveStore.threads.get('recent'),{runs:intactThread.runs.map(item=>item.id!=='recent-66'?item:{
     ...item,steps:item.steps.map(step=>({...step,originalReviewContinuation:undefined})),
-  })});
+  })}));
   await click(originalReviewLink);
   await wait('失效的步骤定位只显示已不可用提示',()=>read('original-review-unavailable'));
   assert.equal(await read('step-s-recent-66','ariaExpanded'),'false');
   assert.equal(await read(originalReviewDetail),undefined);
   liveEngine.save(liveStore.threads.get('recent'));
   await checkSecondPageReturn('automation-entry-task-recent-66');
-  liveEngine.save(intactThread);
+  liveEngine.save(Object.assign(liveStore.threads.get('recent'),intactThread));
+  assert.deepEqual(liveStore.readArchivedThread('recent').runs,intactThread.runs);
   await wait('恢复原审查记录后入口重新可用',()=>read(originalReviewLink));
 
   await click(log);
@@ -699,8 +702,10 @@ async function verify() {
   await click(ruleLink);
   await wait('打开即将失去原记录的规则',()=>read(back));
   const recentThread=liveStore.threads.get('recent');
-  liveStore.save({...recentThread,runs:recentThread.runs.filter(item=>item.id!=='recent-64').map((item,index)=>
-    index<59 || item.id==='recent-140' || item.state!=='completed'?item:{...item,state:'cancelled'})});
+  const recentRuns=structuredClone(recentThread.runs);
+  recentThread.runs=recentRuns.filter(item=>item.id!=='recent-64').map((item,index)=>
+    index<59 || item.id==='recent-140' || item.state!=='completed'?item:{...item,state:'cancelled'});
+  liveStore.save(recentThread);
   const afterChange=requests.length;
   await click(back);
   await wait('原页越界时查询第一页',()=>read('automation-entry-recent-0'));
@@ -774,11 +779,30 @@ async function verify() {
   await click('nav-automations');
   await wait('普通主导航返回规则页',async()=>(await read('automation-rules-tab','ariaSelected'))==='true');
   assert.equal(await read(back),undefined);
-  liveStore.save({...recentThread,runs:recentThread.runs.filter((item,index)=>index<85 || item.id==='recent-140')});
+  recentThread.runs=recentRuns.filter((item,index)=>index<85 || item.id==='recent-140');
+  liveStore.save(recentThread);
   await click('automation-toggle-review-rule');
   await wait('普通规则可暂停',async()=>(await read('automation-toggle-review-rule'))==='启用');
+  // This fixture predates physical folder grants. It must stay readable
+  // and pauseable without silently authorizing the current path.
+  assert.equal(await read('automation-toggle-review-rule','disabled'),true);
+  assert.equal(await read('automation-run-review-rule','disabled'),true);
+  const legacyHistory=structuredClone(liveAutomations.get('review-rule').history);
+  await click('automation-edit-review-rule');
+  await wait('旧库规则要求核对原项目',async()=>await read('automation-project-confirm','checked')===false);
+  assert.equal(await read('automation-project','value'),first);
+  assert.equal(await read('automation-save','disabled'),true);
+  await click('automation-project-confirm');
+  await wait('确认后可保存',async()=>await read('automation-save','disabled')===false);
+  await click('automation-save');
+  await wait('旧库目录确认完成且仍暂停',async()=>!await read('automation-editor','tagName') &&
+    await read('automation-toggle-review-rule','disabled')===false && await read('automation-toggle-review-rule')==='启用');
+  assert.deepEqual(liveAutomations.get('review-rule').history,legacyHistory);
+  assert.equal(liveAutomations.get('review-rule').enabled,false);
   await click('automation-toggle-review-rule');
   await wait('普通规则可重新启用',async()=>(await read('automation-toggle-review-rule'))==='暂停');
+  assert.deepEqual(liveAutomations.get('review-rule').history,legacyHistory);
+  console.log('PASS 旧库分页规则先暂停、核对真实目录并保存，再明确启用，全程保留原历史。');
   await click('automation-overview-tab');
   await checkSavedFilters();
   await click('automation-overview-delivered');
@@ -841,7 +865,9 @@ async function verify() {
   await select('automation-overview-project',first);
   await click('automation-overview-attention');
   await checkSavedFilters();
+  recentThread.runs=recentRuns;
   liveStore.save(recentThread);
+  assert.deepEqual(liveStore.readArchivedThread('recent').runs,recentRuns);
   await dom(()=>window.agentDeck.toggleAutomation({id:'review-rule',enabled:false}));
   await click('automation-overview-delivered');
   await wait('恢复分页后可读取第二页',async()=>(await read('automation-overview-page'))==='1–60 / 144');

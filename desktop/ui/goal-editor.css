@@ -1,0 +1,39 @@
+.goal-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 12px 0;
+  margin: 14px 0;
+  border-block: 1px solid var(--border-subtle);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.goal-editor .goal-toggle { color: var(--text); font-weight: 600; font-size: 13px; cursor: pointer; }
+.goal-muted { color: var(--text-muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.goal-fields, .goal-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.goal-fields { margin-top: 6px; }
+.goal-fields > button { justify-self: start; }
+.goal-pair, .goal-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr)); gap: 10px; }
+.goal-limits { grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr)); }
+.goal-fields .field :is(input, select, textarea) { min-width: 0; max-width: 100%; }
+.goal-fields .field textarea { min-height: 54px; }
+.goal-item { min-width: 0; margin: 0; padding: 9px 12px 12px; border: 1px solid var(--border); border-radius: 9px; }
+.goal-item legend { padding: 0 5px; font-size: 12px; font-weight: 600; }
+.goal-item-head { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+.goal-item-head .field { flex: 1 1 160px; flex-direction: row; align-items: center; white-space: nowrap; }
+.goal-item-head .field select { flex: 1; }
+.goal-item-head .automation-link:hover { color: var(--danger); }
+.goal-summary {
+  display: grid;
+  gap: 5px;
+  margin: 10px 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: var(--sidebar);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.goal-summary strong { color: var(--text); font-size: 13px; }
+.goal-summary ul { padding: 0 0 0 18px; margin: 0; white-space: pre-wrap; }

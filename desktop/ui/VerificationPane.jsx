@@ -7,6 +7,7 @@ import {savedVerificationId} from '../core/history-search-content.cjs';
 import VerificationLog from './VerificationLog.jsx';
 import {interruptedReviewProgress,reviewInterruptionReason,reviewStageTimings} from '../core/verification-results.cjs';
 import './verification.css';
+import {ChecklistSources} from './ChecklistReceipt.jsx';
 
 const actionNames={fill:'填写',click:'点击',assertText:'断言文字',assertCount:'断言数量'};
 const statusNames={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
@@ -103,7 +104,7 @@ function ReceiptCopyButton({api,recordId,kind,text,label,title}) {
   </span>;
 }
 
-function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,onCorrect,editor,continueError,canRun,cancelling,threadId,runId,api,now,hit,visible,hidden}) {
+function RecordCard({record,run,expanded,onExpand,onRepeat,onStop,onContinue,onCorrect,editor,continueError,canRun,cancelling,threadId,runId,api,now,hit,visible,hidden}) {
   const running=record.state==='running';
   const liveLog=running && record.kind==='test' && !record.legacy;
   const elapsed=verificationDuration((record.finishedAt ?? (running?now:NaN))-record.startedAt);
@@ -182,6 +183,7 @@ function RecordCard({record,expanded,onExpand,onRepeat,onStop,onContinue,onCorre
     {continueError && <p className="inline-error" role="alert">{continueError}</p>}
     {editor}
     {expanded && <div className="verify-record-body">
+      <ChecklistSources run={run} recordId={record.id}/>
       {savedId && <p className="verify-note">回执 ID：<code data-testid={'verification-receipt-id-'+record.id}>{key==='id'?origin:savedId}</code>{' '}
         <ReceiptCopyButton api={api} recordId={record.id} kind="id" text={savedId} label="复制 ID" title="复制这条回执的完整 ID"/>
       </p>}
@@ -576,7 +578,7 @@ function VerificationWorkspace({project,projectBusy,threadId,run,request,reviewC
             const result=await submit({kind:'browser',correctBrowserId:record.id,page,steps});
             if(mounted.current && result) setCorrecting(current=>current===record.id?null:current);
           }}/>;
-        return <RecordCard key={record.id} record={record} expanded={open} hit={hit?.recordId===record.id?hit:null} onExpand={()=>setExpanded(open?'':record.id)} onRepeat={canRepeat?repeat:undefined} onStop={stop} onContinue={onContinue}
+        return <RecordCard key={record.id} run={run} record={record} expanded={open} hit={hit?.recordId===record.id?hit:null} onExpand={()=>setExpanded(open?'':record.id)} onRepeat={canRepeat?repeat:undefined} onStop={stop} onContinue={onContinue}
           editor={editor} onCorrect={canCorrect?()=>{setCorrecting(record.id);setExpanded(record.id);}:undefined}
           continueError={continueError?.id===record.id?continueError.message:''} canRun={record.required?canRecheck:canRun} cancelling={cancelling===record.id} threadId={threadId} runId={runId} api={api} now={now} visible={visible && !hidden} hidden={hidden}/>;
       })}

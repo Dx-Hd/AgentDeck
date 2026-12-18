@@ -2,6 +2,10 @@ import React from 'react';
 import {Badge} from './affectui/index.jsx';
 
 const shapes = {
+  board: <><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 8v7m4-7v4m4-4v9"/></>,
+  wave: <path d="M2 7q5-4 10 0t10 0M2 12q5-4 10 0t10 0M2 17q5-4 10 0t10 0"/>,
+  attach: <path d="M20 11 11 20a6 6 0 0 1-8.5-8.5l8.8-8.8a4 4 0 1 1 5.7 5.7l-8.9 8.9a2 2 0 0 1-2.8-2.8L14 6"/>,
+  tune: <><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></>,
   stack: <><path d="m3 8 9-5 9 5-9 5-9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></>,
   plus: <path d="M12 5v14M5 12h14"/>,
   messages: <><path d="M5 4.5h14A1.5 1.5 0 0 1 20.5 6v9a1.5 1.5 0 0 1-1.5 1.5H9L4 20v-4.5A2 2 0 0 1 3.5 14V6A1.5 1.5 0 0 1 5 4.5Z"/><path d="M7.5 9h9M7.5 12h5.5"/></>,
@@ -114,7 +118,7 @@ function Inline({text}) {
   });
 }
 
-export function RichText({text}) {
+export const RichText=React.memo(function RichText({text}) {
   const lines = String(text || '').split(/\r?\n/);
   const blocks=[];
   let prose=[], code=null, lang='';
@@ -140,4 +144,4 @@ export function RichText({text}) {
   flushProse();
   if (code) flushCode();
   return <div className="rich-text">{blocks}</div>;
-}
+});

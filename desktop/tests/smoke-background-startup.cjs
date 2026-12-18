@@ -33,7 +33,7 @@ if(!failureMode) {
 app.commandLine.appendSwitch('background');
 
 const probeGate=Promise.withResolvers();
-let probeCalls=0,modelStepCalls=0;
+let probeCalls=0,modelStepCalls=0,catalogCalls=0;
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
 providers.createProviders=(...args)=>({...createProviders(...args),
@@ -43,7 +43,7 @@ providers.createProviders=(...args)=>({...createProviders(...args),
     if(probeCalls===1) return probeGate.promise;
     return [{id:'codex',name:'Codex',available:true,path:process.execPath,detail:'手动刷新就绪',access:['read','write']}];
   },
-  listModels:async()=>{throw new Error('后台启动探测烟测不应读取模型列表。');},
+  listModels:async()=>{catalogCalls++;throw new Error('后台启动探测烟测不应读取模型列表。');},
   runStep:async()=>{modelStepCalls++;throw new Error('后台启动探测烟测不应执行模型步骤。');},
 });
 
@@ -71,10 +71,13 @@ console.error=(...args)=>{
   originalConsoleError(...args);
 };
 
-const dispatchRequests=[];
+const dispatchRequests=[],catalogRequests=[];
 const handle=ipcMain.handle.bind(ipcMain);
 const dispatchChannels=new Set(['deck:send','deck:runAutomation']);
-ipcMain.handle=(channel,listener)=>handle(channel,dispatchChannels.has(channel)?(...args)=>{
+ipcMain.handle=(channel,listener)=>handle(channel,channel==='deck:listModels'?(...args)=>{
+  catalogRequests.push(channel);
+  return listener(...args);
+}:dispatchChannels.has(channel)?(...args)=>{
   dispatchRequests.push(channel);
   return listener(...args);
 }:listener);
@@ -93,6 +96,8 @@ async function verify() {
   const snapshotTools=()=>win.webContents.executeJavaScript(
     '(async () => JSON.stringify((await window.agentDeck.snapshot()).tools))()',true).then(JSON.parse);
   const ensureNoDispatch=()=>{
+    assert.deepEqual(catalogRequests,[],'托盘后台未打开模型菜单时，输入框不应发起模型目录请求');
+    assert.equal(catalogCalls,0);
     assert.deepEqual(dispatchRequests,[],'后台启动探测不应派发任务');
     assert.equal(modelStepCalls,0,'后台启动探测不应执行模型步骤');
   };
@@ -101,7 +106,10 @@ async function verify() {
   assert.equal(startCalls,1,'Automations.start 仅应调用一次');
   assert.equal(win.isVisible(),false,'后台启动窗口在工具探测等待期间应保持隐藏');
 
+  await wait('后台输入框已就绪',()=>win.webContents.executeJavaScript(
+    'Boolean(document.querySelector(\'[data-testid="composer-model"]\'))',true));
   assert.deepEqual(await snapshotTools(),[],'探测未返回前工具连接列表应保持为空');
+  assert.equal(catalogCalls,0,'工具探测未返回时，输入框不应自动启动模型目录读取');
   ensureNoDispatch();
 
   if(!failureMode) {
@@ -129,6 +137,7 @@ async function verify() {
     await wait('初始工具探测失败记录原错误',()=>errorLogs.some(line=>line.includes('工具连接检测失败') && line.includes('模拟工具连接探测失败')));
     await delay(100);
     assert.deepEqual(await snapshotTools(),[],'初始工具探测失败后不应判定 CLI 已连接');
+    assert.equal(catalogCalls,0,'工具探测失败后，输入框不应自动读取不可用的模型目录');
     const refreshed=await win.webContents.executeJavaScript(
       '(async () => JSON.stringify(await window.agentDeck.refreshTools()))()',true).then(JSON.parse);
     assert.equal(probeCalls,2,'初始探测失败后仍应保留手动刷新能力');

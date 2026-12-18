@@ -2,6 +2,9 @@
 
 const {isDeepStrictEqual}=require('node:util');
 const {historyProjectKey}=require('./history-project-key.cjs');
+const {checklistView}=require('./final-delivery-view.cjs');
+
+const live=run=>run.state==='running' || run.state==='queued';
 
 function summarize(thread) {
   const {id,title,project,createdAt,updatedAt,runs}=thread;
@@ -10,9 +13,12 @@ function summarize(thread) {
   if(first?.source?.kind==='automation') {
     firstRun.source={kind:'automation',id:first.source.id,name:first.source.name};
   }
+  const latest=runs.at(-1);
+  const checklist=latest && ['completed','failed'].includes(latest.state) && checklistView(latest);
   return {id,title,project,searchProjectKey:historyProjectKey(project),createdAt,updatedAt,runCount:runs.length,
-    active:runs.some(run=>run.state==='running' || run.state==='queued'),firstRun,
-    latestRunState:runs.at(-1)?.state ?? null};
+    active:!!latest && (live(latest) || runs.some(live)),firstRun,
+    latestRunState:latest?.state ?? null,
+    ...(checklist?{latestDeliveryState:checklist.state,latestDeliveryDetail:checklist.detail}:{})};
 }
 
 class HistoryProjection {
@@ -36,6 +42,7 @@ class HistoryProjection {
   }
   saved(thread) {
     this.knownWrites++;
+    this.lastSaved={id:thread.id,revision:this.store.threads.revision};
     this.remember(thread);
   }
   summary(id) {
@@ -48,7 +55,13 @@ class HistoryProjection {
     const threads=this.store.threads,stamp=threads.revision ?? this.counter?.get().stamp;
     if(!this.loaded || this.rows.size!==threads.size || stamp!==this.stamp+this.knownWrites) {
       for(const id of this.rows.keys()) if(!threads.has(id)) {this.rows.delete(id);this.sorted=null;}
-      for(const thread of threads.values()) this.remember(thread);
+      for(const id of threads.keys()) {
+        const header=threads.cold?.get(id);
+        if(header) {
+          if(this.rows.get(id)!==header) this.sorted=null;
+          this.rows.set(id,header);
+        } else this.remember(threads.get(id));
+      }
       this.loaded=true;
     }
     this.stamp=stamp ?? 0;
@@ -62,4 +75,4 @@ class HistoryProjection {
   }
 }
 
-module.exports={HistoryProjection};
+module.exports={HistoryProjection,summarize};

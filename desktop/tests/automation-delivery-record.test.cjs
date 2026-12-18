@@ -172,6 +172,67 @@ test('ordinary automation gates the whole round and archives only after actual N
   }
 });
 
+test('automatic publication will not follow a different folder at the same path',async t=>{
+  for(const phase of ['while-running','rename-rule','reopen','missing-at-save','old-receipt']) await t.test(phase,async t=>{
+    const {project,destination,database}=await setup(t);
+    let store=new Store(database),calls=0;
+    const release=Promise.withResolvers();
+    const adapters={runStep:async()=>{calls++;await release.promise;return {text:reply};}};
+    let engine=new Engine(store,adapters);
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    try {
+      if(phase==='missing-at-save') await fs.rename(destination,destination+'-prior');
+      const rule=await scheduler.save({...defaults,project,deliveryDirectory:destination});
+      if(phase==='rename-rule') {
+        await fs.rename(destination,destination+'-prior');
+        await fs.mkdir(destination);
+        await scheduler.save({...rule,name:'更名不代表更改交付范围'});
+      }
+      const ids=await scheduler.run(rule.id);
+      if(phase==='reopen' || phase==='old-receipt') {
+        release.resolve();
+        const {run,thread}=engine.resolve(ids);
+        assert.equal((await waitFor(()=>run.deliveryRecord)).state,'saved');
+        await engine.stop();
+        delete run.deliveryRecord;
+        if(phase==='old-receipt') delete run.source.deliveryGrant;
+        store.save(thread);
+        store.close();
+        store=new Store(database);
+      }
+      if(phase!=='rename-rule') {
+        if(phase!=='missing-at-save') await fs.rename(destination,destination+'-prior');
+        await fs.mkdir(destination);
+      }
+      if(phase==='reopen' || phase==='old-receipt') {
+        engine=new Engine(store,adapters);
+        await engine.recoverAutomationDeliveryRecords();
+      } else release.resolve();
+      const {run}=engine.resolve(ids);
+      const receipt=await waitFor(()=>run.deliveryRecord);
+      assert.equal(run.state,'completed');
+      assert.deepEqual(await fs.readdir(destination),[]);
+      assert.equal(receipt.state,'failed');
+      assert.match(receipt.error,/保存目录.*核对/);
+      const body=run.deliveryRecordBody;
+      assert.ok(body.endsWith(reply));
+      await engine.recoverAutomationDeliveryRecords();
+      assert.deepEqual(await fs.readdir(destination),[]);
+      const saved=await engine.retryAutomationDeliveryRecord(ids);
+      assert.equal(saved.state,'saved');
+      assert.equal(await fs.readFile(path.join(destination,saved.filename),'utf8'),body);
+      const opened=[];
+      await openAutomationDeliveryRecord(store,ids,async file=>{opened.push(file);});
+      assert.deepEqual(opened,[await fs.realpath(path.join(destination,saved.filename))]);
+      await fs.rename(destination,destination+'-retry');
+      await fs.mkdir(destination);
+      await fs.writeFile(path.join(destination,saved.filename),'同名新文件');
+      await assert.rejects(openAutomationDeliveryRecord(store,ids,()=>assert.fail()),/原保存目录已更换/);
+      assert.equal(calls,1);
+    } finally {release.resolve();await scheduler.stop();await engine.stop();store.close();}
+  });
+});
+
 test('required test reuse ignores other scripts and expires after another writer finishes',async ()=>{
   const thread={project:process.cwd()};
   const tested=[];
@@ -270,6 +331,328 @@ test('manual rule snapshots its folder, waits for validation and saves once acro
     assert.equal(link.mock.callCount(),2);
     assert.equal(calls,2);
   } finally {finished.resolve();await engine.stop();store.close();}
+});
+
+test('authorizing a replacement output never changes the project scope and expires when that output changes again',async t=>{
+  const {project,destination,database}=await setup(t);
+  const store=new Store(database),engine=new Engine(store,{runStep:async()=>({text:reply})});
+  const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+  try {
+    const {id}=await scheduler.save({...defaults,project,deliveryDirectory:destination});
+    const rule=scheduler.snapshot().rules[0];
+    assert.equal(rule.deliveryGrant,undefined);
+    const ref={id,editVersion:rule.editVersion,purpose:'delivery'};
+    assert.equal(scheduler.reviewProject(ref).needsReview,false);
+    await fs.rename(destination,destination+'-old');
+    await fs.mkdir(destination);
+    const first=scheduler.reviewProject(ref);
+    assert.equal(first.needsReview,true);
+    assert.equal(scheduler.reviewProject({...ref,purpose:'project'}).needsReview,false);
+    await assert.rejects(scheduler.save({...rule,deliveryReview:first}),/保存目录已变化/);
+    await fs.rename(destination,destination+'-other');
+    await fs.mkdir(destination);
+    await assert.rejects(scheduler.save({...rule,deliveryReview:{...first,confirmed:true}}),/保存目录已变化/);
+    const current=scheduler.reviewProject(ref);
+    const saved=await scheduler.save({...rule,deliveryReview:{...current,confirmed:true}});
+    assert.equal(saved.history.length,0);
+    const ids=await scheduler.run(id);
+    const {run}=engine.resolve(ids);
+    const receipt=await waitFor(()=>run.deliveryRecord);
+    assert.equal(receipt.state,'saved');
+    assert.deepEqual(await fs.readdir(destination),[receipt.filename]);
+    assert.deepEqual(await fs.readdir(destination+'-old'),[]);
+    assert.deepEqual(await fs.readdir(destination+'-other'),[]);
+  } finally {await scheduler.stop();await engine.stop();store.close();}
+});
+
+test('output directory checks hold across asynchronous publication and cannot remove another file',async t=>{
+  for(const phase of ['open','exclusive-copy','after-link','same-body']) await t.test(phase,async t=>{
+    const {project,destination,database}=await setup(t);
+    const store=new Store(database),engine=new Engine(store,{runStep:async()=>({text:reply})});
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    const prior=destination+'-held',foreign='目录替换后的文件';
+    const swap=async()=>{await fs.rename(destination,prior);await fs.mkdir(destination);};
+    const {open,link}=fs;
+    let calls=0,keep;
+    if(phase==='open') t.mock.method(fs,'open',async(file,flags,...params)=>{
+      if(flags==='wx' && path.dirname(file)===destination && path.basename(file).startsWith('.agentdeck-')) {
+        calls++;
+        await swap();
+      }
+      return open(file,flags,...params);
+    });
+    else t.mock.method(fs,'link',async(staging,file)=>{
+      if(path.dirname(file)!==destination) return link(staging,file);
+      calls++;
+      if(phase==='after-link') await link(staging,file);
+      await swap();
+      if(phase==='same-body') {
+        await fs.copyFile(path.join(prior,path.basename(staging)),file);
+        throw Object.assign(new Error('已有文件'),{code:'EEXIST'});
+      }
+      keep=staging;
+      await fs.writeFile(keep,foreign);
+      if(phase==='exclusive-copy') throw Object.assign(new Error('不支持硬链接'),{code:'ENOTSUP'});
+    });
+    try {
+      const rule=await scheduler.save({...defaults,project,deliveryDirectory:destination});
+      const ids=await scheduler.run(rule.id);
+      const {run}=engine.resolve(ids);
+      const receipt=await waitFor(()=>run.deliveryRecord);
+      assert.equal(calls,1);
+      assert.equal(receipt.state,'failed');
+      assert.match(receipt.error,/保存目录.*核对/);
+      assert.equal(run.state,'completed');
+      assert.ok(run.deliveryRecordBody.endsWith(reply));
+      if(keep) assert.equal(await fs.readFile(keep,'utf8'),foreign);
+      const contents=await fs.readdir(destination);
+      assert.deepEqual(contents,phase==='same-body'?[receipt.filename]:keep?[path.basename(keep)]:[]);
+    } finally {await scheduler.stop();await engine.stop();store.close();}
+  });
+});
+
+test('opening a historical or published record verifies the file and the folder before handing it to Windows',async t=>{
+  for(const phase of ['old','open','same-file','restored']) await t.test(phase,async t=>{
+    const {project,destination,database}=await setup(t);
+    let store=new Store(database);
+    const engine=new Engine(store,{runStep:async()=>({text:reply})});
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    try {
+      const {id}=await scheduler.save({...defaults,project,deliveryDirectory:destination});
+      const ids=await scheduler.run(id);
+      const {thread,run}=engine.resolve(ids);
+      const receipt=await waitFor(()=>run.deliveryRecord);
+      assert.equal(receipt.state,'saved');
+      await scheduler.stop();
+      await engine.stop();
+      const file=path.join(destination,receipt.filename);
+      const original=await fs.readFile(file);
+      if(phase==='old') {
+        delete run.deliveryRecordProof;
+        delete run.source.deliveryGrant;
+        delete run.source.projectGrant;
+      }
+      store.save(thread);
+      store.close();
+      store=new Store(database);
+      let calls=0;
+      const open=async path=>{assert.equal(path,file);calls++;return '';};
+      await openAutomationDeliveryRecord(store,ids,open);
+      const replace=async()=>{
+        await fs.rename(destination,destination+'-old');
+        await fs.mkdir(destination);
+        await fs.writeFile(file,phase==='open'?original:'替代内容');
+      };
+      if(phase==='open') {
+        const {open:read}=fs;
+        t.mock.method(fs,'open',async(name,flags,...rest)=>{
+          if(name===file && flags==='r') await replace();
+          return read(name,flags,...rest);
+        });
+      } else if(phase==='same-file') {
+        const changed=Buffer.from(original);
+        changed[changed.length-2]=0x21;
+        await fs.writeFile(file,changed);
+      } else await replace();
+      await assert.rejects(openAutomationDeliveryRecord(store,ids,open),/保存目录已更换|无法确认|记录.*变化/);
+      assert.equal(calls,1);
+      if(phase==='restored') {
+        await fs.rename(destination,destination+'-new');
+        await fs.rename(destination+'-old',destination);
+        await openAutomationDeliveryRecord(store,ids,open);
+        assert.equal(calls,2);
+      }
+    } finally {await scheduler.stop();await engine.stop();if(store.db.isOpen)store.close();}
+  });
+});
+
+test('automatic file acceptance rejects evidence from a different folder even after restart or while reading',async t=>{
+  for(const phase of ['finish','recheck','reading','recover','legacy','unbound','required']) await t.test(phase,async t=>{
+    const {project,destination,database}=await setup(t);
+    const evidence=path.join(project,'evidence.txt'),acceptance={path:'evidence.txt',contains:'expected',freshness:'changed'};
+    const replace=async()=>{
+      await fs.rename(project,project+'-original');
+      await fs.mkdir(project);
+      await fs.writeFile(evidence,'expected',{flag:'wx'});
+    };
+    let store=new Store(database),calls=0,tests=0;
+    const adapters={runStep:async input=>{
+      input.beforePrompt?.(input.role);
+      calls++;
+      if(phase==='finish' || phase==='required') await replace();
+      return {text:reply};
+    }};
+    let engine=new Engine(store,adapters);
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    try {
+      if(phase==='required') {
+        await store.saveProjectTeam(project,{roleIds:['reviewer'],requiredTest:'npm:test'});
+        engine.requiredValidation=async()=>{tests++;};
+      }
+      const {id}=await scheduler.save({...defaults,project,deliveryDirectory:destination,acceptance});
+      const ids=await scheduler.run(id);
+      await waitFor(()=>!engine.active.size && engine.resolve(ids).run.deliveryChecks?.length);
+      let {thread,run}=engine.resolve(ids);
+      if(['recover','legacy','unbound'].includes(phase)) {
+        await scheduler.stop();
+        await engine.stop();
+        if(phase!=='recover') delete run.source.projectGrant;
+        if(phase==='unbound') store.db.prepare('DELETE FROM project_experience_threads_v1 WHERE threadId=?').run(thread.id);
+        delete run.deliveryChecks;
+        Object.assign(run,{state:'interrupted',deliveryCheckPending:true});
+        store.save(thread);
+        store.close();
+        await replace();
+        store=new Store(database);
+        engine=new Engine(store,adapters);
+        await engine.recoverDeliveries();
+        await engine.recoverDeliveries();
+        ({run}=engine.resolve(ids));
+      }
+      if(phase==='recheck' || phase==='reading') {
+        assert.equal(run.state,'failed');
+        const before=structuredClone(run.deliveryChecks);
+        if(phase==='recheck') await replace();
+        else {
+          await fs.writeFile(evidence,'original');
+          const {open}=fs;
+          const handle=t.mock.method(fs,'open',async(file,flags,...rest)=>{
+            if(file===evidence && flags==='r') await replace();
+            return open(file,flags,...rest);
+          });
+          t.after(()=>handle.mock.restore());
+        }
+        await assert.rejects(engine.recheckDelivery({...ids,expectedCheckAt:before.at(-1).checkedAt}),/项目.*变化|原项目/);
+        assert.deepEqual(run.deliveryChecks,before);
+      } else {
+        assert.equal(run.deliveryChecks.length,1);
+        const check=run.deliveryChecks[0];
+        assert.equal(check.state,'unverified');
+        assert.match(check.detail,/原项目/);
+        assert.equal(check.sha256,'');
+        assert.equal(check.fileState,'unverified');
+        assert.equal(engine.deliveryActions(engine.resolve(ids).thread,run).canRemediate,false);
+      }
+      await Promise.all([...engine.deliveryRecordJobs.values()]);
+      assert.equal(run.state,'failed');
+      assert.equal(run.deliveryRecord,undefined);
+      assert.deepEqual(await fs.readdir(destination),[]);
+      assert.equal(tests,0);
+      assert.equal(calls,1);
+      assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+      if(['legacy','finish','recheck','recover'].includes(phase)) {
+        await fs.rename(project,project+'-replacement');
+        await fs.rename(project+'-original',project);
+        await fs.writeFile(evidence,'expected',{flag:'wx'});
+        assert.equal((await engine.recheckDelivery(ids)).state,'passed');
+        assert.equal((await waitFor(()=>run.deliveryRecord)).state,'saved');
+        assert.equal(calls,1);
+      }
+    } finally {await scheduler.stop();await engine.stop();if(store.db.isOpen) store.close();}
+  });
+});
+
+test('verification of an automation cannot run project commands in a same-path replacement',async t=>{
+  for(const phase of ['manual','entry','local-entry','finished']) await t.test(phase,async t=>{
+    const {project,database}=await setup(t);
+    const store=new Store(database),engine=new Engine(store,{runStep:async()=>({text:reply})});
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    const commands=new ProjectCommands();
+    const verification=new ProjectVerification({engine,commands,dataDir:project,browser:{close(){}}});
+    const setupProject=async()=>{
+      await fs.writeFile(path.join(project,'package.json'),JSON.stringify({scripts:{test:'node --test'}}));
+      await fs.writeFile(path.join(project,'proof.test.cjs'),"require('node:test')('ok',()=>{});");
+      await fs.writeFile(path.join(project,'test_proof.py'),"import unittest\n");
+    };
+    const replace=async()=>{await fs.rename(project,project+'-old');await fs.mkdir(project);await setupProject();};
+    try {
+      await setupProject();
+      const {id}=await scheduler.save({...defaults,project});
+      const ids=await scheduler.run(id);
+      const {run}=engine.resolve(ids);
+      await waitFor(()=>run.state==='completed' && !engine.active.size);
+      if(phase==='manual') await replace();
+      const {entry}=commands;
+      let reads=0,launched=0;
+      commands.entry=async(...args)=>{
+        const item=await entry.call(commands,...args);
+        reads++;
+        if(phase==='entry' && reads===1 || phase==='local-entry' && reads===2) await replace();
+        return item;
+      };
+      commands.launch=()=>{launched++;return {finished:Promise.resolve({state:'passed',exitCode:0})};};
+      if(phase==='finished') commands.runTest=async()=>{
+        await replace();
+        return {state:'passed',exitCode:0};
+      };
+      const request={...ids,kind:'test',scriptId:phase==='local-entry'?'python:unittest':'npm:test'};
+      if(phase==='manual') await assert.rejects(async()=>verification.run(request),/原项目/);
+      else {
+        const result=await verification.run(request);
+        assert.equal(result.state,'failed');
+        assert.match(result.error,/原项目/);
+        if(phase==='local-entry') assert.equal(reads,2);
+      }
+      assert.equal(launched,0);
+      assert.ok(!run.verifications?.some(item=>item.state==='passed'));
+    } finally {await verification.close();await scheduler.stop();await engine.stop();store.close();}
+  });
+});
+
+test('automatic delivery keeps the original directory on first publication and crash recovery',async t=>{
+  for(const phase of ['first','reopen']) await t.test(phase,async t=>{
+    const {project,destination,other,database}=await setup(t);
+    let store=new Store(database),calls=0;
+    const started=Promise.withResolvers(),release=Promise.withResolvers();
+    const adapters={runStep:async()=>{calls++;started.resolve();await release.promise;return {text:reply};}};
+    let engine=new Engine(store,adapters);
+    const scheduler=new Automations({store,dispatch:job=>engine.dispatchAutomation(job)});
+    try {
+      const rule=await scheduler.save({...defaults,project,deliveryDirectory:destination});
+      const ids=await scheduler.run(rule.id);
+      await started.promise;
+      if(phase==='reopen') {
+        release.resolve();
+        const {thread,run}=engine.resolve(ids);
+        await waitFor(()=>run.deliveryRecord);
+        assert.equal(run.deliveryRecord.state,'saved');
+        await engine.stop();
+        // Model a durable completion with no acknowledgement of publication.
+        delete run.deliveryRecord;
+        store.save(thread);
+        store.close();
+      }
+      const kept=destination+'-original';
+      await fs.rename(destination,kept);
+      const published=await fs.readdir(kept);
+      assert.equal(published.length,phase==='reopen'?1:0);
+      await fs.symlink(other,destination,process.platform==='win32'?'junction':'dir');
+      try {
+        if(phase==='reopen') {
+          store=new Store(database);
+          engine=new Engine(store,adapters);
+          await engine.recoverAutomationDeliveryRecords();
+        } else release.resolve();
+        const {run}=engine.resolve(ids);
+        const record=await waitFor(()=>run.deliveryRecord);
+        assert.equal(run.state,'completed');
+        assert.deepEqual(await fs.readdir(other),[]);
+        assert.equal(record.state,'failed');
+        assert.match(record.error,/原保存目录已指向其他位置/);
+        assert.match(run.deliveryRecordBody,/最终回复原文/);
+        await engine.recoverAutomationDeliveryRecords();
+        const denied=await engine.retryAutomationDeliveryRecord(ids);
+        assert.match(denied.retryError,/原保存目录已指向其他位置/);
+        assert.deepEqual(await fs.readdir(other),[]);
+        assert.deepEqual(await fs.readdir(kept),published);
+      } finally {await fs.unlink(destination);}
+      await fs.rename(kept,destination);
+      const retry=await engine.retryAutomationDeliveryRecord(ids);
+      assert.equal(retry.state,'saved');
+      assert.deepEqual(await fs.readdir(destination),[retry.filename]);
+      assert.equal(calls,1);
+    } finally {release.resolve();await scheduler.stop();await engine.stop();store.close();}
+  });
 });
 
 test('opening requires the original saved round and a readable ordinary Markdown file',async t=>{

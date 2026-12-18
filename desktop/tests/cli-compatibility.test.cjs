@@ -66,7 +66,18 @@ test('user-triggered compatibility run gets a fresh model catalogue, reads a hid
   assert.deepEqual(record.checks.map(item=>[item.id,item.state]),[['catalog','passed'],['permissions','passed'],['read','passed'],['cancel','passed']]);
   assert.deepEqual(record.access,['read','write']);assert.equal(record.model,'local');assert.equal(record.effort,'low');
   const trace=await events(file),runs=trace.filter(item=>item.method==='run');
-  assert.deepEqual(trace.map(item=>item.method),['describe','run','run']);assert.deepEqual(runs.map(item=>item.id),['compatibility-read','compatibility-cancel']);
+  // One catalogue for selection, then a new capability check before each
+  // submission. A handshake alone is never evidence of a submitted run.
+  assert.deepEqual(trace.map(item=>item.method),['describe','describe','run','describe','run']);
+  assert.deepEqual(runs.map(item=>item.id),['compatibility-read','compatibility-cancel']);
+  const probes=trace.filter(item=>item.method==='describe');
+  assert.equal(new Set(probes.map(probe=>probe.cwd)).size,3);
+  for(const probe of probes) {
+    assert.notEqual(probe.cwd,f.project);
+    assert.ok(runs.every(run=>run.project!==probe.cwd));
+    assert.deepEqual(Object.keys(probe).sort(),['cwd','method','pid']);
+    await assert.rejects(fs.access(probe.cwd));
+  }
   assert.ok(runs.every(item=>item.project===item.cwd && item.project!==f.project && item.access==='read' && item.sessionId===''));
   assert.notEqual(runs[0].project,runs[1].project);assert.equal(check(record,'cancel').evidence.pid,runs[1].pid);
   assert.throws(()=>process.kill(runs[1].pid,0));await assert.rejects(fs.access(runs[0].project));await assert.rejects(fs.access(runs[1].project));

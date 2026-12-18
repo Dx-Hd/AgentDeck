@@ -2,9 +2,14 @@ import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import {createRoot} from 'react-dom/client';
 import {Icon, Mark, ProviderDirectoryContext, isActive, projectName, stateName} from './components.jsx';
 import {Button} from './affectui/index.jsx';
-import {filterProjectGroups, historyBlocks, historyTime, pageHistory, visibleHistory} from './sidebar-history.mjs';
+import {filterProjectGroups, historyTime, pageHistory, visibleHistory} from './sidebar-history.mjs';
 import {boardProjectOptions,projectGroups} from './project-groups.mjs';
 import {WorkspaceHistory} from './workspace-history.mjs';
+import TeamStrip from './studio/TeamStrip.jsx';
+import ToolMeters from './studio/ToolMeters.jsx';
+import Wave from './studio/Wave.jsx';
+import {statusGroups,threadStatus} from './studio/studio-view.mjs';
+import EventReminder from './EventReminder.jsx';
 import {
   BOARD_PROJECT_STORAGE_KEY,
   BOARD_RECENT_PROJECT_STORAGE_KEY,
@@ -24,10 +29,14 @@ import RunStatusBar from './RunStatusBar.jsx';
 import {ProjectPanel} from './ProjectPanel.jsx';
 import EnvironmentPanel from './EnvironmentPanel.jsx';
 import ProjectModelsDialog from './ProjectModelsDialog.jsx';
+import DeviceControl from './DeviceControl.jsx';
 import ProjectTeam from './ProjectTeam.jsx';
+import ProjectExperience from './ProjectExperience.jsx';
 import {Roles, Tools} from './Settings.jsx';
 import {draftContext, roleProfile, useModelCatalogs} from './ModelChoices.jsx';
 import RetryModelDialog from './RetryModelDialog.jsx';
+import {RoundQuestionDialog} from './RunContext.jsx';
+import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
 import Appearance from './Appearance.jsx';
 import Automations from './Automations.jsx';
 import {OverviewBack} from './AutomationRecovery.jsx';
@@ -42,6 +51,7 @@ import {resolveAntigravityWriteConflictFallback} from '../core/provider-errors.c
 import {quickDraftRestriction} from '../core/reuse-quick-dispatch.cjs';
 import './affectui/affectui.css';
 import './workspace.css';
+import './checklist-receipt.css';
 
 const empty={project:'',selectedProjects:[],removedProjects:[],pinnedProjects:[],roles:[],tools:[],threads:[],connectionChecks:{},compatibility:{},plugins:[],packs:[],workflows:[],automations:{rules:[]},launchNotice:null};
 const emptyDraft={text:'',overrides:{},focus:'',acceptance:null,developThenReview:false,quickDevelopReview:false};
@@ -57,43 +67,65 @@ function canKeepQuickDevelopReview(text,context,roles,tools,overrides,hasPluginC
   return !quickDraftRestriction(text,roles,continuesNamedDraft);
 }
 const newDraftKey=project=>'new:'+String(project || '').toLowerCase();
+const ownership={
+  active:['本机已接管','交还前请在本机完成工作并核对变更。'],
+  related:['关联目录已接管','交还前不能移除关联项目或更换基线。'],
+  outbound:['来源已冻结','本机只读。核对交还包或拒收回执后才能恢复执行。'],
+  returned:['已交还','本机只读。需要再次接管时，请由来源电脑发起新交接。'],
+  installing:['接管待完成','本机只读。请使用原交接包核对文件并完成接管。'],
+  restoring:['交还待恢复','本机只读。请核对原交还包和文件，确认恢复执行权。'],
+  stopping:['等待停止','本机只读。请在交接面板核对工具进程和工作区。'],
+  review:['交接待核对','本机只读。请保留两端文件，核对项目目录和交接记录。'],
+};
 const api=window.agentDeck;
 const connectionApi={listModels:provider=>api.connectionModels(provider)};
-const nav=[['chat','messages','任务对话'],['board','stack','任务看板'],['search','search','搜索历史'],['roles','roles','职位管理'],['workflows','route','流程'],['automations','clock','自动化'],['plugins','stack','插件'],['tools','plug','工具连接']];
+const nav=[['chat','messages','任务对话'],['board','board','任务看板'],['search','search','搜索历史'],['roles','roles','职位管理'],['workflows','route','流程'],['automations','clock','自动化'],['plugins','stack','插件'],['tools','plug','工具连接']];
 
 function briefError(err) {
   return String(err?.message || err || '操作未完成').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
 }
 
-function HistoryThread({item,selected,page,rowRef,onOpen}) {
-  const {thread,run,at}=item;
+function HistoryThread({thread,run,at,groupKey,chosen,rowRef,onOpen}) {
   const title=thread.title || run?.source.name || '任务对话';
-  const chosen=page==='chat' && selected===thread.id;
-  const busy=thread.active ?? thread.runs?.some(r=>isActive(r.state));
   const time=run && historyTime(at);
   const warning=run && ['failed','interrupted','cancelled'].includes(run.state);
+  const status=threadStatus(thread);
+  const busy=isActive(status);
+  const label=status==='rejected'?'验收失败':status==='unverified'?'验收待核实':stateName(status);
+  const updated=!run && historyTime(thread.updatedAt);
   const detail=run
-    ? [title,'自动化',time?.full || '时间未知',stateName(run.state),(thread.runCount ?? thread.runs?.length)>1?'含后续对话':''].filter(Boolean).join(' · ')
-    : title+(busy?' · 执行中':'');
-  return <button type="button" ref={selected===thread.id?rowRef:null} title={detail}
+    ? [title,'自动化',time?.full || '时间未知',stateName(run.state),(thread.runCount ?? thread.runs?.length)>1?'含后续对话':'',status && status!==run.state?'最新：'+label:''].filter(Boolean).join(' · ')
+    : [title,label,updated?.full].filter(Boolean).join(' · ');
+  return <button type="button" ref={rowRef} title={detail}
     aria-label={detail} aria-current={chosen?'page':undefined} className={'history-item'+(chosen?' active':'')}
-    data-testid={'thread-'+thread.id} onClick={()=>onOpen(thread.id)}>
+    data-testid={'thread-'+thread.id} onClick={()=>onOpen(thread.id,groupKey)}>
     <span className={'history-dot'+(busy?' active':'')} aria-hidden="true"/>
     <span className="history-item-copy"><span className="history-item-title">{title}</span>
+      {!run && <span className={'history-run-meta state-'+status}>
+        <span>{label}</span>
+        {updated && <time dateTime={updated.iso}>{updated.short}</time>}
+      </span>}
       {run && <span className="history-run-meta">
         <Icon name="clock" size={11}/>
         {time?<time dateTime={time.iso} data-testid={'history-time-'+thread.id}>{time.short}</time>:<span>时间未知</span>}
         {warning && <span className={'history-run-state state-'+run.state} data-testid={'history-state-'+thread.id}>{stateName(run.state)}</span>}
+        {status && status!==run.state && <span>最新 · {label}</span>}
       </span>}
     </span>
   </button>;
 }
 
-function Sidebar({page,threads,selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onNew,onThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,actionButtonsRef,open,onClose}) {
+// Automatic runs format start time against today's local calendar. Keep
+// those rows live across midnight and timezone changes.
+const PlainHistoryThread=React.memo(HistoryThread);
+
+function Sidebar({page,relayStates,threads,selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onNewProject,onAddProject,onThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,actionButtonsRef,open,onClose,children}) {
   const [query,setQuery]=useState('');
   const [searchDraft,setSearchDraft]=useState(null);
   const searchComposing=useRef(false);
   const [searching,setSearching]=useState(false);
+  const [status,setStatus]=useState('');
+  const [expandedNav,setExpandedNav]=useState(false);
   const [folded,setFolded]=useState(new Set());
   const [expandedHistory,setExpandedHistory]=useState(new Set());
   const [paging,setPaging]=useState({filter:'',counts:{}});
@@ -107,8 +139,22 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
   const selectedGroup=groups.find(group=>group.threads.some(t=>t.id===selected))?.key;
   const selectedRow=useRef(null);
   const searchToggle=useRef(null);
+  const searchInput=useRef(null);
+  useEffect(()=>{
+    function focusSearch(e) {
+      if(e.key!=='/' || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.defaultPrevented ||
+        e.target.isContentEditable || e.target.closest?.('input,textarea,select,dialog') ||
+        !searchToggle.current?.checkVisibility({visibilityProperty:true})) return;
+      e.preventDefault();
+      if(searchInput.current) searchInput.current.focus();
+      else setSearching(true);
+    }
+    window.addEventListener('keydown',focusSearch);
+    return ()=>window.removeEventListener('keydown',focusSearch);
+  },[]);
   const filter=query.trim().toLowerCase();
-  const matches=useMemo(()=>filterProjectGroups(groups,filter,stateName),[groups,filter]);
+  const matches=useMemo(()=>statusGroups(filterProjectGroups(groups,filter,stateName),status),[groups,filter,status]);
+  const pagingKey=status+'|'+filter;
   useEffect(()=>{
     setFolded(old=>{
       if(!old.has(selectedGroup)) return old;
@@ -147,13 +193,23 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
       return next;
     });
   }
-  function closeSearch() {
+  const closeSearch=useCallback(()=>{
     searchComposing.current=false;
     setSearchDraft(null);
     setQuery('');
     setSearching(false);
     searchToggle.current?.focus();
-  }
+  },[]);
+  const openThread=useCallback((id,key)=>{
+    if(searching) closeSearch();
+    setFolded(old=>{
+      if(!old.has(key)) return old;
+      const next=new Set(old);
+      next.delete(key);
+      return next;
+    });
+    onThread(id);
+  },[onThread,searching,closeSearch]);
   function changeSearchQuery(e) {
     const value=e.currentTarget.value;
     if(searchComposing.current)setSearchDraft(value);
@@ -172,27 +228,39 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
   }
   return <>
     {open && <button className="sidebar-shade" aria-label="关闭导航" onClick={onClose}/>}
-    <aside className={'sidebar'+(open?' sidebar-open':'')} aria-label="工作空间导航">
-      <div className="brand"><Mark/><span>AgentDeck</span><button className="icon-btn side-close" title="关闭导航" aria-label="关闭导航" onClick={onClose}><Icon name="close" size={17}/></button></div>
-      <Button className="new-task" data-testid="new-thread" onClick={onNew} title="新任务 (Ctrl+N)"
-        aria-keyshortcuts="Control+N" icon={<Icon name="compose" size={17}/>}><span>新任务</span><kbd aria-hidden="true">Ctrl N</kbd></Button>
-      <nav className="side-nav" aria-label="主导航">{nav.map(([id,icon,label])=><button key={id} type="button" className={page===id?'active':''} onClick={()=>onPage(id)} aria-current={page===id?'page':undefined} data-testid={'nav-'+id}><Icon name={icon} size={17}/>{label}</button>)}</nav>
-      <div className="history-head"><span>项目</span><button ref={searchToggle} type="button" className="icon-btn" aria-label="搜索项目和任务" title="搜索项目和任务" aria-expanded={searching} data-testid="project-search-toggle" onClick={()=>searching?closeSearch():setSearching(true)}><Icon name="search" size={15}/></button></div>
-      {searching && <label className="history-search"><Icon name="search" size={14}/><input autoFocus value={searchDraft ?? query}
+    <aside className={'sidebar'+(open?' sidebar-open':'')} aria-label="工作空间导航" id="workspace-nav">
+      <button className="icon-btn side-close" title="关闭导航" aria-label="关闭导航" onClick={onClose}><Icon name="close" size={17}/></button>
+      {children}
+      <div className="history-head"><span>项目 <small>{groups.length}</small></span>
+        <button type="button" onClick={onAddProject} data-testid="sidebar-add-project"><Icon name="plus" size={14}/>添加项目</button>
+      </div>
+      <div className="studio-filters" role="group" aria-label="按任务状态筛选">
+        {[['','全部'],['running','进行中'],['attention','需介入']].map(([id,label])=>
+          <button type="button" key={id} aria-pressed={status===id} data-testid={'filter-'+(id || 'all')}
+            title={id==='attention'?'执行失败、已中断、等待上游或交付验收未通过的任务':label}
+            onClick={()=>setStatus(id)}>{label}</button>)}
+      </div>
+      <div className="history-search">
+        {searching && <><Icon name="search" size={14}/><input ref={searchInput} autoFocus value={searchDraft ?? query}
         onChange={changeSearchQuery} onKeyDown={searchKeyDown} onCompositionStart={()=>{searchComposing.current=true;}}
-        onCompositionEnd={finishSearchComposition} placeholder="搜索项目或任务" aria-label="搜索项目或任务" data-testid="project-search"/></label>}
+        onCompositionEnd={finishSearchComposition} placeholder="搜索项目或任务" aria-label="搜索项目或任务" data-testid="project-search"/></>}
+        <button ref={searchToggle} type="button" aria-label={searching?'关闭搜索':'搜索项目和任务'} aria-expanded={searching}
+          data-testid="project-search-toggle" onClick={()=>searching?closeSearch():setSearching(true)}>
+          {searching?<Icon name="close" size={14}/>:<><Icon name="search" size={14}/>搜索项目或任务<kbd>/</kbd></>}
+        </button>
+      </div>
       <div className="history-scroll">{matches.map(group=>{
-        const isFolded=!filter && folded.has(group.key);
+        const relay=ownership[relayStates?.[group.key]];
+        const isFolded=!filter && !status && folded.has(group.key);
         const running=group.threads.some(t=>t.active ?? t.runs?.some(r=>isActive(r.state)));
-        const counts=paging.filter===filter?paging.counts:{};
+        const counts=paging.filter===pagingKey?paging.counts:{};
         const limit=counts[group.key] || 40;
         const visible=pageHistory(group.history,limit,selected);
-        function openThread(id) {
-          if(searching) closeSearch();
-          if(folded.has(group.key)) toggle(setFolded,group.key);
-          onThread(id);
-        }
-        const threadRow=item=><HistoryThread key={item.thread.id} item={item} selected={selected} page={page} rowRef={selectedRow} onOpen={openThread}/>;
+        const threadRow=({thread,run,at})=>{
+          const Row=run?HistoryThread:PlainHistoryThread;
+          return <Row key={thread.id} thread={thread} run={run} at={at} groupKey={group.key}
+            chosen={page==='chat' && selected===thread.id} rowRef={selected===thread.id?selectedRow:null} onOpen={openThread}/>;
+        };
         return <section className={'project-group'+(group.pinned?' is-pinned':'')} key={group.key} data-testid="project-group" data-project={group.path} data-pinned={group.pinned?'true':undefined}>
           <div onBlur={event=>{
             if(projectMenu===group.key && !event.currentTarget.contains(event.relatedTarget)) setProjectMenu(null);
@@ -229,7 +297,7 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
           }}>
             <div className="project-group-heading">
               <button type="button" className="project-group-name" data-testid="project-group-name" aria-expanded={group.threads.length?!isFolded:undefined} title={group.path || group.name}
-                disabled={Boolean(filter) && group.threads.length>0} onClick={()=>{
+                disabled={Boolean(filter || status) && group.threads.length>0} onClick={()=>{
                   if(group.threads.length) toggle(setFolded,group.key);
                   else {
                     if(searching) closeSearch();
@@ -237,9 +305,16 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
                   }
                 }}>
                 <Icon name="folder" size={15}/><span className="project-group-label"><strong>{group.name}</strong>{group.parent && <small>{group.parent}</small>}</span>
+                {relay && <span className="project-relay-state" data-testid="project-relay-state" title={relay[1]}>{relay[0]}</span>}
                 {group.pinned && <span className="project-group-pin" title="已固定在顶部" aria-label="已固定在顶部"><Icon name="pin" size={12}/></span>}
                 {isFolded && running && <i className="history-dot active" aria-label="有任务执行中"/>}{group.threads.length>0 && <Icon name={isFolded?'chevron':'down'} size={12}/>}
               </button>
+              {group.path && <button type="button" className="icon-btn project-group-actions" data-testid="project-new-chat"
+                title={'在「'+group.name+'」新建对话'} onClick={()=>{
+                  if(searching) closeSearch();
+                  setStatus('');
+                  onNewProject(group.path);
+                }}><Icon name="plus" size={15}/></button>}
               {group.path && <button ref={el=>{if(el) actionButtons.current.set(group.key,el); else actionButtons.current.delete(group.key);}}
                 type="button" className="icon-btn project-group-actions" data-testid="project-actions" aria-label={'「'+group.name+'」项目操作'} title="项目操作"
                 aria-haspopup="menu" aria-expanded={projectMenu===group.key} onClick={()=>{
@@ -275,7 +350,8 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
                 setProjectMenu(null);
                 onViewProjectModels(group);
               }}>项目模型</button>
-              <button type="button" className="project-group-remove" role="menuitem" data-testid="project-remove" onClick={()=>{
+              <button type="button" className="project-group-remove" role="menuitem" data-testid="project-remove"
+                disabled={Boolean(relay)} title={relay?'交接期间不能移除项目。'+relay[1]:undefined} onClick={()=>{
                 setProjectMenu(null);
                 onRemoveProject(group);
               }}>删除项目</button>
@@ -300,10 +376,17 @@ function Sidebar({page,threads,selected,project,activeProject,selectedProjects,r
             </div>;
           })}
           {!isFolded && visible.length<group.history.length && <button type="button" className="history-older" data-testid="history-load-more" data-project={group.path}
-            onClick={()=>setPaging({filter,counts:{...counts,[group.key]:limit+40}})}>加载较早任务<span>{group.history.length-visible.length}</span><Icon name="down" size={12}/></button>}
+            onClick={()=>setPaging({filter:pagingKey,counts:{...counts,[group.key]:limit+40}})}>加载较早任务<span>{group.history.length-visible.length}</span><Icon name="down" size={12}/></button>}
         </section>;
-      })}{!matches.length && <p className="history-empty" role="status">{filter?'没有匹配的项目或任务':'创建任务后，可在这里按项目查看。'}</p>}</div>
+      })}{!matches.length && <p className="history-empty" role="status">{filter || status?'没有匹配的项目或任务':'创建任务后，可在这里按项目查看。'}</p>}</div>
+      <nav className={'side-nav'+(expandedNav?' expanded':'')} id="studio-nav" aria-label="主导航">
+        {nav.map(([id,icon,label])=><button key={id} type="button" className={page===id?'active':''}
+          onClick={()=>onPage(id)} title={label} aria-label={label} aria-current={page===id?'page':undefined}
+          data-testid={'nav-'+id}><Icon name={icon} size={16}/><span>{label}</span></button>)}
+      </nav>
       <div className="sidebar-bottom">
+      <button className="studio-expand" type="button" aria-expanded={expandedNav} aria-controls="studio-nav"
+        onClick={()=>setExpandedNav(value=>!value)}>工作台工具<Icon name={expandedNav?'down':'chevron'} size={12}/></button>
       <button type="button" className="sidebar-footer" onClick={onTools} title="查看本机 CLI" aria-label="查看本机 CLI">
         <span className="machine"><Icon name="screen" size={16}/></span><span className="footer-text"><strong>本机工作区</strong><small title={project}>{project?projectName(project):'选择项目'}</small></span><span className={'footer-status'+(online?' found':'')}/>
       </button>
@@ -351,16 +434,29 @@ function App() {
   const [selected,setSelected]=useState(()=>storageRead('agentdeck:last-thread'));
   const [drafts,setDrafts]=useState({});
   const [inspected,setInspected]=useState({run:null,step:null});
+  // Opening Settings releases the chat detail. Remember only the selected tab
+  // for this inspection, never a copy of the project data or preview.
+  const [panelChoice,setPanelChoice]=useState(null);
   const [visualFocus,setVisualFocus]=useState(null);
   const [retryRequest,setRetryRequest]=useState(null);
+  const [discussion,setDiscussion]=useState(null);
   const [removingProject,setRemovingProject]=useState(null);
   const [projectModelsModal,setProjectModelsModal]=useState(null);
+  const [experienceDialog,setExperienceDialog]=useState(null);
+  const [experienceRevision,setExperienceRevision]=useState(0);
   const projectModelsReturnFocus=useRef(null);
   const projectModelsButtonRef=useRef(null);
+  const deviceButtonRef=useRef(null);
   const sidebarActionButtons=useRef(new Map());
   const [sideOpen,setSideOpen]=useState(false);
   const [narrow,setNarrow]=useState(()=>window.matchMedia('(max-width: 1000px)').matches);
-  const [railOpen,setRailOpen]=useState(!narrow);
+  const [railOpen,setRailOpen]=useState(false);
+  useEffect(()=>{setPanelChoice(null);},[railOpen,inspected,visualFocus,page]);
+  const [collapsed,setCollapsed]=useState(false);
+  const [waves,setWaves]=useState(()=>storageRead('agentdeck:waves')!=='off');
+  const [reading,setReading]=useState(null);
+  const codexPath=snapshot.tools.find(tool=>tool.id==='codex')?.path;
+  useEffect(()=>{setReading(null);},[codexPath]);
   const [notice,setNotice]=useState(null);
   const [pending,setPending]=useState(new Set());
   const locks=useRef(new Set());
@@ -400,7 +496,7 @@ function App() {
   },[loaded,selected,snapshot.threads,snapshot.removedProjects,historyView.id,historyView.missing,searchFocus,overviewNavigation,putNotice]);
   useEffect(()=>{
     const query=window.matchMedia('(max-width: 1000px)');
-    const changed=e=>{setNarrow(e.matches);setRailOpen(!e.matches);};
+    const changed=e=>{setNarrow(e.matches);if(e.matches)setRailOpen(false);};
     query.addEventListener('change',changed);
     return ()=>query.removeEventListener('change',changed);
   },[]);
@@ -413,10 +509,11 @@ function App() {
     const origin=projectModelsReturnFocus.current;
     if(projectModelsModal || !origin) return;
     projectModelsReturnFocus.current=null;
-    const button=origin.source==='sidebar'?sidebarActionButtons.current.get(origin.key):projectModelsButtonRef.current;
+    const button=origin.source==='sidebar'?sidebarActionButtons.current.get(origin.key):
+      origin.view==='devices'?deviceButtonRef.current:projectModelsButtonRef.current;
     button?.focus({preventScroll:true});
   },[projectModelsModal]);
-  function navigate(dest) {
+  const navigate=useCallback(dest=>{
     const openOverview=dest==='automation-overview';
     if(openOverview) dest='automations';
     setOverviewNavigation(null);
@@ -426,14 +523,15 @@ function App() {
     if(dest==='automations')setAutomationVisit(n=>n+1);
     setSettingsOpen(false);
     setProjectModelsModal(null);
+    setExperienceDialog(null);
     setPageTarget('');
     setPackTarget('');
     setInitialCommand(null);
     setInitialWorkflow(null);
     setPage(dest);
     setSideOpen(false);
-  }
-  useEffect(()=>api?.subscribeNavigation?.(dest=>navigate(dest)),[]);
+  },[]);
+  useEffect(()=>api?.subscribeNavigation?.(navigate),[navigate]);
   const consumeCommand=useCallback(()=>setInitialCommand(null),[]);
   const consumeWorkflow=useCallback(()=>setInitialWorkflow(null),[]);
   function openSource(dest,id) {
@@ -466,14 +564,15 @@ function App() {
     try {await api.setAppearance(patch);}
     catch(err) {putNotice(briefError(err));}
   }
-  function selectThread(id) {
+  const selectThread=useCallback(id=>{
     jumpToRun.current=null;
+    setDiscussion(null);
     setSelected(id||'');
     setVisualFocus(null);
     setInspected({run:null,step:null});
     navigate('chat');
     if(window.matchMedia('(max-width: 1000px)').matches) setRailOpen(false);
-  }
+  },[navigate]);
   function newTask() {
     selectThread('');
     requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
@@ -527,8 +626,22 @@ function App() {
   },[loaded,boardRecentProject,resolvedBoardRecentProject]);
   const thread=selected && historyView.id===selected?historyView.thread:null;
   const project=thread?.project || summary?.project || snapshot.project || '';
+  const [visibleInbox,setVisibleInbox]=useState(null);
+  const reminderProject=page==='board'?(boardRecent?resolvedBoardRecentProject:resolvedBoardProject):project;
+  const lastBoardNotice=useRef(null);
+  useEffect(()=>{
+    const event=historyView.boardNotice;
+    if(!event || lastBoardNotice.current===event) return;
+    lastBoardNotice.current=event;
+    if(event.threadId===selected || projectTeamKey(event.project)!==projectTeamKey(project) || page==='board') return;
+    setNotice(current=>current || {kind:'info',message:event.title+' · '+event.reason,at:Date.now()});
+  },[historyView.boardNotice,selected,project,page]);
   const projectRemoved=snapshot.removedProjects?.includes(projectTeamKey(project))===true;
-  const catalogs=useModelCatalogs(api,project,selected || '',snapshot.tools);
+  const relayState=snapshot.relayStates?.[projectTeamKey(project)];
+  const relayOwner=snapshot.relayOwners?.[projectTeamKey(project)];
+  const relayInfo=!projectRemoved && ownership[relayState];
+  const relayReadOnly=Boolean(relayInfo && relayState!=='active' && relayState!=='related');
+  const catalogs={...useModelCatalogs(api,project,selected || '',snapshot.tools),windowVisible:snapshot.windowVisible};
   const connectionCatalogs=useModelCatalogs(connectionApi,'',undefined,snapshot.tools);
   const toolbarModelsOpen=projectModelsModal?.source==='toolbar' && projectModelsModal.view==='models';
   const sidebarModelProject=projectModelsModal?.source==='sidebar'?projectModelsModal.project:'';
@@ -544,10 +657,11 @@ function App() {
   const plannedChoice=plannedRole && roleProfile(plannedRole,overrides);
   const plannedProfile=plannedChoice && {...plannedChoice,model:plannedChoice.model || catalogs.entries[plannedChoice.provider]?.defaultModel};
   const active=(thread?.runs || []).findLast(r=>isActive(r.state));
+  const discussionRun=discussion && discussion.threadId===thread?.id?thread.runs.find(run=>run.id===discussion.runId):null;
   const continuesNamedDraft=Boolean(thread?.runs.at(-1)?.namedDraft);
   const waitingForHistory=Boolean(selected && !thread || selected===null && !loaded);
   const historyError=historyView.id===selected?historyView.detailError:'';
-  const contextBusy=Boolean(thread?.contextAction || waitingForHistory || historyError);
+  const contextBusy=Boolean(thread?.contextAction || waitingForHistory || historyError || relayReadOnly);
   function updateDraft(update) {
     setDrafts(all=>({...all,[draftKey]:update(all[draftKey] || emptyDraft)}));
   }
@@ -609,6 +723,13 @@ function App() {
       }
     }
   }
+  function closeExperience() {
+    setExperienceDialog(null);
+    setExperienceRevision(previous=>previous+1);
+  }
+  const openExperience=api?.experienceInfo && api.changeExperience
+    ? (project,source,roleId)=>setExperienceDialog({project,source,roleId})
+    : undefined;
   function openOriginalReview(threadId,runId,target) {
     openExecution(threadId,runId);
     setInspected({run:runId,step:null,panel:'run',originalReview:target});
@@ -641,9 +762,9 @@ function App() {
     setRailOpen(Boolean(panel));
   }
   function openBoardRow(row) {
-    if(row.status==='completed') {
+    if(row.status==='completed' || row.panel==='named-draft') {
       selectThread(row.threadId);
-      jumpToRun.current={threadId:row.threadId,runId:row.runId,final:true};
+      jumpToRun.current={threadId:row.threadId,runId:row.runId,final:row.status==='completed',namedDraft:row.panel==='named-draft'};
       setRailOpen(false);
       return;
     }
@@ -715,6 +836,15 @@ function App() {
         (entry?.querySelector('[data-final-delivery]') || entry)?.scrollIntoView({block:'start'});
         return;
       }
+      if(target.namedDraft) {
+        const draft=entry?.querySelector('[data-testid="named-draft-'+CSS.escape(target.runId)+'"]');
+        if(draft) {
+          draft.open=true;
+          draft.scrollIntoView({block:'start'});
+          draft.querySelector('summary')?.focus({preventScroll:true});
+          return;
+        }
+      }
       (target.delivery && entry?.querySelector('[data-testid="delivery-receipt"]') || entry)?.scrollIntoView({block:'nearest'});
     });
     return ()=>cancelAnimationFrame(frame);
@@ -729,7 +859,7 @@ function App() {
       return {...old,overrides:next,quickDevelopReview};
     });
   }
-  function changeProject(pick) {
+  function changeProject(pick,startNew=false) {
     return act('project',async()=>{
       const before=snapshot.project;
       const picked=await pick();
@@ -744,12 +874,17 @@ function App() {
             return moved;
           });
         }
-        if(!thread || thread.project!==next.project) selectThread('');
+        if(startNew) newTask();
+        else if(!thread || thread.project!==next.project) selectThread('');
       }
     });
   }
   function pickProject() {
     return changeProject(()=>api.selectProject());
+  }
+  function newProjectChat(path) {
+    if(path===snapshot.project) newTask();
+    else return changeProject(()=>api.switchProject(path),true);
   }
   function pinProject(group,pinned) {
     return act('pin-project',async()=>{
@@ -820,16 +955,39 @@ function App() {
       await refresh();
     });
   }
-  function sendSupplement(mode='steps',stepId) {
+  function sendSupplement(mode='steps',stepId,expectedAttempt) {
     const requirement=text.trim();
     if(!requirement || !active || !thread || contextBusy) return;
     return act('supplement',async()=>{
       const ref={threadId:thread.id,runId:active.id,text:requirement};
-      if(mode==='steer') await api.steerRunSupplement({...ref,stepId});
+      if(mode==='steer') await api.steerRunSupplement({...ref,stepId,expectedAttempt});
       else await api.addRunSupplement({...ref,mode});
       updateDraft(current=>current.text===text ? {...current,text:'',pluginCommands:[]} : current);
       await refresh();
     });
+  }
+  async function askAside(runId,question,{fromComposer=false,afterStop=false}={}) {
+    if(!thread || !question.trim() || contextBusy) {
+      if(!fromComposer) throw new Error('当前对话还没有准备好，请稍后再试。');
+      return;
+    }
+    const result=await act('supplement',async()=>{
+      const next=await api.askAside({threadId:thread.id,runId,text:question.trim(),afterStop});
+      if(fromComposer) updateDraft(current=>current.text===question?{...current,text:'',pluginCommands:[]}:current);
+      if(selectedRef.current===thread.id) selectThread(next.threadId);
+      await refresh();
+    },{report:fromComposer});
+    if(!result.ok && !fromComposer) throw new Error('正在发送其他要求，请稍后再试。');
+  }
+  function openAsideOrigin(threadId,runId) {
+    if(!snapshot.threads.some(item=>item.id===threadId)) {
+      putNotice('原对话已不可用，可展开查看提问时的进度快照。','info');
+      return;
+    }
+    openExecution(threadId,runId);
+  }
+  function openDiscussion(run,{trial=false}={}) {
+    setDiscussion({threadId:thread.id,runId:run.id,replan:isActive(run.state),trial:trial?newParallelDraft(enabledRoles,{trial:true}):null});
   }
   async function reviseSupplement(runId,item,text) {
     const result=await act('supplement',async()=>{
@@ -907,7 +1065,7 @@ function App() {
     const origin=selected;
     const response=await act('parallel',async()=>{
       const next=await api.startParallel({...input,project,threadId:thread?.id || ''});
-      setDrafts(all=>{const old=all[draftKey];return old?{...all,[draftKey]:{...old,parallel:null}}:all;});
+      if(!input.trialRunId) setDrafts(all=>{const old=all[draftKey];return old?{...all,[draftKey]:{...old,parallel:null}}:all;});
       if(selectedRef.current===origin) {setSelected(next.threadId);showParallel(next.runId);}
       await refresh();return next;
     },{report:false});
@@ -962,14 +1120,18 @@ function App() {
   function acceptNamedDraft(runId,version) {
     return act('named-draft',async()=>{await api.acceptNamedDraft({threadId:thread.id,runId,version});await refresh();});
   }
-  function cancelRun() {
+  function cancelRun(replanId='') {
     if (!active || !thread) return;
-    return act('cancel',async()=>{await api.cancel({threadId:thread.id,runId:active.id});await refresh();});
+    return act('cancel',async()=>{
+      if(replanId && active.id!==replanId) throw new Error('当前任务已更新，请重新选择。');
+      await api.cancel({threadId:thread.id,runId:active.id});
+      await refresh();
+    },{report:!replanId});
   }
   function retry(run,step,previewNote,options={}) {
     if (!thread) return;
     const ids={threadId:thread.id,runId:run.id,stepId:step.id,expectedAttempt:step.attempt || 1,previewNote};
-    if(options.chooseModel || options.transfer) {setRetryRequest({ids,step,transfer:options.transfer===true});return;}
+    if(options.chooseModel || options.transfer) {setRetryRequest({ids,run,step,transfer:options.transfer===true});return;}
     if(options.verificationId!==undefined || options.reviewEvidence!==undefined) {
       ids.verificationId=options.verificationId;
       ids.reviewEvidence=options.reviewEvidence;
@@ -980,11 +1142,19 @@ function App() {
     if(options.useProjectConflictFallback===true) ids.useProjectConflictFallback=true;
     return act('retry',async()=>{await api.retry(ids);await refresh();});
   }
-  function recheckDelivery(runId) {
-    return act('delivery',async()=>{await api.recheckDelivery({threadId:thread.id,runId});await refresh();});
+  function recheckDelivery(runId,expectedCheckAt,manual) {
+    const request={threadId:thread.id,runId};
+    if(expectedCheckAt!=null) request.expectedCheckAt=expectedCheckAt;
+    if(manual) request.manual=manual;
+    return act('delivery',async()=>{await api.recheckDelivery(request);await refresh();});
   }
-  function remediateDelivery(runId,stepId,expectedCheckAt) {
-    return act('delivery',async()=>{await api.remediateDelivery({threadId:thread.id,runId,stepId,expectedCheckAt});await refresh();});
+  function remediateDelivery(runId,stepId,expectedCheckAt,itemId) {
+    const request={threadId:thread.id,runId,stepId,expectedCheckAt};
+    if(itemId) request.itemId=itemId;
+    return act('delivery',async()=>{await api.remediateDelivery(request);await refresh();});
+  }
+  function verifyCriteria(runId,expectedCheckAt,itemId) {
+    return act('delivery',async()=>{await api.verifyCriteria({threadId:thread.id,runId,expectedCheckAt,itemId});await refresh();});
   }
   function openArtifact(threadId,path,proposalId,runId,stepId) {
     return act('open',()=>api.openArtifact({threadId,path,proposalId,runId,stepId}));
@@ -1028,27 +1198,61 @@ function App() {
       putNotice('这项搜索结果的轮次、职位或验收记录已更新，请重新搜索。','info');setSearchFocus(null);
     }
   },[onChat,searchFocus,thread,validHit,putNotice]);
-  return <HistoryHitContext.Provider value={hit}><ProviderDirectoryContext.Provider value={snapshot.tools}><div className={'app-layout'+(showPanel&&!settingsOpen?' with-inspector':'')+(settingsOpen?' show-settings':'')}>
-    <Sidebar page={settingsOpen?'settings':page} selected={selected} project={projectRemoved?snapshot.project:project} activeProject={snapshot.project}
+  const home=onChat && !settingsOpen && !waitingForHistory && emptyChat;
+  const background=home && registeredProjectGroups.find(group=>group.key===projectTeamKey(project))?.threads.find(item=>item.active);
+  const openModels=()=>setProjectModelsModal({source:'toolbar',view:'models'});
+  return <HistoryHitContext.Provider value={hit}><ProviderDirectoryContext.Provider value={snapshot.tools}><div className={'app-layout studio'+(showPanel&&!settingsOpen?' with-inspector':'')+(settingsOpen?' show-settings':'')+(collapsed?' nav-collapsed':'')+(home?' studio-home':'')}>
+    <Wave visible={waves && onChat && !settingsOpen && loaded && snapshot.windowVisible!==false} still={!home}/>
+    <div className="brand"><Mark/><span>AgentDeck</span>
+      <button type="button" className="icon-btn" data-testid="collapse-sidebar" aria-controls="workspace-nav"
+        aria-expanded={!collapsed} title={collapsed?'展开侧栏':'收起侧栏'} onClick={()=>setCollapsed(value=>!value)}><Icon name="sidebar" size={17}/></button>
+    </div>
+    <Sidebar relayStates={snapshot.relayStates} page={settingsOpen?'settings':page} selected={selected} project={projectRemoved?snapshot.project:project} activeProject={snapshot.project}
       selectedProjects={snapshot.selectedProjects} removedProjects={snapshot.removedProjects} pinnedProjects={snapshot.pinnedProjects} groups={registeredProjectGroups} onSwitchProject={path=>changeProject(()=>api.switchProject(path))}
-      threads={snapshot.threads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onNew={newTask} onThread={selectThread} onTools={()=>navigate('tools')}
-      onSettings={openSettings} onPinProject={pinProject} onViewProjectTasks={viewProjectTasks} onViewProjectModels={viewProjectModels} onRemoveProject={setRemovingProject} actionButtonsRef={sidebarActionButtons} open={sideOpen} onClose={()=>setSideOpen(false)}/>
+      threads={snapshot.threads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onNewProject={newProjectChat} onAddProject={pickProject} onThread={selectThread} onTools={()=>navigate('tools')}
+      onSettings={openSettings} onPinProject={pinProject} onViewProjectTasks={viewProjectTasks} onViewProjectModels={viewProjectModels} onRemoveProject={setRemovingProject} actionButtonsRef={sidebarActionButtons} open={sideOpen} onClose={()=>setSideOpen(false)}>
+      {loaded && !projectRemoved && <TeamStrip roles={enabledRoles} overrides={overrides} thread={onChat && !settingsOpen?thread:null}
+        project={project} active={onChat && !settingsOpen?active:null} background={background} onThread={selectThread}
+        catalogs={catalogs} onModels={onChat && !settingsOpen?openModels:null}
+        onInspect={(run,step)=>{setSideOpen(false);inspect(run,step);}} onRoles={()=>navigate('roles')}/>}
+    </Sidebar>
     <main className="main-pane">
       <header className="topbar">
         <button type="button" className="icon-btn side-menu" title="打开导航" aria-label="打开导航" onClick={()=>setSideOpen(true)}><Icon name="menu"/></button>
         {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
         {!overviewBackInPanel && overviewBack}
         <div className="top-title">{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></div>
+        <button type="button" className="icon-btn studio-new" data-testid="new-thread" onClick={newTask}
+          title="新对话 (Ctrl+N)" aria-label="新对话" aria-keyshortcuts="Control+N"><Icon name="compose" size={17}/></button>
+        {onChat && !settingsOpen && <>
+          <ToolMeters api={api} tools={snapshot.tools} reading={reading} onReading={setReading}
+            pending={pending.has('tool')} checks={snapshot.connectionChecks} catalogs={catalogs} onTools={()=>navigate('tools')}/>
+          <button type="button" className="icon-btn studio-wave-toggle" data-testid="toggle-wave" aria-pressed={waves}
+            title={waves?'关闭点阵波浪':'开启点阵波浪'} onClick={()=>{
+              storageWrite('agentdeck:waves',waves?'off':'on');
+              setWaves(!waves);
+            }}><Icon name="wave" size={17}/></button>
+        </>}
+        {onChat && !settingsOpen && project && !projectRemoved && api?.deviceControl && <Button ref={deviceButtonRef}
+          className="inspector-btn device-shortcut" variant="secondary" size="sm" data-testid="devices-button"
+          aria-label="设备协作与任务交接" title="设备协作与任务交接" aria-haspopup="dialog" aria-expanded={projectModelsModal?.view==='devices'}
+          onClick={()=>setProjectModelsModal({source:'toolbar',view:'devices'})} icon={<Icon name="screen" size={16}/>}>
+          <span className="device-shortcut-label">设备协作</span></Button>}
         {onChat && !settingsOpen && <Button ref={projectModelsButtonRef} className={'inspector-btn project-models-btn'+(toolbarModelsOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label="查看当前项目模型配置" title="查看当前项目模型配置"
           aria-haspopup="dialog" aria-expanded={toolbarModelsOpen} data-testid="project-models-button"
-          onClick={()=>setProjectModelsModal(old=>old?.source==='toolbar' && old.view==='models'?null:{source:'toolbar',view:'models'})} icon={<Icon name="roles" size={16}/>}>项目模型</Button>}
+          onClick={openModels} icon={<Icon name="tune" size={17}/>}>项目模型</Button>}
         {onChat && !settingsOpen && <Button className={'inspector-btn'+(railOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'}
           aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)} icon={<Icon name="sidebar" size={16}/>}>项目面板</Button>}
         {page==='board' && !boardRecent && !settingsOpen && <Button className="inspector-btn" variant="secondary" size="sm"
           aria-label="最近完成" data-testid="task-board-completed" onClick={()=>setBoardRecent(true)} icon={<Icon name="clock" size={16}/>}>最近完成</Button>}
       </header>
+      <EventReminder api={api} history={history} project={reminderProject} signal={snapshot.eventNotice}
+        visible={loaded && !!(snapshot.features?.eventSync || snapshot.features?.publicEventSync) && snapshot.windowVisible!==false && !settingsOpen && !notice &&
+          !sideOpen && !retryRequest && !discussion && !removingProject && !projectModelsModal && !experienceDialog &&
+          !snapshot.removedProjects?.includes(projectTeamKey(reminderProject))}
+        inbox={page==='board' && !boardRecent?visibleInbox:null}/>
       {notice && <div className={'notice '+notice.kind} role={notice.kind==='error'?'alert':'status'} data-testid="workbench-notice"><span>{notice.message}</span><button type="button" className="icon-btn" title="关闭提示" aria-label="关闭提示" data-testid="dismiss-notice" onClick={()=>setNotice(null)}><Icon name="close" size={14}/></button></div>}
       {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><Appearance appearance={snapshot.appearance || api?.initialAppearance} onChange={changeAppearance}/></div>}
       <div className="workbench-body" hidden={settingsOpen}>
@@ -1058,9 +1262,20 @@ function App() {
           {(historyError || historyView.missing) && <button type="button" className="subtle small-button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button>}
         </div>:onChat?<div className={'chat-workspace'+(emptyChat?' is-empty':'')}>
         {historyError && <div className="notice error" role="alert"><span>{historyError}</span><button type="button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button></div>}
+        {relayInfo && <div className="notice info project-relay-notice" role="status" data-testid="chat-relay-state">
+          <span><strong>{relayInfo[0]}</strong> · {relayInfo[1]}
+            {relayOwner && <span data-testid="chat-relay-owner"> 请在原交接项目「{relayOwner}」核对。</span>}
+          </span>
+          {api?.deviceControl && <button type="button" className="subtle small-button" data-testid="chat-relay-open"
+            onClick={()=>setProjectModelsModal({source:'toolbar',view:'devices',relayOwner})}>{relayOwner?'查看原项目':'设备协作'}</button>}
+        </div>}
         <RunStatusBar thread={thread} project={project} onInspect={inspect} onVerification={showVerification}/>
-        <Transcript thread={thread} visible={!settingsOpen} onInspect={inspect} onVisual={openVisual} onSource={openSource} onCapture={captureWorkflow} onArtifact={openArtifact} onRecheck={recheckDelivery} onRemediate={remediateDelivery} onVerification={showVerification} onFileDiff={showFileDiff} onParallel={showParallel} onRetry={retry} repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={draftRepair} onCopyRepair={copyRepairText} onReuseSupplement={reuseSupplement}
+        <Transcript relayReadOnly={relayReadOnly} thread={thread} visible={!settingsOpen} onInspect={inspect} onVisual={openVisual} onSource={openSource} onCapture={captureWorkflow} onArtifact={openArtifact} onRecheck={recheckDelivery} onRemediate={remediateDelivery} onVerification={showVerification} onFileDiff={showFileDiff} onParallel={showParallel} onRetry={retry} repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={draftRepair} onCopyRepair={copyRepairText} onReuseSupplement={reuseSupplement}
+          welcomeActions={emptyChat && !projectRemoved && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
+          onOrigin={openAsideOrigin} onDiscuss={api?.askAside?openDiscussion:undefined} canTrial={Boolean(api?.startParallel && !active)}
+          onExperience={projectRemoved?undefined:openExperience} experienceRevision={experienceRevision}
           onReviseSupplement={api?.reviseRunSupplement?reviseSupplement:undefined} onSendQueuedSupplement={api?.sendQueuedSupplement?sendQueuedSupplement:undefined}
+          onVerifyCriteria={api?.verifyCriteria?verifyCriteria:undefined}
           canTransfer={Boolean(api?.transferRunStep)} onGitDelivery={api?.gitDeliveryPreview?showGitDelivery:undefined}
           onCopyDelivery={api?.copyDelivery} onSaveDelivery={api?.saveDeliveryRecord?saveDelivery:undefined}
           onAcceptNamed={api?.acceptNamedDraft?acceptNamedDraft:undefined} pending={pending.size>0 || contextBusy || projectRemoved}/>
@@ -1068,23 +1283,24 @@ function App() {
           <span>此项目已从工作台删除。重新选择项目文件夹后可继续派活。</span><button type="button" className="subtle small-button" onClick={pickProject}>选择项目</button>
         </div>:<>
         {draft.pluginCommands?.length>0 && <div className="draft-command-refs" aria-label="草稿引用的插件">{draft.pluginCommands.map(ref=><button key={ref.pluginId+'/'+ref.commandId} type="button" title={'移除来源标记，保留草稿文字 · '+ref.name} onClick={()=>updateDraft(old=>({...old,pluginCommands:old.pluginCommands.filter(item=>item!==ref)}))}><Icon name="stack" size={13}/>{ref.name}<Icon name="close" size={12}/></button>)}</div>}
-        <Composer text={text} setText={changeText} roles={enabledRoles} project={project} activeRun={active} pending={pending.size>0 || contextBusy} onSend={send} onSupplement={api.addRunSupplement?sendSupplement:undefined} onCancel={cancelRun} onProject={pickProject} resetKey={draftKey} catalogs={catalogs} modelRole={modelRole} overrides={overrides} onModelRole={id=>updateDraft(old=>({...old,focus:id}))} onProfile={selectProfile}
-          onQueue={api?.sendQueuedSupplement?()=>sendSupplement('next'):undefined} onSteer={api?.steerRunSupplement?id=>sendSupplement('steer',id):undefined}
+        <Composer text={text} setText={changeText} roles={enabledRoles} project={project} activeRun={active} pending={pending.size>0 || contextBusy} onSend={send} onSupplement={api.addRunSupplement?sendSupplement:undefined} onCancel={()=>cancelRun()} onProject={pickProject} resetKey={draftKey} catalogs={catalogs} modelRole={modelRole} overrides={overrides} onModelRole={id=>updateDraft(old=>({...old,focus:id}))} onProfile={selectProfile}
+          onQueue={api?.sendQueuedSupplement?()=>sendSupplement('next'):undefined} onSteer={api?.steerRunSupplement?(id,attempt)=>sendSupplement('steer',id,attempt):undefined}
+          onAskAside={api?.askAside && active?()=>askAside(active.id,text,{fromComposer:true}):undefined}
           acceptance={draft.acceptance} onAcceptance={acceptance=>updateDraft(old=>({...old,acceptance}))}
           quickDevelopReview={Boolean(draft.quickDevelopReview && !draft.pluginCommands?.length)} onClearQuickDevelopReview={()=>updateDraft(old=>({...old,quickDevelopReview:false,developThenReview:false}))}
           hasPluginCommands={Boolean(draft.pluginCommands?.length)} preReviewConfigured={Boolean(projectTeam?.autoReviewTest && projectTeam?.autoReviewTiming==='before-review')}
           tools={snapshot.tools} mentionRoles={snapshot.roles} projectTeam={projectTeam} thread={thread} continuesNamedDraft={continuesNamedDraft}
+          onFiles={api?.selectProjectFiles?()=>act('pick-files',()=>api.selectProjectFiles({threadId:thread?.id,project})):null}
           parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
-        {emptyChat && <StarterActions onSample={useSample} onProject={pickProject} onPreview={()=>openVisual('')} disabled={pending.size>0 || contextBusy}/>}
         </>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={updateSearchFilters} onOpen={openSearchHit} lastOpened={lastSearchHit}
-        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
-        onOpenOverviewTask={openOverviewExecution} onOpenOriginalReview={openOriginalReview} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
+        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} goalRevision={snapshot.threads} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
+        nightPower={snapshot.nightPower} onOpenOverviewTask={openOverviewExecution} onOpenOriginalReview={openOriginalReview} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
-        :page==='workflows'?<Workflows workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
+        :page==='workflows'?<Workflows trial={snapshot.features?.longGoals===true} workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
         :page==='plugins'?<Plugins plugins={snapshot.plugins} packs={snapshot.packs || []} workflows={snapshot.workflows || []} tools={snapshot.tools} roles={snapshot.roles} project={project} api={api} focusPluginId={pageTarget} focusPackId={packTarget} onOpenWorkflow={id=>openSource('workflows',id)} onCompose={composePlugin} onAutomate={automatePlugin}/>
-        :page==='board'?<TaskBoard api={api} revision={snapshot.revision} threads={snapshot.threads} projectGroups={registeredProjectGroups} onOpen={openBoardRow}
-          previews={boardPreviews} onPreviewsChange={setBoardPreviews}
+        :page==='board'?<TaskBoard api={api} features={snapshot.features} revision={snapshot.revision} threads={snapshot.threads} projectGroups={registeredProjectGroups} onOpen={openBoardRow}
+          previews={boardPreviews} onPreviewsChange={setBoardPreviews} onInboxChange={setVisibleInbox}
           onOpenReceipt={(row,recordId)=>openExecution(row.threadId,row.runId,recordId)}
           onOpenConflictDiff={openConflictDiff}
           onSupplementReview={openSupplementReview}
@@ -1096,9 +1312,10 @@ function App() {
           recentSort={boardRecentSort} onRecentSortChange={changeBoardRecentSort}
           onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
         :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
+          onExperience={projectRemoved?undefined:openExperience}
           teamSources={Object.keys(snapshot.projectTeams || {}).filter(key=>key!==projectTeamKey(project) && !snapshot.removedProjects?.includes(key)).sort()}
           fetchTeamDraft={api?.projectTeamDraft}
-          onProjectTeam={api?.saveProjectTeam? team=>changeRole(()=>api.saveProjectTeam({project,team}),'项目团队已保存'):undefined}
+          onProjectTeam={api?.saveProjectTeam? (team,modelReview)=>changeRole(()=>api.saveProjectTeam({project,team,modelReview}),'项目团队已保存'):undefined}
           fetchVerification={api?.projectTeamVerification}
         onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}
         onCreate={role=>changeRole(()=>api.createRole(role),'职位已创建')}
@@ -1106,11 +1323,16 @@ function App() {
         :<Tools api={api} version={snapshot.version} userDataDir={snapshot.userDataDir} executablePath={snapshot.executablePath} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')} active={!settingsOpen}
           onCheck={choice=>act('connection:'+choice.provider,()=>api.checkConnection(choice))}
           onCancelCheck={id=>act('cancel-connection:'+id,()=>api.cancelConnection(id))}
-          onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>toolsAction('login',id)}/>}
+          onReading={setReading} onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>{
+            if(id==='codex') setReading(null);
+            return toolsAction('login',id);
+          }}/>}
       </div>
     </main>
     {showPanel && <><button type="button" className="inspector-shade" aria-label="收起详情面板" onClick={()=>setRailOpen(false)}/>
       <ProjectPanel key={thread?.id || project} project={project} thread={thread} runId={inspected.run} stepId={inspected.step} inspectRequest={inspected} roles={enabledRoles} visualFocus={visualFocus} onVisualSubmit={submitVisual} onVisualAccept={id=>decideVisual('visualAccept',id)} onVisualDiscard={id=>decideVisual('visualDiscard',id)} onRetry={retry} onClose={()=>setRailOpen(false)}
+        initialChoice={panelChoice && panelChoice.project===project && panelChoice.thread===thread?.id ? panelChoice : null}
+        onTabSelect={(tab,proposalId)=>setPanelChoice({project,thread:thread?.id,tab,proposalId})}
         onReview={api?.reviewDiff?submitDiffReview:undefined} onOpenVerification={openGitEvidence} overviewBack={overviewBackInPanel && overviewBack}
         environment={<EnvironmentPanel project={project} thread={thread} runId={inspected.run} stepId={inspected.step} plannedRole={plannedRole} plannedProfile={plannedProfile}
           tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
@@ -1119,6 +1341,12 @@ function App() {
       </ProjectPanel></>}
     {retryRequest && <RetryModelDialog request={retryRequest} tools={snapshot.tools} checks={snapshot.connectionChecks}
       catalogs={catalogs} onSubmit={submitRetryModel} onClose={()=>setRetryRequest(null)}/>}
+    {discussionRun && discussion.trial && <ParallelStart value={discussion.trial} discussion={discussionRun}
+      onChange={trial=>setDiscussion(current=>current && {...current,trial})} roles={enabledRoles} tools={snapshot.tools}
+      catalogs={catalogs} project={project} onStart={startParallel} onClose={()=>setDiscussion(null)}/>}
+    {discussionRun && !discussion.trial && <RoundQuestionDialog run={discussionRun} replan={discussion.replan}
+      onStop={()=>cancelRun(discussionRun.id)} onAsk={(question,afterStop)=>askAside(discussionRun.id,question,{afterStop})}
+      onClose={()=>setDiscussion(null)}/>}
     {removingProject && <PluginDialog title={'删除项目「'+removingProject.name+'」？'} testId="remove-project-dialog" busy={pending.has('remove-project')}
       onClose={()=>setRemovingProject(null)} actions={<>
         <button type="button" className="subtle" disabled={pending.has('remove-project')} onClick={()=>setRemovingProject(null)} data-testid="cancel-project-remove">取消</button>
@@ -1132,14 +1360,20 @@ function App() {
       if(!projectModelsModal) return null;
       const fromSidebar=projectModelsModal.source==='sidebar';
       if(!fromSidebar && (!onChat || settingsOpen)) return null;
-      const modalProject=fromSidebar?projectModelsModal.project:project;
+      const modalProject=fromSidebar?projectModelsModal.project:projectModelsModal.relayOwner || project;
       const modalKey=fromSidebar?projectModelsModal.key:projectTeamKey(modalProject);
       const modalRemoved=snapshot.removedProjects?.includes(modalKey)===true;
       const modalTeam=snapshot.projectTeams?.[modalKey];
       const modalOverrides=fromSidebar?(onChat && !settingsOpen && modalKey===projectTeamKey(project)?overrides:{}):overrides;
       const modalCatalogs=fromSidebar?sidebarModelCatalogs:catalogs;
+      if(projectModelsModal.view==='devices' && modalProject && !modalRemoved)
+        return <DeviceControl key={modalKey} api={api} project={modalProject}
+          runId={modalKey===projectTeamKey(project)?thread?.runs?.at(-1)?.id:undefined}
+          projectHandoff={snapshot.features?.projectHandoff===true && !snapshot.features?.handoff}
+          onClose={closeProjectModelsModal}/>;
       if(projectModelsModal.view==='models') {
         return <ProjectModelsDialog key={modalRemoved?'removed':modalKey}
+          projectHandoff={snapshot.features?.projectHandoff===true && !snapshot.features?.handoff}
           project={modalProject} projectRemoved={modalRemoved} roles={snapshot.roles} team={modalTeam} catalogs={modalCatalogs} overrides={modalOverrides}
           onOpenTeam={api?.saveProjectTeam && modalProject && !modalRemoved?()=>setProjectModelsModal(old=>old?{...old,view:'team'}:null):undefined}
           onPickProject={!fromSidebar && (!modalProject || modalRemoved)?()=>{setProjectModelsModal(null);pickProject();}:undefined}
@@ -1147,15 +1381,18 @@ function App() {
       }
       if(projectModelsModal.view==='team' && modalProject && !modalRemoved) {
         return <ProjectTeam key={modalProject} project={modalProject}
+          onExperience={openExperience}
           roles={snapshot.roles} team={modalTeam} catalogs={modalCatalogs}
           teamSources={Object.keys(snapshot.projectTeams || {}).filter(key=>key!==modalKey && !snapshot.removedProjects?.includes(key)).sort()}
           fetchTeamDraft={api?.projectTeamDraft}
-          onSave={team=>changeRole(()=>api.saveProjectTeam({project:modalProject,team}),'项目团队已保存')}
+          onSave={(team,modelReview)=>changeRole(()=>api.saveProjectTeam({project:modalProject,team,modelReview}),'项目团队已保存')}
           fetchVerification={api?.projectTeamVerification}
           onClose={closeProjectModelsModal}/>;
       }
       return null;
     })()}
+    {experienceDialog && <ProjectExperience {...experienceDialog} api={api} onClose={closeExperience}
+      onSource={({threadId,runId})=>{closeExperience();openExecution(threadId,runId);}}/>}
     {workflowPreview && <WorkflowCapture preview={workflowPreview} onPreview={api.previewWorkflow} onClose={()=>setWorkflowPreview(null)} onSave={saveWorkflow}/>}
   </div></ProviderDirectoryContext.Provider></HistoryHitContext.Provider>;
 }

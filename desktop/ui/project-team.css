@@ -12,6 +12,49 @@
 .team-role-head button { margin-left: auto; }
 .team-role-model { margin-top: 8px; display: grid; grid-template-columns: repeat(auto-fit, minmax(134px, 1fr)); gap: 8px; align-items: start; }
 .team-role-model .field { margin: 0; }
+.model-group { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.model-group-head, .model-group-order, .model-group-policy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.model-group-head label, .model-group-policy > div label { display: flex; align-items: center; gap: 6px; min-height: 26px; cursor: pointer; }
+.model-group input { margin: 3px; }
+.model-group-head span, .model-group-guide { color: var(--text-muted); }
+.model-group-head button, .model-group-order button {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 7px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+.model-group-head button { margin-left: auto; gap: 4px; }
+.model-group-head button:hover:not(:disabled), .model-group-order button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.model-group-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; margin-top: 6px; padding: 10px 1px 3px; border-top: 1px solid var(--border-subtle); }
+.model-group-row { padding: 6px 10px 10px; background: var(--sidebar); border-radius: 7px; }
+.model-group-order { gap: 4px; }
+.model-group-order strong { margin-right: auto; font-weight: 600; }
+.model-group-order button:last-child { color: var(--danger); }
+.model-group-row .team-role-model { grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); margin-top: 3px; }
+.model-group-row .field select { min-width: 0; height: 34px; padding: 4px 7px; }
+.model-group-warning { color: var(--warning); margin-top: 6px; }
+.model-group-add { justify-self: start; }
+.model-group-policy { justify-content: space-between; gap: 6px 16px; }
+.model-group-policy .field { min-width: 96px; }
+.model-group-guide { line-height: 1.6; }
+.model-strategy-fields { display: grid; align-items: end; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); gap: 8px; }
+.model-strategy-fields .field, .model-strategy-fields .field input { margin: 0; }
+.model-strategy-fields input, .model-strategy-fields select { min-width: 0; height: 34px; padding: 4px 7px; }
+.model-strategy-preview { display: grid; gap: 8px; margin-top: 4px; }
+.model-strategy-preview button { justify-self: start; }
+.model-strategy-preview ul, .model-recommendation ul { margin: 5px 0; padding-inline-start: 18px; }
+.model-recommendation { overflow-wrap: anywhere; line-height: 1.6; font-size: 12px; }
+.model-recommendation p { margin: 4px 0; }
+.model-recommendation li { margin: 5px 0; }
+.model-recommendation li div { color: var(--text-secondary); }
+.model-recommendation summary { cursor: pointer; color: var(--text-muted); }
+.model-group .inline-error { margin-bottom: 0; }
 .team-test { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 .team-test .field { margin-bottom: 6px; }
 .team-test p, .team-test code { font-size: 12px; overflow-wrap: anywhere; }

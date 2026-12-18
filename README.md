@@ -22,3 +22,4 @@ npm start
 - [Windows 使用与开发说明](desktop/README.md)
 - [版本记录](desktop/CHANGELOG.md)
 - [CLI 适配器说明](desktop/CLI-ADAPTERS.md)
+- [发布前核对与回退](desktop/RELEASE-CHECKLIST.md)

@@ -86,7 +86,7 @@ export class WorkspaceHistory {
       }
       changed=true;
     }
-    if(changed)this.publish({workspace,searchRevision});
+    if(changed)this.publish({workspace,searchRevision,...(event.boardNotice?{boardNotice:event.boardNotice}:{})});
     const {id,thread}=this.value;
     const project=thread?.project || workspace.threads.find(item=>item.id===id)?.project;
     const refreshPermission=permissionsChanged || sameProject(event.refreshProject,project);

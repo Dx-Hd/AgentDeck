@@ -1,4 +1,5 @@
 'use strict';
+const {mergeModelLimits}=require('./model-limits.cjs');
 
 const LOCAL_MODEL_WRITE = Symbol('localModelWrite');
 
@@ -6,17 +7,37 @@ function nonEmptyString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-// ACP select options may be flat or nested in named groups.
+const normalized=value=>nonEmptyString(value).normalize('NFKC').toLowerCase();
+
+function uniqueOptions(rows) {
+  const visible=new Map(),limits=new Map();
+  for(const row of rows) {
+    const key=normalized(row.id);
+    if(!key) continue;
+    visible.set(row.id,row);
+    limits.set(key,mergeModelLimits(limits.get(key),row));
+  }
+  return [...visible.values()].map(row=>({...row,...limits.get(normalized(row.id))}));
+}
+
+// Nested ACP groups and duplicate options cannot remove an inherited limit.
 function choices(option) {
-  const seen = new Map();
-  function walk(items) {
-    for (const item of items || []) {
-      if (Array.isArray(item.options)) walk(item.options);
-      else if (typeof item.value === 'string' && item.value) seen.set(item.value, { id: item.value, label: item.name || item.value });
+  const rows=[];
+  function walk(items,parent) {
+    for(const item of items || []) {
+      const limits=mergeModelLimits(parent,item,item?.hidden?{available:false}:null);
+      if(Array.isArray(item?.options)) walk(item.options,limits);
+      else if(typeof item?.value==='string' && item.value) rows.push({id:item.value,label:item.name || item.value,...limits});
     }
   }
-  walk(option?.options);
-  return [...seen.values()];
+  walk(option?.options,option);
+  return uniqueOptions(rows);
+}
+
+function legacyChoices(session) {
+  return uniqueOptions((session.models?.availableModels || []).map(option=>({
+    id:option.modelId,label:option.name || option.modelId,...mergeModelLimits(option,option.hidden?{available:false}:null),
+  })));
 }
 
 function config(session, category) {
@@ -27,9 +48,47 @@ function config(session, category) {
 
 function stateOf(session) {
   const modelConfig = config(session, 'model'), effortConfig = config(session, 'effort');
-  const available = modelConfig ? choices(modelConfig) : (session.models?.availableModels || []).map(option => ({ id: option.modelId, label: option.name || option.modelId }));
+  const available = modelConfig ? choices(modelConfig) : legacyChoices(session);
   return { available, model: modelConfig?.currentValue || session.models?.currentModelId || '',
     effort: effortConfig?.currentValue || '', efforts: choices(effortConfig).map(option => option.id) };
+}
+
+function restrictions(session,model) {
+  const catalog=config(session,'model');
+  const legacy=legacyChoices(session);
+  const key=normalized(model);
+  const selected=[...choices(catalog),...legacy].filter(row=>normalized(row.id)===key);
+  const limits=mergeModelLimits(session,session.models,catalog,...selected);
+  const current=normalized(catalog?.currentValue || session.models?.currentModelId);
+  const effortConfig=current && current!==key?undefined:config(session,'effort');
+  const efforts=choices(effortConfig);
+  const names=new Set(efforts.map(item=>item.id));
+  if(effortConfig?.currentValue) names.add(effortConfig.currentValue);
+  const forEffort=effort=>{
+    const possible=effort?efforts.filter(item=>normalized(item.id)===normalized(effort)):efforts;
+    const variants=legacy.filter(item=>normalized(item.id)===normalized(model+'-'+effort));
+    return mergeModelLimits(effortConfig,...possible,...variants);
+  };
+  return {limits,names,forEffort};
+}
+
+function selectedLimits(session,model,effort) {
+  const {limits,forEffort}=restrictions(session,model);
+  return mergeModelLimits(limits,forEffort(effort));
+}
+
+function catalogEntry(option,initial,current,state) {
+  const first=restrictions(initial,option.id),latest=restrictions(current,option.id);
+  const levels=new Set([...latest.names,...first.names]);
+  const entries=[];
+  for(const name of levels) {
+    const limits=mergeModelLimits(first.forEffort(name),latest.forEffort(name));
+    if(Object.keys(limits).length) entries.push([name,limits]);
+  }
+  return {...option,...mergeModelLimits(first.limits,latest.limits,
+      !levels.size && first.forEffort(''),!levels.size && latest.forEffort('')),
+    efforts:state.efforts,...(state.effort?{defaultEffort:state.effort}:{}),
+    ...(entries.length?{effortLimits:Object.fromEntries(entries)}:{})};
 }
 
 function confirmedStateOf(session) {
@@ -137,7 +196,7 @@ async function changeOption(rpc, session, control, value, onConfigResponse, cont
       catalogCount: context.availableModels?.length || 0,
     });
   }
-  const updated = { ...session, configOptions: changed.configOptions };
+  const updated = { ...session, ...mergeModelLimits(session,changed), configOptions: changed.configOptions };
   confirmConfig?.(updated);
   return updated;
 }
@@ -172,8 +231,8 @@ async function selectModel(rpc, session, requestedModel, requestedEffort, onConf
   if (confirmedModel !== target) {
     if (modelConfig) session = await changeOption(rpc, session, modelConfig, target, onConfigResponse, { kind: 'model', availableModels: start.available });
     else {
-      await rpc.request('session/set_model', { sessionId: session.sessionId, modelId: target });
-      session = { ...session, models: { ...session.models, currentModelId: target }, [LOCAL_MODEL_WRITE]: true };
+      const changed=await rpc.request('session/set_model', { sessionId: session.sessionId, modelId: target });
+      session = { ...session,...mergeModelLimits(session,changed), models: { ...session.models, currentModelId: target }, [LOCAL_MODEL_WRITE]: true };
     }
   }
   if (effort) {
@@ -199,24 +258,35 @@ async function selectModel(rpc, session, requestedModel, requestedEffort, onConf
   return session;
 }
 
-async function catalogue(rpc, session) {
+async function catalogue(rpc, session,observer) {
   const initial = stateOf(session);
   if (!initial.available.length) throw new Error('Antigravity 当前账户未返回可选模型。');
   const models = [];
   // Every selection is made in this short-lived discovery session. The CLI can
   // return different thinking levels (or no control at all) for each model.
   let current = session;
-  if (!config(session, 'model')) return { provider: 'antigravity', defaultModel: initial.model, defaultEffort: '', models: initial.available.map(option => ({ ...option, efforts: [] })) };
+  const limits=mergeModelLimits(session,session.models);
+  if (!config(session, 'model')) return {provider:'antigravity',defaultModel:initial.model,defaultEffort:'',...limits,
+    models:initial.available.map(option=>catalogEntry(option,session,session,{efforts:[]}))};
+  const observe=observer && (()=>{
+    const accept=observer.nextResponseToken();
+    return updated=>accept(updated.configOptions);
+  });
   try {
     for (const option of initial.available) {
-      current = await selectModel(rpc, current, option.id, '');
+      const before=observer?.latestSeq;
+      current = await selectModel(rpc, current, option.id, '',observe);
+      // Older transports need not report the wire position of a response.
+      // Never apply a pre-selection notification over a newer positive reply.
+      if(observer && observer.latestSeq!==before) current=observer.applyToSession(current);
       const actual = stateOf(current);
-      models.push({ ...option, efforts: actual.efforts, ...(actual.effort ? { defaultEffort: actual.effort } : {}) });
+      if(actual.model!==option.id) throw new Error('Antigravity 在读取目录时切换了模型，请重新核对。');
+      models.push(catalogEntry(option,session,current,actual));
     }
   } finally {
     if (initial.model) await selectModel(rpc, current, initial.model, initial.effort);
   }
-  return { provider: 'antigravity', defaultModel: initial.model, defaultEffort: initial.effort, models };
+  return { provider: 'antigravity', defaultModel: initial.model, defaultEffort: initial.effort, models,...limits };
 }
 
-module.exports = { catalogue, selectModel, stateOf, confirmedStateOf };
+module.exports = { catalogue, selectModel, stateOf, confirmedStateOf,selectedLimits };

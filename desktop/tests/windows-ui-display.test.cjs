@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
+  assertTestDisplay,
   parseDisplayConfig,
   resolveTargetDisplay,
   resolveInactiveDisplayId,
@@ -83,6 +84,86 @@ test('buildDisplayTestEnv injects preload without clobbering NODE_OPTIONS and ha
     AGENTDECK_UI_TEST_NATIVE_FOCUS: '1',
   }, spaced);
   assert.equal(nativeFocus.NODE_OPTIONS, undefined);
+});
+
+test('primary screen mode requires an explicit matching ID without fallback or native focus', async () => {
+  const { buildDisplayTestEnv, resolveParallelGroupCount } = await import('../scripts/test-windows-ui.mjs');
+  const env = { AGENTDECK_UI_TEST_PRIMARY: '1', AGENTDECK_UI_TEST_DISPLAY_ID: '7' };
+  const primary = { id: 7, bounds: { x: 0, y: 0, width: 1200, height: 900 } };
+  const right = { id: 8, bounds: { ...primary.bounds, x: 1200 } };
+  const layout = { primary, displays: [primary, right] };
+  assert.throws(() => buildDisplayTestEnv({ AGENTDECK_UI_TEST_PRIMARY: '1' }), /指定显示器编号/);
+  assert.throws(() => buildDisplayTestEnv({ ...env, AGENTDECK_UI_TEST_NATIVE_FOCUS: '1' }), /原生焦点/);
+  const active = buildDisplayTestEnv(env);
+  assert.equal(active.AGENTDECK_UI_TEST_PRESERVE_FOCUS, '1');
+  assert.equal(resolveParallelGroupCount(active, 'win32'), 1);
+  assert.equal(resolveInactiveDisplayId(layout, 7, true), 7);
+  for (const id of [null, 8, 9]) {
+    assert.throws(() => resolveInactiveDisplayId(layout, id, true), /主屏/);
+  }
+});
+
+test('smoke checks distinguish strict primary coordinates from both right-screen policies', () => {
+  const old = { ...process.env };
+  const primary = { id: 7, bounds: { x: 0, y: 0, width: 1920 } };
+  const right = { id: 8, bounds: { x: 1600, y: 0 } };
+  try {
+    process.env.AGENTDECK_UI_TEST_PRIMARY = '1';
+    process.env.AGENTDECK_UI_TEST_DISPLAY_ID = '7';
+    delete process.env.AGENTDECK_UI_TEST_NATIVE_FOCUS;
+    assertTestDisplay(primary, primary, { fullRight: true });
+    assert.throws(() => assertTestDisplay(right, primary), /主屏/);
+    assert.throws(() => assertTestDisplay({ id: 7, bounds: { x: 0, y: 1 } }, primary), /主屏/);
+    process.env.AGENTDECK_UI_TEST_DISPLAY_ID = '9';
+    assert.throws(() => assertTestDisplay(primary, primary), /主屏/);
+    delete process.env.AGENTDECK_UI_TEST_PRIMARY;
+    assert.throws(() => assertTestDisplay(primary, primary), /右侧/);
+    assertTestDisplay(right, primary);
+    assert.throws(() => assertTestDisplay(right, primary, { fullRight: true }), /右侧/);
+    right.bounds.x = 1920;
+    assertTestDisplay(right, primary, { fullRight: true });
+  } finally {
+    for (const key of ['AGENTDECK_UI_TEST_PRIMARY', 'AGENTDECK_UI_TEST_DISPLAY_ID', 'AGENTDECK_UI_TEST_NATIVE_FOCUS']) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  }
+});
+
+test('changing the primary while a hidden window waits fails even before show', async () => {
+  const app = fakeApp(), failures = [], screen = fakeApp();
+  const bounds = { x: 0, y: 0, width: 1920, height: 1080 };
+  const target = { id: 7, bounds, workArea: bounds };
+  screen.getAllDisplays = () => [target];
+  screen.getPrimaryDisplay = () => target;
+  installElectronDisplayHook({
+    electron: { app, screen }, onFatal: error => failures.push(error),
+    env: { AGENTDECK_UI_TEST_PRIMARY: '1', AGENTDECK_UI_TEST_DISPLAY_ID: '7' },
+  });
+  await app.whenReady();
+  const win = fakeWindow();
+  app.emit('browser-window-created', {}, win);
+  win.show();
+  assert.deepEqual(win.calls.at(-1), ['showInactive']);
+  assert.deepEqual(failures, []);
+  screen.getPrimaryDisplay = () => ({ ...target, id: 8 });
+  screen.emit('display-metrics-changed');
+  assert.match(failures[0].message, /主屏/);
+});
+
+test('inactive secondary display must not become the primary before launch or while waiting', async () => {
+  const app=fakeApp(), screen=fakeApp(), failures=[];
+  const primary={id:1,bounds:{x:0,width:1920}}, right={id:2,bounds:{x:1920,width:1920}};
+  screen.getAllDisplays=()=>[primary,right];
+  screen.getPrimaryDisplay=()=>primary;
+  assert.throws(()=>resolveInactiveDisplayId({primary,displays:screen.getAllDisplays()},1),/主屏/);
+  installElectronDisplayHook({electron:{app,screen},onFatal:error=>failures.push(error),
+    env:{AGENTDECK_UI_TEST_DISPLAY_ID:'2',AGENTDECK_UI_TEST_PRESERVE_FOCUS:'1'}});
+  await app.whenReady();
+  assert.deepEqual(failures,[]);
+  screen.getPrimaryDisplay=()=>right;
+  screen.emit('display-metrics-changed');
+  assert.match(failures[0].message,/主屏/);
 });
 
 test('selects the specified display workArea, clamps oversized windows, and preserves center()', () => {
@@ -181,6 +262,9 @@ test('replaces an unavailable display in inactive mode only when one display is 
   const displays = [primary, left, right];
   assert.equal(resolveInactiveDisplayId({ primary, displays }, 2), 2);
   assert.equal(resolveInactiveDisplayId({ primary, displays }, 9), 3);
+  assert.equal(resolveInactiveDisplayId({ primary, displays }, null), 3);
+  assert.throws(() => resolveInactiveDisplayId({ primary, displays: [primary, left] }, null), /未指定测试显示器.*唯一的右侧副屏/);
+  assert.throws(() => resolveInactiveDisplayId({ primary, displays: [...displays, fartherRight] }, null), /未指定测试显示器.*唯一的右侧副屏/);
   assert.throws(() => resolveInactiveDisplayId({ primary, displays: [primary, left] }, 9), /唯一的右侧副屏/);
   assert.throws(() => resolveInactiveDisplayId({ primary, displays: [...displays, fartherRight] }, 9), /唯一的右侧副屏/);
 });

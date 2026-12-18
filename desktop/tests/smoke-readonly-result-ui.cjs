@@ -33,6 +33,7 @@ const storeModule=require(path.join(bundle,'desktop/core/store.cjs'));
 const {projectTeamKey}=require(path.join(bundle,'desktop/core/project-team.cjs'));
 const {Store}=storeModule;
 const store=new Store(path.join(profile,'workspace.sqlite'));
+const offlineTools={codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')};
 const now=Date.now(),threadId='readonly-ui-chat';
 const singleDelivery='已完成只读分析。\n\n单岗正文第二段。';
 const summaryDelivery='多职位只读汇总结果。\n\n汇总正文第二段。';
@@ -75,6 +76,7 @@ const previousReceipts=[
 for(const directory of Object.values(recoveryDirectories)) fs.mkdirSync(directory);
 try {
   store.set('project',project);
+  store.set('tools',offlineTools);
   store.set('selectedProjectsV1',[project,otherProject,conflictCrossProject,disabledDeveloperProject]);
   store.set('removedProjectsV1',[projectTeamKey(removedProject)]);
   store.save({
@@ -780,6 +782,22 @@ dialog.showErrorBox=(title,message)=> {
   console.error(title+'：'+message);
   app.exit(1);
 };
+// The retry dialog requests a catalogue on mount, even if it closes before
+// the response. Keep the project fallback selectable without probing a CLI.
+const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
+const createProviders=providers.createProviders;
+providers.createProviders=(store,options)=>({
+  ...createProviders(store,{...options,probeBuiltins:async()=>Object.entries(offlineTools).map(
+    ([id,path])=>({id,path,available:true}))}),
+  findBinary:id=>offlineTools[id],
+  resolveModelBinary:async id=>({path:offlineTools[id]}),
+  readCodexRateLimits:async()=>({status:'unknown'}),
+  async listModels({provider}) {
+    assert.ok(Object.hasOwn(offlineTools,provider));
+    const id=provider==='codex'?'gpt-5.4':'gemini-4-neon';
+    return {provider,defaultModel:id,models:[{id,efforts:['low','medium','high']}]};
+  },
+});
 require(path.join(bundle,'desktop/main.cjs'));
 
 async function wait(label,read) {

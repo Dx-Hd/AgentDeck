@@ -6,6 +6,7 @@ const {pathToFileURL}=require('node:url');
 const {randomUUID}=require('node:crypto');
 const {normalizeAcceptance}=require('./delivery-check.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {restrictedGoal}=require('./experience-context.cjs');
 const {within}=require('./workspace.cjs');
 
 const storageKey='workflowsV1';
@@ -16,6 +17,7 @@ const parameters=[
 ];
 const executableKinds=new Set(['work','review','continue','summary']);
 const links=['parentStepId','resumeFromStepId','returnFromStepId','originStepId'];
+const rewriteGoal='【原分工涉及来源经验，请重新填写本步骤目标】';
 const slotsPattern=/\{\{\{(project|date|filename)\}\}\}|\{\{(project|date|filename)\}\}/g;
 const plain=value=>value!==null && typeof value==='object' && !Array.isArray(value);
 const copy=value=>structuredClone(value);
@@ -67,15 +69,57 @@ function sourceText(thread,run,parameterize) {
       text=text.replace(leaf,'{{filename}}');
     }
     if(parameterize.date!==false) text=text.replace(/(?<!\d)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)/g,'{{date}}');
-    return portable(text);
+    return text;
   };
 }
 
-function sourceSteps(run,transform) {
+function selectedSteps(run) {
   const originals=run.steps.filter(step=>!step.deliveryRemediation && !step.repairOfStepId);
   let selected=originals.filter(step=>executableKinds.has(step.kind));
   if(!selected.length) selected=originals.filter(step=>step.kind==='plan').slice(0,1);
   if(!selected.length) throw new Error('原任务没有可保存的已完成步骤。');
+  return selected;
+}
+
+// A portable workflow has no entitlement to the generator's original
+// experience. Never store a masked instruction as an executable goal.
+function restrictedSteps(store,recipe,archives=new Map()) {
+  if(!recipe.source || recipe.packId) return [];
+  const {threadId,runId}=recipe.source;
+  if(!archives.has(threadId)) archives.set(threadId,
+    store.threads.cold?.has(threadId)?store.readArchivedThread(threadId):store.threads.get(threadId));
+  const thread=archives.get(threadId);
+  const run=thread?.runs.find(item=>item.id===runId);
+  if(!run) return [];
+  const selected=selectedSteps(run);
+  const transforms=[],blocked=[];
+  for(const [i,step] of selected.entries()) {
+    if(!restrictedGoal(store.projectExperience,thread,run,step)) continue;
+    const goal=recipe.steps[i]?.goal;
+    if(!transforms.length) {
+      for(const date of [false,true]) for(const filename of [false,true])
+        transforms.push(sourceText(thread,run,{date,filename}));
+    }
+    // Old captures can have date and filename parameters independently
+    // enabled. Reject unchanged generated text, including a stale preview.
+    if(!goal || goal.includes(rewriteGoal) || goal===step.goal || restrictedGoal(store.projectExperience,thread,run,step,[],goal) ||
+       transforms.some(transform=>transform(step.goal,true)===goal))
+      blocked.push(i);
+  }
+  return blocked;
+}
+
+function sourceWarning(blocked) {
+  return '第 '+blocked.map(i=>i+1).join('、')+' 步涉及来源经验。请打开来源对话，选择「保存为流程」，重新填写这些步骤的目标。';
+}
+
+function checkSourceGoals(store,recipe) {
+  const blocked=restrictedSteps(store,recipe);
+  if(blocked.length) throw new Error(sourceWarning(blocked));
+}
+
+function sourceSteps(run,transform,restricted) {
+  const selected=selectedSteps(run);
   const nodes=new Map(run.steps.map(step=>[step.id,step]));
   const slots=new Map(selected.map((step,i)=>[step.id,'step-'+(i+1)]));
   function ancestors(id,trail) {
@@ -89,7 +133,7 @@ function sourceSteps(run,transform) {
     const kind=step.kind==='plan'?'work':step.kind;
     const deps=(step.dependsOn || []).flatMap(id=>ancestors(id,new Set()));
     const def={id:slots.get(step.id),roleId:step.roleId,roleName:step.roleName,kind,access:step.access==='write' && !run.reviewOnly && ['work','continue'].includes(kind)?'write':'read',
-      goal:field(transform(step.kind==='plan'?run.prompt:step.goal,step.goal!==run.prompt),'步骤任务',24000),dependsOn:[...new Set(deps)]};
+      goal:restricted.has(step)?rewriteGoal:field(transform(step.kind==='plan'?run.prompt:step.goal,step.goal!==run.prompt),'步骤任务',24000),dependsOn:[...new Set(deps)]};
     if(['delegation','review','return'].includes(step.relation)) def.relation=step.relation;
     for(const key of links) {
       if(!step[key]) continue;
@@ -214,11 +258,37 @@ function checkFileLocation(root,relative) {
 }
 
 class Workflows {
-  constructor({store,onChange=()=>{}}) {this.store=store;this.onChange=onChange;}
+  constructor({store,onChange=()=>{}}) {this.store=store;this.onChange=onChange;this.sourceChecks=new WeakMap();}
   local() {return copy(this.store.settings.get(storageKey) || []);}
+  checkedLocal(id) {
+    const recipe=this.store.settings.get(storageKey)?.find(item=>item.id===id);
+    if(!recipe) return;
+    checkSourceGoals(this.store,recipe);
+    return copy(recipe);
+  }
   snapshot() {
     const bundled=(this.packs?.content('workflows') || []).map(flow=>({...flow,parameters:collectParameters(flow)}));
-    return [...this.local(),...bundled];
+    // The hot UI path caches only blocked indexes per saved object and
+    // source revision. Never keep an archive body or use this cache to run.
+    const archives=new Map();
+    const local=(this.store.settings.get(storageKey) || []).map(recipe=>{
+      if(!recipe.source) return recipe;
+      const revision=this.store.journal?.known.get(recipe.source.threadId);
+      let view=this.sourceChecks.get(recipe);
+      if(!view || view.revision!==revision) {
+        try {
+          const blocked=restrictedSteps(this.store,recipe,archives);
+          view={revision,blocked,warning:blocked.length?sourceWarning(blocked):''};
+          this.sourceChecks.set(recipe,view);
+        } catch {
+          view={blocked:recipe.steps.map((_,i)=>i),warning:'暂时无法核对流程来源。请重开工作台后核对来源对话。'};
+        }
+      }
+      if(!view.warning) return recipe;
+      return {...recipe,block:view.warning,packIssues:[view.warning],
+        steps:recipe.steps.map((step,i)=>view.blocked.includes(i)?{...step,goal:rewriteGoal}:step)};
+    });
+    return [...copy(local),...bundled];
   }
   preview({threadId,runId,parameterize={}}={}) {
     const thread=this.store.threads.get(threadId);
@@ -230,9 +300,13 @@ class Workflows {
       throw new Error('请选择已成功完成并通过验收的对话或自动化任务。');
     }
     if(!plain(parameterize) || Object.entries(parameterize).some(([key,val])=>!['filename','date'].includes(key) || typeof val!=='boolean')) throw new Error('工作流的参数提取设置无效。');
+    const restricted=new Set(selectedSteps(run).filter(step=>restrictedGoal(this.store.projectExperience,thread,run,step)));
     const draft=options=>{
-      const transform=sourceText(thread,run,options);
-      const text=field(transform(run.prompt),'原始请求',24000),steps=sourceSteps(run,transform);
+      // Only retained fields enter the recipe. Omitted source assignments
+      // may contain local paths that should never be shown or copied.
+      const normalize=sourceText(thread,run,options);
+      const transform=(value,generated)=>portable(normalize(value,generated));
+      const text=field(transform(run.prompt),'原始请求',24000),steps=sourceSteps(run,transform,restricted);
       const acceptance=spec?templateAcceptance({...spec,path:transform(spec.path),contains:transform(spec.contains || ''),
         ...(spec.replyContains?{replyContains:transform(spec.replyContains)}:{})}):null;
       return {text,steps,acceptance};
@@ -258,6 +332,7 @@ class Workflows {
         return {...step,goal:portable(field(edit.goal ?? step.goal,'步骤任务',24000))};
       });
     }
+    checkSourceGoals(this.store,recipe);
     if(Object.hasOwn(input,'acceptance')) recipe.acceptance=templateAcceptance(input.acceptance);
     recipe.parameters=collectParameters(recipe);
     const saved={...recipe,id:randomUUID(),createdAt:Date.now()};
@@ -265,7 +340,7 @@ class Workflows {
     return copy(saved);
   }
   resolve({id,values={}}={},{project,at}={}) {
-    const recipe=this.snapshot().find(item=>item.id===id);
+    const recipe=this.checkedLocal(id) || this.packs?.content('workflows').find(item=>item.id===id);
     if(!recipe) throw new Error('工作流不存在，可能已被删除。');
     if(recipe.packId) this.packs.assertUsable(recipe.packId);
     const root=projectDirectory(project);

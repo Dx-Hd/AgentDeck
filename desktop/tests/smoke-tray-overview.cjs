@@ -5,13 +5,20 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
+const earlyFault=app.commandLine.hasSwitch('agentdeck-check-engine-begin-error');
+const closeFault=earlyFault || app.commandLine.hasSwitch('agentdeck-check-store-close-error');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^ad-tray-[a-f\d]{32}$/.test(path.basename(root)) ||
-  path.basename(profile)!=='profile' || fs.existsSync(path.join(profile,'workspace.sqlite'))) {
-  console.error('托盘回归需要全新的隔离配置目录。');app.exit(1);return;
+  path.basename(profile)!=='profile' || profile!==process.env.AGENTDECK_DATA_DIR ||
+  fs.existsSync(path.join(profile,'workspace.sqlite'))!==closeFault) {
+  console.error('托盘回归需要本轮指定的隔离配置目录。');app.exit(1);return;
 }
 
 const bundle=process.env.AGENTDECK_SMOKE_APP;
 const project=path.join(root,'project');
+if(closeFault) {
+  require('./fixtures/tray-close-error-ui.cjs')({profile,project,bundle,earlyFault});
+  return;
+}
 for(const dir of [profile,project]) fs.mkdirSync(dir,{recursive:true});
 const {Store}=require(path.join(bundle,'desktop/core/store.cjs'));
 const store=new Store(path.join(profile,'workspace.sqlite'));

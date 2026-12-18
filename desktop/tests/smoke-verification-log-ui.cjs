@@ -1,5 +1,10 @@
 'use strict';
 
+const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
+const primaryMode=process.env.AGENTDECK_UI_TEST_PRIMARY==='1';
+const displayLabel=primaryMode?'主屏':'右侧副屏';
+const screenLabel=primaryMode?'主屏':'副屏';
+
 const {app,BrowserWindow,clipboard,ipcMain,screen}=require('electron');
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
@@ -393,7 +398,7 @@ async function verify() {
     assert.equal(win.isVisible(),true,'专项期间窗口应保持可见');
     const display=screen.getDisplayMatching(win.getBounds());
     assert.equal(display.id,Number(process.env.AGENTDECK_UI_TEST_DISPLAY_ID));
-    assert.ok(display.bounds.x>screen.getPrimaryDisplay().bounds.x,'专项窗口应位于右侧副屏');
+    assertTestDisplay(display,screen.getPrimaryDisplay(),{fullRight:false});
     assert.equal(win.isFocused(),false,'专项期间窗口应保持未激活');
     return display.id;
   }
@@ -967,8 +972,8 @@ async function verify() {
   try {
     if(preserveFocusHidden) {
       win.showInactive();
-      await wait('专项窗口在副屏显示',()=>win.isVisible());
-      displayEvidence='右侧副屏 '+assertInactiveDisplay()+' 可见且未激活，专项结束恢复隐藏';
+      await wait('专项窗口在'+screenLabel+'显示',()=>win.isVisible());
+      displayEvidence=displayLabel+' '+assertInactiveDisplay()+' 可见且未激活，专项结束恢复隐藏';
     }
     for(const [id,expected] of [
       ['review-cancelled',[
@@ -1096,7 +1101,7 @@ async function verify() {
       let displayId;
       try {
         win.showInactive();
-        await wait('失败摘要专项窗口在副屏显示',()=>win.isVisible());
+        await wait('失败摘要专项窗口在'+screenLabel+'显示',()=>win.isVisible());
         displayId=assertInactiveDisplay();
         const readBack=await withWindowsClipboard(text,async()=>{
           assertInactiveDisplay();
@@ -1110,7 +1115,7 @@ async function verify() {
         win.hide();
         await wait('失败摘要专项结束后恢复隐藏',()=>!win.isVisible());
       }
-      console.log('PASS · 浏览器失败摘要 '+id+'：右侧副屏 '+displayId+' 可见且未激活，验证详情点击复制，Windows 系统剪贴板全文匹配，专项结束恢复隐藏。');
+      console.log('PASS · 浏览器失败摘要 '+id+'：'+displayLabel+' '+displayId+' 可见且未激活，验证详情点击复制，Windows 系统剪贴板全文匹配，专项结束恢复隐藏。');
     } else {
       await assertCopied('failure',id,expected);
     }
@@ -1196,7 +1201,7 @@ async function verify() {
   console.log('PASS · 通过回执复制验收摘要：真实 ID/脚本/退出码/耗时/可核对分项结果、非组合脚本隔离、多条目隔离、键盘触发、成功与失败反馈与无副作用。');
 
   if(preserveFocusHidden) assert.equal(win.isVisible(),false,'余下日志回归应保持窗口隐藏');
-  const windowResult=displayEvidence || '未配置右侧副屏不激活模式';
+  const windowResult=displayEvidence || '未配置'+displayLabel+'不激活模式';
   console.log('PASS · 中断摘要专项：DOM 点击经原 IPC，逐字核对隔离剪贴板完整文本（取消、超时、重开、已确认进度、两类旧回执、正常失败和通过），核对成功与失败反馈；'+windowResult+'。');
 
   const searchInput='history-search-input',searchProject='history-search-project',searchKind='history-search-kind';
@@ -1260,7 +1265,7 @@ async function verify() {
   try {
     if(preserveFocusHidden) {
       win.showInactive();
-      await wait('回执搜索专项窗口在副屏显示',()=>win.isVisible());
+      await wait('回执搜索专项窗口在'+screenLabel+'显示',()=>win.isVisible());
       assertInactiveDisplay();
     }
     assert.equal(await read('verification-copy-id-'+passedBrowserId,'tagName'),undefined);
@@ -1353,19 +1358,19 @@ async function verify() {
   let boardDisplayId,passedDisplayId;
   const selectBoardReceipt=async id=>{
     const runId=id+'-run';
-    await wait('看板待验收任务 '+runId,()=>read('task-board-preview-'+runId,'tagName'));
-    await mouse('task-board-preview-'+runId);
-    await wait('选中绑定回执 '+id,()=>dom((runId,id)=>{
-      const find=name=>document.querySelector('[data-testid="'+name+'"]');
-      return find('task-board-preview')?.dataset.runId===runId && find('task-board-receipt')?.dataset.recordId===id;
-    },runId,id));
+    // Preview restoration can still be scrolling the queue after returning to the board.
+    await click('task-board-preview-'+runId);
+    await wait('选中看板轮次 '+runId,async()=>
+      (await dom(()=>document.querySelector('[data-testid="task-board-preview"]')?.dataset.runId))===runId);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="task-board-receipt"]')?.dataset.recordId),id,
+      '看板预览应展示任务绑定的回执');
     assert.equal(await read('task-board-open-receipt'),'查看测试记录');
     if(preserveFocusHidden) assertInactiveDisplay();
   };
   try {
     if(preserveFocusHidden) {
       win.showInactive();
-      await wait('看板专项在副屏显示',()=>win.isVisible());
+      await wait('看板专项在'+screenLabel+'显示',()=>win.isVisible());
       assertInactiveDisplay();
     }
     await dom(()=>document.querySelector('.inspector-shade')?.click());
@@ -1507,10 +1512,10 @@ async function verify() {
     }
   }
   console.log('PASS · 看板待验收失败与中断摘要：窗口鼠标点击经原 IPC，逐字核对绑定失败回执与原详情的复制文本，覆盖超时中断、旧回执、错误绑定、剪贴板失败及读取期间切换任务。');
-  const passedDisplayEvidence=passedDisplayId===undefined?'':'右侧副屏 '+passedDisplayId+' 可见且未激活，专项结束恢复隐藏。';
+  const passedDisplayEvidence=passedDisplayId===undefined?'':displayLabel+' '+passedDisplayId+' 可见且未激活，专项结束恢复隐藏。';
   console.log('PASS · 验收摘要耗时：看板和详情的隔离剪贴板文本逐字一致，逐套与较早回执详情核对，覆盖同名套件不同耗时、零耗时和缺失计时。'+passedDisplayEvidence);
   if(boardDisplayId!==undefined) {
-    console.log('PASS · 看板失败摘要窗口专项：复制后窗口在右侧副屏 '+boardDisplayId+' 可见，win.isFocused() === false，专项结束恢复隐藏。');
+    console.log('PASS · 看板失败摘要窗口专项：复制后窗口在'+displayLabel+' '+boardDisplayId+' 可见，win.isFocused() === false，专项结束恢复隐藏。');
   }
   assert.ok(nativePartialCopy,'部分 ID 命中后未执行 Windows 系统剪贴板读回：备份访问被拒，未写入系统剪贴板。');
 }

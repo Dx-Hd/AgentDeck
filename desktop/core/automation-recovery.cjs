@@ -145,7 +145,7 @@ function fromRule(rule,entry) {
 }
 
 // A rejected dispatch or a skipped timer may have no chat to reconstruct it from.
-function preserveUnlinked(store,rule,now,entries=rule.history) {
+function unlinkedSetting(store,rule,now,entries=rule.history) {
   const {since}=overviewTimeBounds('week',now);
   const newlyArchived=entries.filter(entry=>entry.at>=since && !entry.runId);
   if (!newlyArchived.length) return;
@@ -154,7 +154,8 @@ function preserveUnlinked(store,rule,now,entries=rule.history) {
     const record=fromRule(rule,entry);
     records.set(record.key,record);
   }
-  store.set(retiredKey,[...records.values()]);
+  // Dropping the original entry and saving its last copy must commit together.
+  return [retiredKey,[...records.values()]];
 }
 
 function overview(store,rules,now) {
@@ -169,7 +170,7 @@ function overview(store,rules,now) {
       entries.set(record.key,{...record,ruleAvailable:true});
     }
   }
-  for (const thread of store.threads?.values() || []) {
+  for (const thread of store.threads?.loaded?.() || store.threads?.values() || []) {
     if (Number.isFinite(thread.updatedAt) && thread.updatedAt<since) continue;
     for (const run of thread.runs) {
       const src=run.source;
@@ -184,7 +185,7 @@ function overview(store,rules,now) {
       const stepError=run.state==='failed'?step?.error:
         ['skipped','cancelled','interrupted'].includes(run.state)?run.steps?.find(s=>s.state===run.state && s.error)?.error:'';
       const delivery=automationDeliveryStatus(thread,run);
-      const preview=automationDeliveryPreview(run,delivery);
+      const preview=automationDeliveryPreview(run,delivery,thread);
       const preReviewTest=preReviewTestStatus(run);
       const originalReview=originalReviewStatus(run,{...delivery,...preview});
       entries.set(key,{key,ruleId:src.id,ruleName:src.name || saved?.ruleName || rule?.name || '已移除的规则',ruleAvailable:Boolean(rule),
@@ -239,5 +240,5 @@ function queryOverview(report,{range='week',project='',category:filter='all',off
   return {entries,total,counts,projects:[...projects.values()].sort(),since,through,generatedAt:report.generatedAt};
 }
 
-module.exports={normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,
+module.exports={normalizeRecoveryPolicy,overview,unlinkedSetting,queryOverview,automaticReviewStatus,preReviewTestStatus,
   originalReviewStatus,runningProgress,projectKey};

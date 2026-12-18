@@ -4,10 +4,13 @@ const fs=require('node:fs');
 const path=require('node:path');
 const net=require('node:net');
 const {spawn,execFile}=require('node:child_process');
-const {randomUUID}=require('node:crypto');
+const {randomUUID,createHash}=require('node:crypto');
+const {performance}=require('node:perf_hooks');
+const os=require('node:os');
 const {stripVTControlCharacters}=require('node:util');
 const {directory,within}=require('./workspace.cjs');
-const {testName,isProjectTestScriptId}=require('./project-test-script.cjs');
+const {testName,isProjectTestScriptId,isLocalProjectTestId}=require('./project-test-script.cjs');
+const {localTests,runLocal,sameList}=require('./project-test-local.cjs');
 const {maxLog,maxStderrLog,stderrHeadLimit,collectTestLog}=require('./project-test-log.cjs');
 const {reviewStageTokenEnv,observeReviewStages}=require('./review-stage-progress.cjs');
 
@@ -20,6 +23,19 @@ const view=({id,label,command})=>({id,label,command});
 // Only results returned by the project process can certify a saved test receipt.
 const testProcessResults=new WeakSet();
 const isTestProcessResult=result=>testProcessResults.has(result);
+const testMeasurements=new WeakMap();
+const measuredTest=result=>testMeasurements.get(result);
+
+// Compare like-for-like test processes, without persisting local environment
+// variables, temporary directory names or interpreter arguments.
+function runtimeKey(binary,entry) {
+  try {
+    const stat=fs.statSync(binary,{bigint:true});
+    return createHash('sha256').update(JSON.stringify([process.platform,process.arch,os.release(),os.hostname(),
+      os.cpus()[0]?.model,os.availableParallelism(),binary,[stat.dev,stat.ino,stat.size,stat.mtimeNs].map(String),
+      entry.id,entry.command,process.versions.node,process.versions.electron])).digest('hex');
+  } catch {return null;}
+}
 
 async function scriptList(root) {
   const manifest=path.join(root,'package.json');
@@ -72,6 +88,14 @@ function findRuntime(candidates,root,match=()=>true) {
 
 function runtime(root,entry) {
   const dirs=[...new Set((process.env.PATH || '').split(path.delimiter).map(item=>item.trim().replace(/^"|"$/g,'')).filter(value=>path.isAbsolute(value)))];
+  if(isLocalProjectTestId(entry.id)) {
+    const python=entry.kind==='python';
+    const names=python?(windows?['python.exe','python3.exe']:['python3','python']):[windows?'go.exe':'go'];
+    const binary=findRuntime(names.flatMap(name=>dirs.map(dir=>path.join(dir,name))),root,
+      real=>!windows || !/[\\/]WindowsApps[\\/]/i.test(real));
+    if(!binary) throw new Error('未找到本机已安装的 '+(python?'Python 3':'Go')+' 运行环境。');
+    return {binary};
+  }
   const name=windows?'node.exe':'node';
   const native=findRuntime([!process.versions.electron && process.execPath,process.env.npm_node_execpath,...dirs.map(dir=>path.join(dir,name))],root);
   const binary=native || process.execPath;
@@ -147,12 +171,14 @@ class ProjectCommands {
     return root;
   }
   async catalog(project) {
-    const items=await scriptList(await this.root(project));
-    return {tests:items.tests.map(view),servers:items.servers.map(view)};
+    const root=await this.root(project);
+    const [items,local]=await Promise.all([scriptList(root),localTests(root)]);
+    return {tests:[...items.tests,...local].map(view),servers:items.servers.map(view)};
   }
   async entry(root,id,group) {
     if(typeof id!=='string' || id.length>256) throw new Error('请选择本项目声明的命令。');
-    const entry=(await scriptList(root))[group].find(item=>item.id===id);
+    const entries=group==='tests' && isLocalProjectTestId(id)?await localTests(root):(await scriptList(root))[group];
+    const entry=entries.find(item=>item.id===id);
     if(!entry) throw new Error(group==='tests'?'所选测试不在当前项目的测试清单中。':'所选服务不在当前项目的服务清单中。');
     return entry;
   }
@@ -184,7 +210,9 @@ class ProjectCommands {
     const {binary,args,env}=execution || runtime(root,entry);
     // Match events from this invocation directly on stdout, before log truncation.
     const stageToken=onReviewStage && randomUUID();
-    const child=commandProcess(binary,args,root,stageToken?{...env,[reviewStageTokenEnv]:stageToken}:env);
+    const runtimeId=!server && execution && runtimeKey(binary,entry);
+    const start=performance.now();
+    const child=commandProcess(binary,args,execution?.cwd || root,stageToken?{...env,[reviewStageTokenEnv]:stageToken}:env);
     const testLog=server?null:collectTestLog();
     const stderrLog=server?null:collectTestLog({maxLength:maxStderrLog,headLength:stderrHeadLimit});
     const state={project:root,scriptId:entry.id,command:entry.command,state:'running',log:'',startedAt:Date.now(),pid:child.pid};
@@ -218,10 +246,12 @@ class ProjectCommands {
     };
     const stages=stageToken && observeReviewStages(stageToken,onReviewStage);
     child.stdout.setEncoding('utf8').on('data',value=>{
+      execution?.onStdout?.(value);
       if(stages && !job.done && !job.ending && !this.closed && !signal?.aborted) stages.push(value);
       append(value);
     });
     child.stderr.setEncoding('utf8').on('data',value=>{
+      execution?.onStderr?.(value);
       stderrLog?.append(value);
       append(value);
     });
@@ -233,6 +263,7 @@ class ProjectCommands {
       signal?.addEventListener('abort',abort,{once:true});
     }
     child.once('close',(code,exitSignal)=>{
+      const elapsedMs=performance.now()-start;
       job.done=true;this.active.delete(job);
       clearTimeout(job.timer);clearTimeout(job.probeTimer);clearTimeout(job.notification);clearTimeout(job.stopTimer);
       signal?.removeEventListener('abort',abort);
@@ -252,7 +283,11 @@ class ProjectCommands {
         }
       }
       const result={...state};
-      if(!server && !spawnError && Number.isInteger(code)) testProcessResults.add(result);
+      if(!server && !spawnError && Number.isInteger(code)) {
+        testProcessResults.add(result);
+        if(runtimeId && !job.ending && !exitSignal && runtimeKey(binary,entry)===runtimeId)
+          testMeasurements.set(result,Object.freeze({elapsedMs,runtimeId}));
+      }
       started();ended(result);
     });
     if(signal?.aborted) abort();
@@ -273,16 +308,36 @@ class ProjectCommands {
     }
     return job.finished;
   }
-  async runTest(project,scriptId,{signal,onLog,onReviewStage}={}) {
-    const root=await this.root(project),entry=await this.entry(root,scriptId,'tests');
+  async runTest(project,scriptId,{signal,onLog,onReviewStage,assertProject}={}) {
+    const root=await this.root(project);
+    assertProject?.();
+    const entry=await this.entry(root,scriptId,'tests');
     if(signal?.aborted) {
       const stamp=Date.now();
       return {state:'interrupted',command:entry.command,log:'',exitCode:null,startedAt:stamp,finishedAt:stamp,error:'测试已停止。'};
     }
+    assertProject?.();
+    if(isLocalProjectTestId(scriptId)) return this.runLocalTest(root,scriptId,entry.files,{signal,onLog,assertProject});
     return this.launch(root,entry,false,signal,onLog,undefined,scriptId==='npm:test:review'?onReviewStage:undefined).finished;
   }
-  async runNamedTest(project,scriptId,tests,{signal,onLog}={}) {
-    const root=await this.root(project), entry=await this.entry(root,scriptId,'tests');
+  async runLocalTest(project,scriptId,files,{signal,onLog,assertProject}={}) {
+    if(this.closed || !isLocalProjectTestId(scriptId)) throw new Error('本机项目测试不可用。');
+    const root=await this.root(project);
+    assertProject?.();
+    const entry=await this.entry(root,scriptId,'tests');
+    assertProject?.();
+    if(!sameList(files,entry.files)) throw new Error('本机测试清单已变化。');
+    const {binary}=runtime(root,entry);
+    return runLocal({root,entry,binary,signal,execute:(execution,effective)=>{
+      assertProject?.();
+      return this.launch(root,entry,false,effective,onLog,execution).finished;
+    }});
+  }
+  async runNamedTest(project,scriptId,tests,{signal,onLog,assertProject}={}) {
+    if(isLocalProjectTestId(scriptId)) throw new Error('具名草稿仅支持已核对的 Node 测试。');
+    const root=await this.root(project);
+    assertProject?.();
+    const entry=await this.entry(root,scriptId,'tests');
     signal?.throwIfAborted();
     const {binary,env:inherited}=runtime(root,{kind:'node'});
     // Use the exact Node test list from the trusted npm script. Bypass npm
@@ -290,8 +345,12 @@ class ProjectCommands {
     const env=Object.fromEntries(Object.entries(inherited)
       .filter(([name])=>/^(?:SYSTEMROOT|SYSTEMDRIVE|WINDIR|ELECTRON_RUN_AS_NODE)$/i.test(name)));
     const args=['--permission','--allow-fs-read='+root,'--test','--test-isolation=none','--',...tests.map(file=>'./'+file)];
-    return this.launch(root,{...entry,command:'node '+args.map(arg=>/\s/u.test(arg)?'"'+arg+'"':arg).join(' ')},
-      false,signal,onLog,{binary,args,env}).finished;
+    const observer=require('./goal-node-tests.cjs').nodeTestObserver();
+    const observed=[...args.slice(0,4),...observer.flags,...args.slice(4)];
+    assertProject?.();
+    const result=await this.launch(root,{...entry,command:'node '+args.map(arg=>/\s/u.test(arg)?'"'+arg+'"':arg).join(' ')},
+      false,signal,onLog,{binary,args:observed,env,onStderr:observer.push}).finished;
+    return observer.finish(result);
   }
   async startServer(project,scriptId) {
     const root=await this.root(project),entry=await this.entry(root,scriptId,'servers'),key=keyOf(root);
@@ -315,4 +374,4 @@ class ProjectCommands {
   }
 }
 
-module.exports={ProjectCommands,isProjectTestScriptId,isTestProcessResult};
+module.exports={ProjectCommands,isProjectTestScriptId,isTestProcessResult,measuredTest};

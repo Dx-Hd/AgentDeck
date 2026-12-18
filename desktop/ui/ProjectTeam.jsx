@@ -3,14 +3,20 @@ import PluginDialog from './PluginDialog.jsx';
 import {Icon,projectName,providerOptions,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
 import {effortDefaults} from './model-defaults.mjs';
+import ModelGroupEditor,{modelGroupError} from './ModelGroups.jsx';
 import './project-team.css';
 
 const readableError=error=>String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
 
-export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,onSave,onClose,fetchVerification,fetchTeamDraft}) {
+export default function ProjectTeam(props) {
+  return <ProjectTeamEditor key={props.project} {...props}/>;
+}
+
+function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,onClose,fetchVerification,fetchTeamDraft,onExperience}) {
   const providerName=useProviderName();
   const [selected,setSelected]=useState(()=>team?.roleIds || roles.filter(role=>role.enabled!==false).map(role=>role.id));
   const [profiles,setProfiles]=useState(()=>team?.profiles || {});
+  const [modelGroups,setModelGroups]=useState(()=>team?.modelGroups || {});
   const [requiredTest,setRequiredTest]=useState(()=>team?.requiredTest || '');
   const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
   const [autoReviewTiming,setAutoReviewTiming]=useState(()=>team?.autoReviewTiming || 'after-unverified');
@@ -20,12 +26,20 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
   const [quotaReservePercent,setQuotaReservePercent]=useState(()=>team?.antigravityQuotaFallback?.codexReservePercent!=null?String(team.antigravityQuotaFallback.codexReservePercent):'30');
   const [continueOriginalReview,setContinueOriginalReview]=useState(()=>team?.continueOriginalReview===true);
   const [verification,setVerification]=useState(null);
+  const [reviewed,setReviewed]=useState('');
   const [catalogRevision,setCatalogRevision]=useState(0);
   const [activity,setActivity]=useState('');
   const [inherited,setInherited]=useState(null);
   const [error,setError]=useState('');
   const mounted=useRef(false);
   const busy=Boolean(activity),saving=activity==='save';
+  const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
+  const groupIds=roleIds.filter(id=>Object.hasOwn(modelGroups,id));
+  const invalidGroup=groupIds.find(id=>modelGroupError(modelGroups[id]));
+  const scope=verification?.modelScope;
+  const needsReview=Boolean(groupIds.length && scope?.needsReview);
+  const proposed=needsReview?JSON.stringify([scope.version,roleIds,profiles,modelGroups]):'';
+  const reviewPending=Boolean(groupIds.length && fetchVerification && !scope) || needsReview && reviewed!==proposed;
   const fallbackTools=catalogs.providers.filter(tool=>tool.available && (!tool.access || tool.access.includes('read')));
   const fallbackProvider=reviewFallback?.provider || '';
   const fallbackTool=fallbackTools.find(tool=>tool.id===fallbackProvider);
@@ -45,6 +59,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
     if(!fetchVerification) return;
     let active=true;
     setVerification(null);
+    setReviewed('');
     async function read() {
       try {
         const info=await fetchVerification(project);
@@ -99,6 +114,8 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       const quotaFallback=draft.antigravityQuotaFallback && usable(draft.antigravityQuotaFallback,'Antigravity 额度不足 Codex 接续模型')?draft.antigravityQuotaFallback:null;
       setSelected(draft.roleIds);
       setProfiles(Object.fromEntries(nextProfiles));
+      setModelGroups(current=>Object.fromEntries(Object.entries(current).map(([id,group])=>
+        [id,{...group,enabled:false,allowCrossProvider:false,allowPaid:false}])));
       setReviewFallback(fallback);
       setAntigravityQuotaFallback(quotaFallback);
       setQuotaReserveEnabled(quotaFallback?.codexReservePercent!=null);
@@ -108,7 +125,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
     finally {if(mounted.current) setActivity('');}
   }
   async function save(reset=false) {
-    if(busy) return;
+    if(busy || !reset && (invalidGroup || reviewPending)) return;
     setActivity('save');
     setError('');
     try {
@@ -139,25 +156,38 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
           nextQuotaFallback.codexReservePercent=percent;
         }
       }
-      const roleIds=roles.filter(role=>role.enabled!==false && (role.id==='manager' || selected.includes(role.id))).map(role=>role.id);
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
       const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
+        ...(groupIds.length?{modelGroups:Object.fromEntries(groupIds.map(id=>[id,modelGroups[id]]))}:{}),
         ...(autoReviewTest?{autoReviewTest}:{}),
         ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{}),
         ...(nextQuotaFallback?{antigravityQuotaFallback:nextQuotaFallback}:{}),
         ...(continueOriginalReview?{continueOriginalReview:true}:{})};
-      if(await onSave(reset?null:input)===false) throw new Error('职位设置正在保存，请稍后重试。');
+      const review=!reset && input.modelGroups && scope?
+        {version:scope.version,confirmed:needsReview && reviewed===proposed}:undefined;
+      if(await onSave(reset?null:input,review)===false) throw new Error('职位设置正在保存，请稍后重试。');
       onClose();
     } catch(err) {setError(readableError(err));}
     finally {setActivity('');}
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={saving} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.requiredTest || team.autoReviewTest || team.reviewFallback || team.antigravityQuotaFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.modelGroups || team.requiredTest || team.autoReviewTest || team.reviewFallback || team.antigravityQuotaFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={saving} onClick={onClose} data-testid="project-team-cancel">取消</button>
-    <button className="primary" type="button" disabled={busy} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
+    <button className="primary" type="button" disabled={busy || Boolean(invalidGroup) || reviewPending} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
     <p className="team-path" title={project}>{project}</p>
+    {needsReview && <section className="team-source" data-testid="project-model-directory-review">
+      <strong>模型组需要重新授权</strong>
+      <p>目录已更换或旧设置缺少目录记录。核对后保存，模型组才能在当前目录生效。</p>
+      <p>允许付费或费用不明的外部工具 · {roles.filter(role=>groupIds.includes(role.id) && modelGroups[role.id].enabled &&
+        modelGroups[role.id].allowPaid).map(role=>role.name).join('、') || '无'}</p>
+      <label><input type="checkbox" disabled={busy} data-testid="project-model-directory-confirm"
+        checked={reviewed===proposed} onChange={event=>setReviewed(event.target.checked?proposed:'')}/>
+        我已核对当前目录、候选模型、跨工具和付费权限</label>
+    </section>}
+    {onExperience && <button type="button" className="subtle small-button" disabled={busy} data-testid="experience-manage"
+      onClick={()=>onExperience(project)}>管理项目与职位经验</button>}
     {fetchTeamDraft && teamSources.length>0 && <section className="team-source">
       {teamSources.length===1?<button className="subtle" type="button" disabled={busy} title={teamSources[0]}
         data-testid="project-team-source" onClick={()=>inherit(teamSources[0])}>从其他项目沿用团队 · {projectName(teamSources[0])}</button>
@@ -170,6 +200,7 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
       {activity==='inherit' && <p role="status">正在核对来源团队…</p>}
       {inherited && <div role="status" data-testid="project-team-source-result">
         <p>来源项目 · {inherited.source}</p>
+        <p>未沿用来源项目的模型组。本项目已有候选和次数保留，模型组与跨来源、付费授权需重新开启。</p>
         {inherited.skipped.length>0 && <>
           <p>已跳过</p>
           <ul>{inherited.skipped.map(reason=><li key={reason}>{reason}</li>)}</ul>
@@ -199,6 +230,9 @@ export default function ProjectTeam({project,roles,team,teamSources=[],catalogs,
           <EffortField entry={catalogs.entries[provider]} model={model} value={profile.effort} onChange={effort=>changeProfile(role.id,{...profile,effort})}
             testId={'project-team-effort-'+role.id}/>
         </div>}
+        {checked && <ModelGroupEditor role={role} provider={provider} group={modelGroups[role.id]}
+          tools={providerOptions(catalogs.providers)} catalogs={catalogs} busy={busy}
+          onChange={group=>setModelGroups(current=>({...current,[role.id]:group}))}/>}
       </section>;
     })}</div>
     <section className="team-test" inert={busy}>

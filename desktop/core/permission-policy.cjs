@@ -103,6 +103,7 @@ const proposalDeliverable='(?:(?:一份|一个|一版|个)\\s*)?(?:(?:详细|技
 const proposalDeliveryVerb='(?:交付?|提交|撰写|编写|写|给出|给|提供|出)';
 const proposalConfirmation='(?:等(?:待)?|待)\\s*(?:我(?:们)?|用户|审批人)?\\s*(?:确认|批准|审批)';
 const deferredImplementation=/^(?:(?:先|暂时)\s*(?:别|不要|不)|暂不|暂缓)\s*(?:做|实施|实现|开发|修改|改动|修复|新增|添加|补齐|写入|执行)(?:\s*(?:这项|本项|上述|该)(?:任务|改动|工作))?$/u;
+const deferredFileEdit=/^(?:先|暂时|暂|目前|现在)?\s*不(?:要|再)?\s*(?:动|改动?|修改|编辑|写入)\s*(?:(?:当前|现有|任何|项目|原有)的?\s*)*(?:代码|源码|源文件|文件)$/u;
 const implementationAfterConfirmation=new RegExp(
   `^${proposalConfirmation}\\s*(?:之后|后)?\\s*(?:再|才)\\s*(?:实施|实现|开发|修改|改动|修复|新增|添加|补齐|写入|执行)(?:\\s*(?:这项|本项|上述|该)(?:任务|改动|工作))?$`,
   'u',
@@ -136,15 +137,65 @@ function explicitlyRequestsPlannedEdit(text) {
     plannedEditPattern.test(text.slice(lead.length));
 }
 
+function asksForAdviceOnly(visible,clauses) {
+  const request=visible.replace(entryAssignment,'').replace(/^(?:(?:那么?|所以)[，,\s]*)?(?:麻烦|请)?\s*先?\s*(?:帮我|帮忙)?\s*/u,'');
+  const inspection=/^(?:读取|读入|查阅|查看)/u.test(request);
+  const question=clauses[0]?.[2] || /^(?:能否|是否|要不要|应不应该|可不可以)/u.test(request) ||
+    /(?:吗|行不行|好不好)\s*$/u.test(clauses[0]?.[1] || '');
+  const inquiry=/^(?:(?:你们?|您|大家)(?:觉得|认为|怎么看)|问(?!题)|我想知道|怎么|如何|为什么|(?:我们)?(?:有没有|有哪些|有什么)|看一?看|看一下|分析|评估|排查|检查|解释|对比|比较一下)/u;
+  const projectQuestion=/^在?(?:当前|现有|这个|本|我们的?)?(?:项目|工程|仓库|代码|实现|方案)(?:还|中|里|内|目前|现在|应该|可以)*(?:有?哪些|有什么|能否|是否|有没有|怎么|如何|哪里)/u;
+  const comparison=/^[^。！？；;，,\r\n?]{0,96}(?:(?:有什么|有哪些|有何|有没有)(?:主要|明显|具体|不同的)?(?:区别|差别|差异|不同|异同|优劣|值得(?:我们)?(?:借鉴|参考|学习))|(?:区别|差别|差异|不同之处)(?:是什么|在哪里|有哪些))/u;
+  const advice=/^(?:给(?:我|我们)?|给出|提供|提(?:出)?)[^。！？；;，,\r\n？?]{0,40}(?:建议|方案|思路|计划|意见|看法)(?=$|[。！？；;，,\s？?])/u;
+  if(!inspection && !question && !inquiry.test(request) && !projectQuestion.test(request) && !comparison.test(request) && !advice.test(request)) return false;
+  const implementation=/^(?:修改|改动|改成|修复|实施|执行|实现|开发|写入|编辑|新增|添加|创建|更新|重构|调整|优化|删除)(?!的|方案|思路|建议|哪些|什么|是否|能否)/u;
+  const assignment=/^(?:把|将).{1,80}?(?:改为|改成|替换为|更新为|设为|写入|写到|写进|保存到|移除|删除)/u;
+  return !clauses.some(([,raw,question])=>{
+    if(question || /(?:吗|呢|行不行|好不好)\s*$/u.test(raw)) return false;
+    return raw.split(/并且?|然后|接着|随后|再|顺便|(?:分析|对比|检查|评估|排查|问题|完成)后/u).some(part=>{
+      const action=part.replace(entryAssignment,'')
+        .replace(/^在(?:当前|现有|这个|本)?(?:项目|仓库|工程|工作区)(?:中|里|内)?\s*/u,'')
+        .replace(/^(?:按(?:照)?.{0,20}?(?:方案|计划|优先级))?\s*(?:直接|分阶段)?\s*/u,'');
+      return implementation.test(action) || assignment.test(action) || inspection &&
+        (/^(?:覆盖写入|保存至?|追加|写进|写到|新建|更改)/u.test(action) || requestsFileEdit(action));
+    });
+  });
+}
+
+// Only match a condition directed at the current task. Text in labels and
+// quoted examples has already been replaced with placeholders.
+const approvalPending=/^(?:必须|务必|需要?|要|先){0,2}(?:(?:如果|若|只有)?(?:等待?到?|待|需要?|要|征得|征求|取得|获得|得到|交给|经|让|向|跟)|如果|若|只有)(?:(?:我们?|用户|本人|审批人)的?)?(?:同意|批准|审批|确认|授权|允许|许可|点头)(?=$|通过|了|一下|之后|后|再|才|方可|就|你|请|实际|开始|进行|实施|实现|开发|修改|改|编辑|修复|新增|创建|添加|写入|执行|操作|处理|保存|落盘|动手)/u;
+const approvalBefore=/^(?:修改|改动|编辑|更新|保存|执行|写入|动手|实施).{0,255}?(?:之)?前(?:必须|需要?|要|先){0,2}(?:先|取得|获得|征求|征得)?(?:我们?|用户|本人|审批人)的?(?:确认|同意|批准|授权|许可)$/u;
+const holdLead=/^(?:你们?|当前|现在|暂时|本轮|本次|这次|暂|先|请|务必){0,4}(?:不要|别|勿|不必|无需|不用|不准|禁止|不)(?:真的?|实际|立即|直接|擅自|自行|再|进行){0,2}/u;
+const holdAction=/^(?:动手|实施|执行|操作|改动?|修改|更新|更改|编辑|删除|移除|动|触碰|碰|写入?|保存|落盘)(?:(?:相关|当前|本地|任何|一切|项目|原始|原有|源|这些|这个|该){0,3}(?:文件|代码|源码|操作|修改|更改|改动|项目|内容|任务|磁盘|它)|\uFFFC)?$/u;
+
+function executionDeferred(clause) {
+  const value=clause.replace(/\s+/gu,'');
+  if(approvalPending.test(value) || approvalBefore.test(value) ||
+     /^(?:未(?:经|得到|获得)|没有)(?:我们?|用户|本人|审批人)的?(?:同意|批准|审批|确认|授权|允许|许可)/u.test(value) ||
+     /^(?:我们?|用户|本人|审批人)(?:同意|确认|授权|批准)(?:之后|后|了再|了才)/u.test(value) ||
+     /^(?:先|必须先|需要先)(?:问|询问|请示)(?:我们?|用户|本人)(?:一下)?$/u.test(value)) return true;
+  const hold=holdLead.exec(value);
+  if(!hold) return false;
+  const action=value.slice(hold[0].length);
+  return holdAction.test(action) || /^(?:任何|一切)(?:操作|修改|更改|改动|写入)$/u.test(action) ||
+    /勿|真的?|实际/u.test(hold[0]) && /^(?:修改|更改|编辑|写|改动|删除|移除|保存|执行|动手|把.+(?:保存|写|改))/u.test(action);
+}
+
 function hasRoundImplementationLimit(text) {
   const visible=text.replace(permissionQuotes,'\uFFFC');
+  const request=visible.replace(entryAssignment,'');
+  if(/^\uFFFC[\s。！？!?.]*$/u.test(request) || /^(?:只是假设|假设指令|示例指令|示例|举例|旧指令如下)\s*[：:]/u.test(request)) return true;
   const clauses=[...visible.matchAll(/([^。！？；;，,\r\n？?]+)([？?]?)/gu)];
+  if(asksForAdviceOnly(visible,clauses)) return true;
   return clauses.some(([,raw,question],index)=>{
     if(question) return false;
-    const clause=raw.trim().replace(/^(?:[@＠][\p{L}\p{N}_-]+[\s、]+){2,}/u,'').replace(reviewerLead,'');
+    const directed=raw.trim().replace(/^(?:[@＠][\p{L}\p{N}_-]+[\s、]+){2,}/u,'');
+    const clause=directed.replace(reviewerLead,'');
     const scoped=clause.replace(proposalScope,'');
-    if(proposalOnlyPhrase.test(scoped) || scoped==='禁改' ||
-      deferredImplementation.test(scoped) || implementationAfterConfirmation.test(scoped)) return true;
+    if(proposalOnlyPhrase.test(scoped) || scoped==='禁改' || deferredFileEdit.test(scoped) ||
+      deferredImplementation.test(scoped) || implementationAfterConfirmation.test(scoped) ||
+      executionDeferred(scoped) || /^(?:只|仅)供(?:讨论|参考|演示|说明)$/u.test(scoped) ||
+      directed!==scoped && executionDeferred(directed.replace(entryAssignment,''))) return true;
     const joined=clause.match(/(?:并且?|但(?:是)?)\s*((?:(?:本轮|本次|整轮|这次)\s*(?:[：:]\s*)?)?(?:只|仅).+)$/u);
     if(joined && proposalOnlyPhrase.test(joined[1].replace(proposalScope,''))) return true;
     const first=proposalFirstPhrase.exec(scoped);
@@ -236,8 +287,8 @@ const currentImplementationCheck=/((?:^|[。！？；;，,：:\r\n「『“"（(
 const inheritedRoleRestriction=/(?:^|[。！？；;，,\r\n])\s*(?:而|并且?|同时|另外|此外|且)?\s*[@＠]?[\p{L}\p{N}_-]{1,40}\s*(?:(?:也|亦|同样|均|都|一律)\s*(?:一样|如此|相同|受限|只读|保持只读|保持一致|一致|照此|按此|遵循|遵守|适用|继承|沿用|不应|不应该|不可|不能|不得|不许|不准|无权)|(?:同理|同上|亦然|照此|按此(?:执行|办理|处理|约束|限制)?|保持一致|(?:与|跟|和)(?:审查员|审查角色|其|此|上述)(?:一样|一致|相同)|(?:遵循|遵守|适用|继承|沿用|受)(?:同样|相同|同等|一致|上述|该|此)?(?:限制|约束|权限|规则|要求)))/u;
 const otherRoleRestriction=new RegExp(`(?:^|[。！？；;，,\\r\\n])\\s*(?:而|并且?|同时|另外|此外)?\\s*[@＠]?[\\p{L}\\p{N}_-]{1,30}\\s*(?:(?:也|亦|同样|均|都|一律)\\s*)?(?:(?:只|仅)(?:能|可|许|准|要|需|需要|允许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?(?:查看|检查|核对|阅读|读取|查阅|检视|浏览|复核|审查|排查|调查|诊断|审阅|梳理|定位|核查|验证|看(?!到|见)|读|分析|${advisoryAction}|${runTestOnlyAction})|(?:${generalRestrictiveAdverbial})(?:(?:保持|使用|沿用|保留|维持|处于|按|为|是)\\s*)?(?:只读|(?:只|仅)(?:能|可|许|准|要|需|需要|允许|可以|限于|限|做|进行)?\\s*(?:查看|检查|核对|阅读|读取|查阅|检视|浏览|复核|审查|排查|调查|诊断|审阅|梳理|定位|核查|验证|看(?!到|见)|读|分析|${advisoryAction}|${runTestOnlyAction}))|(?:不要|别|勿|严禁|禁止|不得|不能|不可|不允许|不许|不准|不应|不应该|无权|避免)\\s*(?:直接|自行|任何|额外)?\\s*(?:写|改|动|修改|编辑|变更|落盘)|(?:没有|无|不具备|不拥有)\\s*(?:写|写入|修改|编辑)(?:权限|能力))`,'iu');
 
-function scopeReviewerConstraints(text) {
-  if(!explicitlyRequestsEdit(text) && !explicitlyRequestsBoardEdit(text)) return {text,restrictedRoleIds:[]};
+function scopeReviewerConstraints(text,concreteEdit=false) {
+  if(!concreteEdit && !explicitlyRequestsEdit(text) && !explicitlyRequestsBoardEdit(text)) return {text,restrictedRoleIds:[]};
   const restricted=new Set();
   let next=text;
   const spans=[];
@@ -347,14 +398,127 @@ function isolatedUiCopyEdit(text) {
   return hasUiCopyEdit ? {reviewOnly:false,restrictedRoleIds:[...restricted]} : null;
 }
 
+const replyLimit=/(?:只|仅)(?:需(?:要)?|能|允许)?\s*(?:回复|答复|回答|输出|返回)/u;
+const replyClause=/^(?:请\s*)?(?:(?<after>(?:操作|写入|修改|保存|更新)?(?:完成|成功)?后|(?:改|写)(?:完|好)后?|完成修改后|最后|最终|然后|并|回复时|(?:输出|回复)格式[:：]?)\s*(?:请\s*)?)?(?<limit>(?:只|仅)(?:需(?:要)?|能|允许)?)\s*(?:回复|答复|回答|输出|返回)\s*(?:[:：]\s*)?(?<format>.+)$/u;
+const resultFormat=/^(?:(?:一行\s*)?(?:\uFFFC|OK|DONE)|(?:已|修改|写入)?完成|成功|(?:一个\s*)?JSON(?:\s*(?:格式|对象|数组))?|第[一二三四五六七八九十\d]+行|(?:一行|单行)?(?:(?:用|以)?(?:英文)?逗号分隔的?)?(?:数字|文字|文本|内容|摘要)|(?:(?:实际)?修改(?:后|过)?的?文件的?|文件的?|修改后的?)(?:名|路径|内容|清单)|路径|(?:(?:排序|去重|修改|更新|写入|处理|操作|计算|最终)(?:后|的)?){0,2}结果)(?:即可)?$/iu;
+const fileName=/^(?![\\/])(?!(?:.*[\\/])?\.\.[\\/])[\p{L}\p{N}_./\\-]{1,255}\.[a-z][a-z0-9]{0,14}$/iu;
+// With no space after an edit verb, a temporal clause or a second path
+// can look like one long Unicode file name. Do not infer a grant from it.
+function explicitPath(value) {
+  return fileName.test(value) && !/(?:\.\.|\.[a-z][a-z0-9]{0,14}\p{Script=Han}|请勿|不要|别动|禁止|不得|如果|等我|获准)/iu.test(value);
+}
+function fileTarget(value) {
+  if(/^(?:(?:当前|这个|指定|目标|项目|源|配置|文本|输入|输出|原)的?){0,2}文件$/u.test(value)) return true;
+  const path=value.replace(/^文件\s+/u,'');
+  return explicitPath(path.endsWith('文件')?path.slice(0,-2).trimEnd():path);
+}
+const fileLine=/^(?:第[一二三四五六七八九十\d]+行|首行|末行|最后一行)$/u;
+const binaryReply=/^(?:成功|OK|\uFFFC)\s*(?:或(?:者)?|[/／])\s*(?:失败|FAIL|\uFFFC)(?:即可)?$/iu;
+// A completion report is scoped only after an explicit edit, never before it.
+const completionReport=/^(?:一句话|修改了哪些文件|(?:修改后的|修改过的|变更的)?文件列表|(?:修改|变更)(?:摘要|总结)(?:[、和及]测试结果)?|测试结果)(?:即可)?$/u;
+// These are payloads of an already assigned file, never a standalone grant.
+const fileLiteral=/^(?:写入|内容为|内容是)\s*[:：]?\s*(?:\uFFFC|第[一二三四五六七八九十百零两\d]{1,12}版|[+-]?\d{1,32}(?:\.\d{1,16}){0,3}|true|false)$/iu;
+const filePart=/^(?:(?:第?[一二三四五六七八九十\d]+行|首行|末行)\s*)?(?:代码|标题|副标题|名称|文件名|提示语|文案|内容|文本|配置|数字|编号|列表|注释)$/u;
+
+function concreteTarget(value) {
+  if(fileTarget(value)) return true;
+  const part=/^(.{1,255}?)\s*(?:(?:中|内|里)的?|的)\s*(.+)$/u.exec(value);
+  return Boolean(part && fileTarget(part[1]) && (filePart.test(part[2]) || fileLine.test(part[2])));
+}
+
+function requestsFileEdit(clause) {
+  const action=clause.replace(entryAssignment,'').replace(/^(?:(?:继续|请|帮我|帮忙|直接|再|先|然后|接着|并|实际)\s*){0,4}/u,'')
+    .replace(/^(?:(?:本轮|本次|这次)\s*)?(?:只|仅)\s*(?=修改|更新|编辑)/u,'')
+    .replace(/^在(?:当前|本)项目(?:根?目录)?(?:下|中|内)\s*/u,'');
+  const edit=/^(?:修改|更改|改动|编辑|更新|改写|重写|覆盖(?:写入)?|写入|写到|写进|创建|新建|新增|修复)(.+)$/u.exec(action);
+  if(edit) {
+    if(/^(?:之?[前后]|时|期间|完成后|成功后|需|须|要先|若|待|等|仅|只|请|不|先)/u.test(edit[1])) return false;
+    const target=edit[1].trimStart().replace(/\s*并保存$/u,'').replace(/\s*(?:为|成)\s*\uFFFC$/u,'');
+    if(/^(?:之?[前后]|时|期间|完成后|成功后)(?:先|再|请|需|须|应|若|等|切勿|阅读|查看|检查|核对|确认)/u.test(target)) return false;
+    const paths=target.split(/\s*、\s*|\s+(?:和|与|及)\s+/u);
+    if(paths.length>1) return paths.length<=12 && paths.every(explicitPath);
+    return concreteTarget(target);
+  }
+  const replacement=/^(?:把|将)\s*(.{1,255}?)\s*(?:中|内|里)的?\s*\uFFFC\s*(?:替换为|替换成|改成|改为)\s*\uFFFC$/u.exec(action);
+  if(replacement) return fileTarget(replacement[1]);
+  const append=/^在\s*(.{1,255}?)\s*(?:中|内|里|的?(?:末尾|结尾))?\s*(?:追加|加上)(?:一行)?\s*\uFFFC$/u.exec(action);
+  if(append) return fileTarget(append[1]);
+  const located=/^在\s*(.{1,255}?)\s*(?:中|内)?\s*(?:修改|更改|编辑|更新|新增|修复|写入)\s*(.+)$/u.exec(action);
+  if(located) return fileTarget(located[1]) && filePart.test(located[2]);
+  const assign=/^(?:把|将)\s*(.{1,160}?)\s*(?:覆盖写入|写入|写到|写进|保存到|保存至|改成|改为|修改为|替换为|更新为)\s*(.+)$/u.exec(action);
+  if(!assign) return false;
+  return concreteTarget(assign[1]) && /^(?:\uFFFC|[\d.]+|true|false)$/iu.test(assign[2]) ||
+    /^(?:(?:排序|去重|处理|计算)(?:后|的)?){0,2}(?:结果|内容|数字|编号|\uFFFC)$/u.test(assign[1]) && fileTarget(assign[2]);
+}
+
+// Only scope a format when every clause has a known, bounded function.
+// A qualifier after the requested reply can still defer the entire action.
+function fileInstructionDetail(clause) {
+  const source=/^(?:请\s*)?(?:先|再)?\s*(?:读取|查看|读入)\s*(.+)$/u.exec(clause);
+  if(source) return fileTarget(source[1]);
+  const scope=/^(?:操作|修改|写入)范围(?:限定|限制)?为(?:当前项目的)?\s*(.+)$/u.exec(clause);
+  if(scope) return fileTarget(scope[1]);
+  return /^(?:把|将)?(?:其中的|文件中的)?(?:数字|编号|数值)(?:按(?:数值|数字)?)?(?:升序|降序)?排序(?:并去重)?$/u.test(clause) ||
+    /^(?:文件|结果)(?:只|仅)?保留(?:一行|单行)(?:(?:用|以)?(?:英文)?逗号分隔的?)?(?:数字|编号|文本)$/u.test(clause) ||
+    /^(?:无空格|不含空格|去重)$/u.test(clause);
+}
+
+function scopeFileReplyFormat(text) {
+  if(!replyLimit.test(text) || text.includes('\uFFFC') || text.includes('\x60\x60\x60')) return text;
+  const visible=text.replace(permissionQuotes,(quote,index)=>{
+    const content=quote.slice(1,-1);
+    const literal=/(?:内容[为是]|改[成为]|修改为|替换[成为]|更新为|追加一行)\s*[:：]?\s*$/u.test(text.slice(Math.max(0,index-20),index));
+    return !literal && fileName.test(content)?' '+content+' ':'\uFFFC'+' '.repeat(quote.length-1);
+  });
+  if(/["'“”‘’「」『』\x60？?]|(?:^|\n)\s*>/u.test(visible)) return text;
+  let assigned=false,format;
+  for(const {0:raw,index} of visible.matchAll(/[^。！？；;，,\r\n]+/gu)) {
+    const clause=raw.trim();
+    if(!clause || /^(?:禁止|不要)(?:联网(?:和|及|、)?)?(?:二次委派|再委派|联网)$/u.test(clause) ||
+       workbenchTestTail.test(clause) || isSingleReviewerConstraintClause(clause,{explicitReadOnly:true})) continue;
+    if(format && /^(?:不用|不必|不要|无需)(?:(?:额外)?(?:解释|说明)|(?:贴出?|粘贴|发|发送|输出)(?:完整)?代码)$/u.test(clause)) continue;
+    if(format) return text;
+    if(assigned && /^(?:答复|回复|输出)格式为\s*JSON$/iu.test(clause)) continue;
+    if(assigned && fileLiteral.test(clause)) continue;
+    const joined=clause.search(/(?:后|并)\s*(?:请\s*)?(?=只|仅)/u);
+    const attached=joined>0 && requestsFileEdit(clause.slice(0,joined).trim());
+    const reply=attached?replyClause.exec(clause.slice(joined)):assigned && replyClause.exec(clause);
+    if(reply && (reply.groups.after || !/能|允许/u.test(reply.groups.limit)) &&
+        (resultFormat.test(reply.groups.format) || binaryReply.test(reply.groups.format) ||
+         (reply.groups.after && completionReport.test(reply.groups.format)))) {
+      const start=index+raw.indexOf(clause)+(attached?joined:0)+reply[0].indexOf(reply.groups.limit);
+      format={start,length:reply.groups.limit.length};
+    } else if(requestsFileEdit(clause)) assigned=true;
+    else if(!fileInstructionDetail(clause)) return text;
+  }
+  if(!format) return text;
+  return text.slice(0,format.start)+' '.repeat(format.length)+text.slice(format.start+format.length);
+}
+
+// A request for just an answer stays read-only when the edit is missing,
+// conditional or quoted. A program's output behaviour is not such a request.
+const outputDirective=new RegExp('^(?:请\\s*)?(?:'+explicitRoleOrAllSubject+'\\s*)?'+
+  '(?:(?:最后|最终|完成后|(?:修改|操作|写入|执行)(?:前|后)|(?:改|写)(?:好|完)后?|回复时|(?:输出|回复)格式[:：]?|本轮|你)\\s*)?(?:请\\s*)?(?:(?:帮我|帮忙)\\s*)?(?:只|仅)(?:需(?:要)?|要|能|允许)?\\s*(?:输出|返回)','u');
+function outputOnly(text) {
+  if(!/(?:输出|返回)/u.test(text)) return false;
+  return text.replace(permissionQuotes,'\uFFFC').split(/[。！？；;，,\r\n]/u).some(part=>{
+    const clause=part.trim().replace(entryAssignment,'');
+    if(outputDirective.test(clause)) return true;
+    const at=clause.search(/(?:后|并)\s*(?:请\s*)?(?:只|仅)(?:需(?:要)?|能|允许)?\s*(?:输出|返回)/u);
+    return at>0 && requestsFileEdit(clause.slice(0,at).trim());
+  });
+}
+
 function evaluateReviewOnly(text,{allowContentPreservation=true}={}) {
   text=compactReferenceEvidenceBlocks(text);
   // Proposal-only and deferred work stay read-only even when a concrete edit is named.
   if(hasRoundImplementationLimit(text)) return {reviewOnly:true,restrictedRoleIds:[]};
   const originalText=text;
+  text=scopeFileReplyFormat(text);
+  if(outputOnly(text)) return {reviewOnly:true,restrictedRoleIds:[]};
   const restricted=new Set();
   if (allowContentPreservation) {
-    const scopedRole=scopeReviewerConstraints(text);
+    const scopedRole=scopeReviewerConstraints(text,text!==originalText);
     // A later subject may inherit the same prohibition without repeating it.
     // Keep the whole request restricted when that scope is not reviewer-only,
     // while avoiding false positives on descriptive "当前实现只检查..." text.
@@ -429,6 +593,7 @@ function baseNoDelegation(text) {
   const forbidOthers=/(?:不要|禁止|无需|不用|别)(?:其他|别的)(?:同事|职位|人|角色)(?:参与|介入)|(?:只能由|仅由|只由|只允许)[@＠]?[\p{L}\p{N}_-]{1,24}(?:完成|处理|执行)/u;
   const workAlone=/(?:只(?:能|需|由|让|要)?你|你(?:独自|独立|单独|一个人|亲自)|(?:^|[，,。]|[@＠][\p{L}\p{N}_-]+\s+)\s*(?:请)?(?:独自|独立|单独))(?:自己|一人|执行|来)?(?:处理|完成|负责|回答|做)/u;
   return forbidAction.test(visible) || forbidOthers.test(visible) || workAlone.test(visible)
+    || /(?:禁止|不要|不得)\s*联网\s*(?:和|与|及|、)\s*(?:二次)?委派/u.test(visible)
     || /\b(?:do not|don't|never)\s+delegat|\bno\s+delegation\b|\bwork\s+alone\b/iu.test(visible);
 }
 

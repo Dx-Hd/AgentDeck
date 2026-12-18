@@ -1,23 +1,27 @@
 import React, {useContext,useEffect,useId,useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Avatar, EmptyNote, Icon, Mark, RichText, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
+import {EmptyNote, Icon, RichText, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
+import ModelIcon from './studio/ModelIcon.jsx';
 import {runTimingView} from './run-status-view.mjs';
 import {Badge,Button} from './affectui/index.jsx';
 import {effortName} from './ModelChoices.jsx';
 import {stepModelDisplay} from './step-model-display.mjs';
+import ModelDecision from './StepModelDecision.jsx';
 import DeliveryReceipt, {deliveryScope} from './DeliveryReceipt.jsx';
 import {RecoveryLog} from './AutomationRecovery.jsx';
 import {attemptDisplayError,summaryRecoveryState,summaryRecoveryVisibleErrors} from '../core/summary-recovery-view.cjs';
 import {ParallelSummary} from './ParallelPane.jsx';
 import {BranchChatReceipt} from './BranchDelivery.jsx';
 import {HistoryHitContext,Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
-import {hasSubmission,queuedRun} from '../core/run-supplements.cjs';
-import {finalDeliveryView,finalChanges,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
+import {submissionsFor,queuedRun} from '../core/run-supplements.cjs';
+import {AsideSource,TransferRecords} from './RunContext.jsx';
+import {finalDeliveryView,finalChanges,namedDraftOutcome,verificationKind,verificationStatus} from '../core/final-delivery-view.cjs';
 import {completedVerificationFailure,originalReviewTarget,reusablePreReviewReceipt,verificationLabel} from '../core/verification-results.cjs';
 import {pendingNamedReview} from '../core/named-browser-receipts.cjs';
 import {antigravityDenialReasonLabels,antigravityWriteConflictReceiptStage,antigravityWriteConflictStageLabel,
   antigravityWriteConflictReceiptReason,antigravityWriteConflictReasonLabel,
   isConfirmedAntigravityWriteConflictRecord,normalizeConflictRelativePath,resolveStepFailureDisplay,projectConflictFallbackFor} from '../core/provider-errors.cjs';
 import {resolveMatchedRecoveryStop} from '../core/recovery-stop-view.cjs';
+import './device-control.css';
 
 export function StarterActions({onSample,onProject,onPreview,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
@@ -42,6 +46,7 @@ function VisibleReply({step,hit}) {
 }
 
 export function retryable(thread,run,step) {
+  if(run.goal) return false;
   if(run.parallel && ['discarded','applied','applying'].includes(run.parallel.state)) return false;
   const staleNamedReview=pendingNamedReview(run,step);
   if(run.needsVisualRevision || isActive(run.state) || (!staleNamedReview && thread?.runs?.at(-1)?.id!==run.id) ||
@@ -59,6 +64,7 @@ export function RetryStep({run,step,onRetry,repairTarget=null,conflictFallback=n
   const [copyingRepair,setCopyingRepair]=useState(false);
   const [repairCopyFeedback,setRepairCopyFeedback]=useState('');
   const reviewing=run.proposalId && step.kind==='review' && step.verdict==='unverified';
+  const deviceTask=['relay','device'].includes(run.source?.kind);
   const reusableReceipt=reusablePreReviewReceipt(run,step);
   const prefix=scope || (details?'detail-':'');
   useEffect(()=>{
@@ -94,8 +100,9 @@ export function RetryStep({run,step,onRetry,repairTarget=null,conflictFallback=n
     <div className="step-retry-actions"><button className={details?'subtle small-button':'retry-link'} disabled={pending} type="button" onClick={()=>onRetry(run,step,reviewing?note:undefined)} data-testid={prefix+'retry-'+step.id}>
       <Icon name="retry" size={14}/>{reviewing?'重新验收这一处':'重试这一步'}
     </button>
-    <button className="retry-switch" type="button" disabled={pending} onClick={()=>onRetry(run,step,reviewing?note:undefined,{chooseModel:true})} data-testid={prefix+'switch-model-'+step.id}>换模型重试</button>
-    {conflictFallback?.eligible && <button className={details?'subtle small-button':'retry-switch'} type="button"
+    {deviceTask?<small>仅可按本机确认的原职位和模型重试。</small>:
+      <button className="retry-switch" type="button" disabled={pending} onClick={()=>onRetry(run,step,reviewing?note:undefined,{chooseModel:true})} data-testid={prefix+'switch-model-'+step.id}>换模型重试</button>}
+    {!deviceTask && conflictFallback?.eligible && <button className={details?'subtle small-button':'retry-switch'} type="button"
       disabled={pending || !conflictFallback.available}
       title={conflictFallback.available?`使用项目备用模型 Codex${conflictFallback.modelOverride.model?' · '+conflictFallback.modelOverride.model:''} 接续`:conflictFallback.disabledReason}
       onClick={()=>onRetry(run,step,undefined,{modelOverride:conflictFallback.modelOverride,useProjectConflictFallback:true})}
@@ -116,7 +123,7 @@ export function RetryStep({run,step,onRetry,repairTarget=null,conflictFallback=n
       </>}
     </>}</div>
     {repairTarget?.eligible && !repairTarget.roleEnabled && <p className="step-brief" data-testid={prefix+'draft-repair-disabled-'+step.id}>原开发职位「{repairTarget.disabledRoleName}」已停用，无法自动生成修复草稿。</p>}
-    {conflictFallback?.eligible && !conflictFallback.available && <p className="step-brief" data-testid={prefix+'continue-project-fallback-disabled-'+step.id}>{conflictFallback.disabledReason}</p>}
+    {!deviceTask && conflictFallback?.eligible && !conflictFallback.available && <p className="step-brief" data-testid={prefix+'continue-project-fallback-disabled-'+step.id}>{conflictFallback.disabledReason}</p>}
     {reusableReceipt && supplementOpen && <form className="step-retry-evidence" onSubmit={submitEvidence}>
       <label className="field">补充核对证据（必填，工作区未变时将复用测试回执）
         <textarea rows={3} maxLength={24000} placeholder="例如，说明已核对的历史证据、基线回执或复核结论" value={evidence}
@@ -339,11 +346,12 @@ function Delivery({step,run,onInspect,details=false}) {
   const label=relationLabel(step,run.steps);
   const request=step.handoff;
   const correction=step.deliveryRemediation;
+  const criterion=correction?.itemId && (run.acceptance ?? run.source?.acceptance)?.items?.find(item=>item.id===correction.itemId);
   if(!label && !request && !step.verdict && !correction) return null;
   return <div className="delivery" data-testid={(details?'detail-delivery-':'delivery-')+step.id}>
     {label && <span className="delivery-context">{label}</span>}
     {correction && <button type="button" className="delivery-origin" data-testid={(details?'detail-':'')+'remediation-origin-'+step.id} onClick={()=>onInspect(run.id,correction.stepId)} title="查看这次补交对应的原步骤">
-      <Icon name="retry" size={13}/>补交{deliveryScope(correction.scopes)} · 查看原步骤<Icon name="chevron" size={12}/>
+      <Icon name="retry" size={13}/>{criterion?'返工：'+criterion.text:'补交'+deliveryScope(correction.scopes)} · 查看原步骤<Icon name="chevron" size={12}/>
     </button>}
     {request && <button type="button" className="handoff-card" data-testid={(details?'detail-handoff-':'handoff-')+step.id} onClick={()=>onInspect(run.id,request.childStepId)}>
       <Icon name="route" size={16}/><span><strong>{step.roleName} → {request.targetRoleName}</strong><small>{request.goal}</small></span><Icon name="chevron" size={13}/>
@@ -354,10 +362,10 @@ function Delivery({step,run,onInspect,details=false}) {
 
 const editState={running:'正在试改',ready:'待你采纳',accepted:'已采纳',failed:'需处理',unchanged:'无文件改动',discarded:'已放弃'};
 
-function canCapture(run,steps) {
+function canCapture(run,steps,checklist) {
   const conditions=run.acceptance || run.source?.acceptance;
-  return run.state==='completed' && !run.parallel && !run.proposalId && !run.namedDraft && !run.workflow && !run.source?.workflowId && run.source?.kind!=='workflow' &&
-    steps.length>0 && steps.every(step=>step.state==='completed') && (!conditions || run.deliveryChecks?.at(-1)?.state==='passed');
+  return run.state==='completed' && !run.parallel && !run.proposalId && !run.namedDraft && !run.workflow && !run.source?.workflowId && !['workflow','aside'].includes(run.source?.kind) &&
+    steps.length>0 && steps.every(step=>step.state==='completed') && (!conditions || (checklist || run.deliveryChecks?.at(-1))?.state==='passed');
 }
 
 function RunSource({source,onOpen,workflowInfo}) {
@@ -385,23 +393,22 @@ function RunSupplements({thread,run,hit,onInspect,onReuse,onRevise,onSendNext,pe
   return run.supplements?.map((item,index)=>{
     const recipients=[];
     for(const [stepIndex,step] of run.steps.entries()) {
-      const submission=hasSubmission(step,item,index);
-      if(submission) recipients.push({step,stepNumber:stepIndex+1,submission});
+      for(const submission of submissionsFor(step,item,index)) recipients.push({step,stepNumber:stepIndex+1,submission});
     }
     const nextRun=item.mode==='next'?queuedRun(thread,item.id):null;
     const editable=onRevise && !item.withdrawnAt && !nextRun && !recipients.length && !run.supplementLocks?.includes(item.id);
     const editingHere=editable && editing?.id===item.id;
     const hitHere=hit?.recordId===item.id && hit?.valuePath?.at(-1)==='text';
     return <div className="user-message supplement-message" key={item.id} data-testid={'supplement-'+item.id}>
-      <div className="user-meta">{item.mode==='next'?'排队要求':'补充要求'}<span>{timeText(item.createdAt)}</span></div>
+      <div className="user-meta">{item.mode==='next'?'排队要求 · 下一轮':item.mode==='steer'?'即时补充 · 当前步骤':'补充要求 · 后续步骤'}<span>{timeText(item.createdAt)}</span></div>
       <div className="user-bubble">{hitHere?<Origin hit={hit} record={run} anchor="run"/>:item.text}</div>
       <div className="supplement-status" aria-live="polite" data-testid={'supplement-status-'+item.id}>
         {item.withdrawnAt?<span>已撤回</span>:nextRun?<button type="button" className="link-btn" onClick={()=>onInspect(nextRun.id,null)}>已转到下一轮<Icon name="chevron" size={12}/></button>:
           item.mode==='next'?<><span>{waiting?'已排到下一轮':run.followupError || '等待开始下一轮'}</span>
             {!waiting && onSendNext && <button type="button" className="link-btn" disabled={pending || thread.runs.some(item=>isActive(item.state))} onClick={()=>onSendNext(run.id,item)}>开始下一轮</button>}</>:
           recipients.length>0?<><span>已发给</span>{recipients.map(({step,stepNumber,submission})=>
-          <button type="button" className="link-btn" key={step.id} onClick={()=>onInspect(run.id,step.id)}>
-            {step.roleName} · 第 {stepNumber} 步 <span>{timeText(submission.submittedAt)}</span>
+          <button type="button" className="link-btn" key={step.id+'-'+submission.attempt+'-'+submission.submittedAt} onClick={()=>onInspect(run.id,step.id)}>
+            {step.roleName} · 第 {stepNumber} 步{submission.attempt?` · 第 ${submission.attempt} 次`:''} <span>{timeText(submission.submittedAt)}</span>
           </button>)}</>:waiting?<span>等待下一步接收</span>:<>
           <span>本轮未转达</span><button type="button" className="link-btn" disabled={pending} onClick={()=>onReuse(item.text)}>放入输入框</button>
         </>}
@@ -475,7 +482,86 @@ function CopyDelivery({runId,text,onCopy}) {
   </>;
 }
 
-export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtifact,onRecheck,onRemediate,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,pending,visible=true}) {
+function DeviceReplies({run}) {
+  return <section className="device-replies" data-testid={'device-replies-'+run.id} aria-label="本轮设备留言">
+    <strong>设备留言</strong>
+    <span>仅供你查看，不发送给模型，也不启动新轮次。</span>
+    <ul>{run.deviceReplies.map((reply,index)=><li key={index}>
+      <div>{reply.kind==='decision'?'待决策回复 · ':''}设备 {reply.deviceId} · {timeText(reply.at)}</div>
+      <p>{reply.text}</p>
+    </li>)}</ul>
+  </section>;
+}
+
+function GoalStatus({report}) {
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [diff,setDiff]=useState('');
+  const lock=useRef(false);
+  const {threadId,runId,version,state,files,adoptedAt}=report;
+  if(report.incomplete) return <section className="goal-conversation" data-testid={'goal-incomplete-'+runId}>
+    <strong>持续目标 · 记录待核对</strong>
+    <p>{report.reason}</p>
+  </section>;
+  const active=['queued','running'].includes(state);
+  async function request(action) {
+    if(lock.current) return;
+    lock.current=true;setBusy(true);setError('');
+    try {
+      const result=await window.agentDeck.changeGoal({threadId,runId,version,action});
+      if(action==='diff') setDiff(result.diff || '当前版本没有可预览的文本差异。');
+    } catch(problem) {setError(problem.message);}
+    finally {lock.current=false;setBusy(false);}
+  }
+  return <section className="goal-conversation" data-testid={'goal-status-'+runId}>
+    <strong>持续目标 · {report.phase} · 第 {report.round} / {report.config.maxRounds} 轮</strong>
+    <p>{adoptedAt?'已在本机采纳':'隔离草稿'} · 剩余 {report.remaining} 次动作 · 已改 {files.length} 个文件</p>
+    {report.reason && <p>{report.reason}</p>}
+    <p>{report.next}{!active && !adoptedAt && ' 在「自动化 → 持续目标」查看验收报告和可用操作。'}</p>
+    {active && <button type="button" className="subtle small-button" disabled={busy}
+      data-testid={'goal-task-pause-'+runId} onClick={()=>request('pause')}>暂停目标</button>}
+    {!active && !adoptedAt && files.length>0 && <button type="button" className="subtle small-button" disabled={busy}
+      data-testid={'goal-task-diff-'+runId} onClick={()=>diff?setDiff(''):request('diff')}>{diff?'收起草稿差异':'查看草稿差异'}</button>}
+    {error && <p className="inline-error" role="alert">{error}</p>}
+    {diff && <pre>{diff}</pre>}
+  </section>;
+}
+
+function ExperienceReferences({run,project,onOrigin,revision}) {
+  const scopes={task:'任务',role:'职位',project:'项目',global:'全局通用'};
+  const [expanded,setExpanded]=useState(false);
+  const [current,setCurrent]=useState(null);
+  useEffect(()=>{
+    if(!expanded) return;
+    let active=true;
+    setCurrent(null);
+    window.agentDeck?.experienceInfo?.({project}).then(info=>{
+      if(active) setCurrent(new Map(info.items.map(item=>[item.id,item])));
+    }).catch(()=>{if(active) setCurrent(new Map());});
+    return ()=>{active=false;};
+  },[project,expanded,revision]);
+  const entries=run.steps.flatMap(step=>[...(step.attemptHistory || []),step].flatMap(attempt=>
+    (attempt.experienceRefs || []).map(ref=>({step,attempt:attempt.attempt || 1,ref}))));
+  if(!entries.length) return null;
+  return <details className="text-fold experience-references" onToggle={event=>setExpanded(event.currentTarget.open)}
+    data-testid={'experience-refs-'+run.id}>
+    <summary>本轮引用的经验 · {entries.length} 次</summary>
+    {expanded && entries.map(({step,attempt,ref})=>{
+      const item=current?.get(ref.id);
+      const matches=item?.version===ref.version;
+      return <div key={step.id+'-'+attempt+'-'+ref.id}>
+        <span>{step.roleName} · 第 {attempt} 次 · {scopes[ref.scope] || '历史'}经验</span>
+        {matches && <strong>{item.topic}</strong>}
+        <code>{ref.id} · v{ref.version}</code>
+        {matches && item.scope!=='global' && item.sourceAvailable && item.threadId && item.runId && onOrigin && <button type="button" className="link-btn"
+          onClick={()=>onOrigin(item.threadId,item.runId)}>查看来源</button>}
+        {current && !matches && <span>仅保留历史标识</span>}
+      </div>;
+    })}
+  </details>;
+}
+
+export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
@@ -497,11 +583,13 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
     }
   },[thread,visible,hit]);
   return <div ref={scroll} className={'transcript'+(!thread?.runs?.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
-    {!thread?.runs?.length?<div className="welcome"><Mark large/><h2>想从哪里开始？</h2></div>:<div className="transcript-inner">{thread.runs.map(run=>{
+    {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
+    {!thread?.runs?.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}</div>:<div className="transcript-inner">{thread.runs.map(run=>{
       const steps=run.steps || [];
       const namedReview=steps.find(step=>pendingNamedReview(run,step) && retryable(thread,run,step));
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
-      const {collaboration,finalReply,saveableReply,browser,test,verification,readOnlyNote}=finalDeliveryView(run);
+      const {collaboration,finalReply,saveableReply,browser,test,verification,readOnlyNote,checklist}=finalDeliveryView(run);
+      const draftOutcome=namedDraftOutcome(run);
       const selected=hit?.runId===run.id?hit:null;
       const runHit=selected?.scope==='run'?selected:null;
       const ciRepair=run.source?.kind==='ci-repair';
@@ -524,8 +612,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
       const process=collaboration?replies.filter(step=>step!==result && !issues?.includes(step) && !running?.includes(step)):[];
       const runError=(runHit?.field==='error' || run.error && !failedDelivery &&
         run.deliveryChecks?.at(-1)?.state!=='failed' && !steps.some(step=>step.error===run.error)) &&
-        <div className="run-error">{runHit?.field==='error'?<Origin hit={runHit} record={run} anchor="run"/>:run.error}</div>;
-      const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onFile={path=>onArtifact(thread.id,path,run.proposalId)} pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
+        <div className="run-error">{runHit?.field==='error'?<>{relayReadOnly && run.relayPause && '暂停时的记录 · '}
+          <Origin hit={runHit} record={run} anchor="run"/></>:relayReadOnly && run.relayPause?.state==='paused'?
+          '交接前已暂停，原步骤和文件记录保留。请按当前交接状态处理。':run.error}</div>;
+      const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}
+        onVerification={onVerification} onInspect={onInspect} onFile={onArtifact && (path=>onArtifact(thread.id,path,run.proposalId))}
+        pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
       const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
       const gitInHeading=Boolean(result && !ciRepair && run.gitDelivery);
       const gitReadTime=gitInHeading && timeText(run.gitDelivery.pr?.checkedAt || run.gitDelivery.prCheckedAt);
@@ -553,7 +645,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
         <Icon name="file" size={13}/>保存交付记录</button>;
       const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
-          <Avatar role={step} small/>
+          <ModelIcon provider={step.provider} model={step.confirmedModel || step.model} size={22}/>
           <div className="response-content">
             <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
               {!result && step===saveableReply && copyDelivery}
@@ -570,8 +662,8 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
             <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'review-session-recovery-'+step.id}/>
             <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'summary-session-recovery-'+step.id}/>
             <AttemptHistory step={step} run={run} onVerification={onVerification}/>
-            {canTransfer && step.state==='running' && <button type="button" className="link-btn" data-testid={'transfer-'+step.id} disabled={pending} onClick={()=>onRetry(run,step,undefined,{transfer:true})}>换工具接力<Icon name="chevron" size={12}/></button>}
-            {step.toolTransfers?.length>0 && <p className="step-brief">已将步骤交接给 {providerName(step.toolTransfers.at(-1).to.provider)}</p>}
+            {canTransfer && !['relay','device'].includes(run.source?.kind) && step.state==='running' && <button type="button" className="link-btn" data-testid={'transfer-'+step.id} disabled={pending} onClick={()=>onRetry(run,step,undefined,{transfer:true})}>换工具接力<Icon name="chevron" size={12}/></button>}
+            <TransferRecords run={run} step={step} onVerification={onVerification}/>
             {step.reviewNotes?.length>0 && <p className="step-brief">{step.reviewNotes.at(-1).file} · 第 {step.reviewNotes.at(-1).startLine} 行返工</p>}
             {step===verificationReview && (reviewVerification?
               verificationLink(reviewVerification,archiveId(reviewVerification),verificationKind(reviewVerification),'',reviewContinuation):
@@ -581,6 +673,12 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         </article>;
       return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
         <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
+        <AsideSource run={run} onOrigin={onOrigin}/>
+        {run.parallel && run.source?.trialRunId && <div className="run-source">
+          <button type="button" data-testid={'trial-origin-'+run.id} onClick={()=>onOrigin(thread.id,run.source.trialRunId)}>
+            查看来源方案<Icon name="chevron" size={12}/>
+          </button>
+        </div>}
         {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" data-testid={'diff-review-origin-'+run.id} onClick={()=>{
           const source=run.source;
           const origin=thread.runs.find(item=>item.id===source.runId);
@@ -613,7 +711,7 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
         {!collaboration && <div className="responses">{replies.map(reply)}</div>}
         {result && <div className="run-priority" data-run-priority="" data-final-delivery="" data-testid={'final-result-'+run.id} data-step-id={result.id}>
           <div className="run-result-heading">
-            <h3>最终交付</h3>
+            <h3>{draftOutcome?.label || '最终交付'}</h3>
             {gitInHeading && gitEntry}
             {finalChecks.map(archivedVerification)}
             {copyDelivery}
@@ -637,16 +735,27 @@ export function Transcript({thread,onInspect,onVisual,onSource,onCapture,onArtif
           step={step} run={run} onInspect={onInspect} onVerification={onVerification}/>)}
         {run.supplements?.length>0 && <RunSupplements thread={thread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
           onRevise={onReviseSupplement} onSendNext={onSendQueuedSupplement} pending={pending}/>}
+        {run.deviceReplies?.length>0 && <DeviceReplies run={run}/>}
         {!issues && runError}
+        {run.goal && <GoalStatus key={run.goal.version} report={run.goal}/>}
+        {steps.filter(step=>step.modelDecision || step.attemptHistory?.some(item=>item.modelDecision)).map(step=><ModelDecision key={step.id} step={step}/>)}
         <RecoveryLog recovery={run.recovery} policy={run.source?.recoveryPolicy} steps={steps} testId={'recovery-log-'+run.id}/>
         {!failedDelivery && receipt}
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
+        <ExperienceReferences run={run} project={thread.project} onOrigin={onOrigin} revision={experienceRevision}/>
         {!result && readOnlyNote && <p className="run-access-note" data-testid={'run-access-note-'+run.id}>{readOnlyNote}</p>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
           {!gitInHeading && gitEntry}
           {verification && verification!==singleAutomationFailure && !verificationReview && !attentionChecks && !finalChecks.length &&
             verificationLink(verification,verification.id?undefined:archiveId(verification),verification.preReview?'审查前测试':verification.automaticReview?'自动补测':'项目验证')}
-          {onCapture && canCapture(run,steps) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
+          {onCapture && canCapture(run,steps,checklist) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
+          {onExperience && ['completed','failed'].includes(run.state) && <button type="button" className="link-btn"
+            data-testid={'experience-save-'+run.id} disabled={pending} onClick={()=>onExperience(thread.project,{threadId:thread.id,runId:run.id})}>
+            保存经验</button>}
+          {onDiscuss && <button type="button" className="link-btn" data-testid={'discuss-run-'+run.id} disabled={pending}
+            onClick={()=>onDiscuss(run)}>{isActive(run.state)?'停止并重排':'分叉讨论'}</button>}
+          {canTrial && onDiscuss && run.source?.kind==='aside' && run.state==='completed' && <button type="button" className="link-btn"
+            data-testid={'trial-run-'+run.id} disabled={pending} onClick={()=>onDiscuss(run,{trial:true})}>试改此方案</button>}
           <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}
           open={process.some(step=>step.id===selected?.stepId)?true:undefined}>
@@ -665,7 +774,12 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
   const origin=hit?<Origin hit={hit} record={step} anchor="step"/>:null;
   const parents = (step.dependsOn || []).map(id=>(run.steps||[]).find(s=>s.id===id)).filter(Boolean);
   const files=Array.isArray(step.files)?step.files:[];
-  const supplementSubmission=step.supplementSubmissions?.at(-1);
+  const received=(run.supplements || []).flatMap((item,index)=>{
+    const submissions=submissionsFor(step,item,index);
+    if(!submissions.length) return [];
+    const attempts=submissions.map(submission=>submission.attempt).filter(Boolean);
+    return [(attempts.length?`第 ${attempts.join('、')} 次 · `:'')+item.text];
+  });
   const evidence=step.changeEvidence;
   const continuation=step.originalReviewContinuation;
   const receiptInContinuation=continuation?.attempt===(step.attempt || 1) &&
@@ -685,9 +799,9 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
     </div>
     <Delivery step={step} run={run} onInspect={onInspect} details/>
     {step.goal && <div className="detail-section"><label>收到的任务</label><p>{key==='goal'?origin:step.goal}</p></div>}
-    {supplementSubmission && <details className="text-fold" data-testid={'step-supplements-'+step.id}>
-      <summary>补充要求 · 第 {supplementSubmission.attempt} 次执行</summary>
-      <pre>{run.supplements?.filter((item,index)=>hasSubmission(step,item,index)).map(item=>item.text).join('\n\n')}</pre>
+    {received.length>0 && <details className="text-fold" data-testid={'step-supplements-'+step.id}>
+      <summary>补充要求 · 已接收 {received.length} 条</summary>
+      <pre>{received.join('\n\n')}</pre>
     </details>}
     {parents.length>0 && <div className="detail-section"><label>上游交付</label><div className="parent-steps">{parents.map(p=><button key={p.id} type="button" onClick={()=>onInspect(run.id,p.id)}>{p.roleName}<Icon name="chevron" size={11}/></button>)}</div></div>}
     {step.detail && <div className="detail-section"><label>最近进度</label><p>{key==='detail'?origin:step.detail}</p></div>}

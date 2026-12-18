@@ -1,7 +1,7 @@
 'use strict';
 
 const {finalDeliveryView}=require('./final-delivery-view.cjs');
-const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {acceptanceFor,hasGoalReply}=require('./delivery-answer.cjs');
 const {completedVerificationFailure,verificationLabel}=require('./verification-results.cjs');
 
 const previewLimit=160;
@@ -23,6 +23,14 @@ function excerpt(output) {
   return end?paragraph.slice(0,boundary>=previewLimit/2?boundary:end).trimEnd()+'…':'';
 }
 
+function deliveryResult(thread,run) {
+  if(hasGoalReply(run)) {
+    if(!thread?.id) return null;
+    run=require('./project-evidence-view.cjs').evidenceRun(thread,run);
+  }
+  return finalDeliveryView(run).saveableReply || null;
+}
+
 function eligibleFinalDeliveryReply(thread,runId) {
   if(!thread || typeof runId!=='string' || !runId) return null;
   const runs=Array.isArray(thread.runs)?thread.runs:[];
@@ -32,7 +40,7 @@ function eligibleFinalDeliveryReply(thread,runId) {
   const receipt=run.deliveryChecks?.at(-1);
   if(receipt?.state==='failed') return null;
   if(run.deliveryCheckPending || acceptanceFor(run) && receipt?.state!=='passed') return null;
-  return finalDeliveryView(run).saveableReply || null;
+  return deliveryResult(thread,run);
 }
 
 function finalDeliveryExcerpt(thread,runId) {
@@ -66,7 +74,7 @@ function finalDeliveryCopy(thread,runId) {
   };
 }
 
-function automationDeliveryPreview(run,{canRetryDelivery=false}={}) {
+function automationDeliveryPreview(run,{canRetryDelivery=false}={},thread) {
   if(run.state!=='completed') return {};
   const failure=completedVerificationFailure(run);
   if(failure) return {deliveryAttention:verificationLabel(failure)+(failure.state==='interrupted'?'已中断':'失败'),
@@ -75,7 +83,7 @@ function automationDeliveryPreview(run,{canRetryDelivery=false}={}) {
   if(receipt?.state==='failed') return {deliveryAttention:receipt.detail || '交付验收未通过。'};
   if(canRetryDelivery || run.deliveryCheckPending || acceptanceFor(run) && receipt?.state!=='passed') return {};
 
-  const reply=finalDeliveryView(run).saveableReply;
+  const reply=deliveryResult(thread,run);
   const deliveryPreview=reply?.id && excerpt(reply.output);
   return deliveryPreview?{deliveryPreview}:{};
 }

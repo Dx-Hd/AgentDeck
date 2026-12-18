@@ -1,7 +1,8 @@
 import {receiptId} from '../core/history-search-content.cjs';
+import {namedDraftOutcome,checklistView,pendingChecks,verificationStatus} from '../core/final-delivery-view.cjs';
 import {projectTeamKey} from '../core/project-team.cjs';
 import {resolveStepFailureDisplay} from '../core/provider-errors.cjs';
-import {unresolvedVerifications,verificationKind} from '../core/verification-results.cjs';
+import {verificationKind} from '../core/verification-results.cjs';
 
 const isActive=state=>state==='queued' || state==='running';
 
@@ -339,7 +340,8 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   const latestWriteAt=latestWriteTime(run);
 
   const runningVerification=verifications.findLast(item=>item?.state==='running') || null;
-  const pendingVerifications=unresolvedVerifications(verifications,run);
+  const checklist=checklistView(run);
+  const pendingVerifications=pendingChecks(run,checklist);
   const failedDelivery=run.deliveryChecks?.at(-1)?.state==='failed';
   const edit=run.proposalId && Array.isArray(thread.visualEdits)
     ?thread.visualEdits.find(item=>item?.id===run.proposalId)
@@ -363,6 +365,9 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   } else if(run.state==='cancelled') {
     stageLabel='已停止';
     stageTone='warning';
+  } else if(checklist?.blocked) {
+    stageLabel='待处理 · '+checklist.detail;
+    stageTone=checklist.state==='failed'?'danger':'warning';
   } else if(run.state==='interrupted' || failedStep?.state==='interrupted') {
     stageLabel='待处理 · 已中断';
     stageTone='danger';
@@ -376,7 +381,11 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
     else stageLabel='待处理 · 执行失败';
     stageTone='danger';
   } else if(run.state==='completed') {
-    if(edit?.state==='ready' || run.parallel?.state==='validated') {
+    const draft=namedDraftOutcome(run);
+    if(draft) {
+      stageLabel=draft.label;
+      stageTone=draft.tone;
+    } else if(edit?.state==='ready' || run.parallel?.state==='validated') {
       stageLabel='待采纳';
       stageTone='warning';
     } else if(totalSteps>0 && steps.every(step=>step?.state==='completed' || step?.state==='skipped')) {
@@ -392,7 +401,14 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   }
 
   const {record:boundReceipt,recordId:boundReceiptId}=resolveBoundReceipt(run,steps,latestStep,pendingVerifications,latestWriteAt);
-  const {receiptLabel,receiptTone,hasReceipt}=receiptDisplay(boundReceipt);
+  const showChecklist=checklist && !isLive && (checklist.blocked ||
+    run.state==='completed' && !pendingVerifications.length);
+  const {receiptLabel,receiptTone,hasReceipt}=showChecklist
+    ?{receiptLabel:checklist.blocked?verificationStatus[checklist.state]:checklist.detail,
+      receiptTone:checklist.blocked?stageTone:'success',hasReceipt:Boolean(run.deliveryChecks?.length)}
+    :receiptDisplay(boundReceipt);
+  const targetId=showChecklist?checklist.items.find(item=>item.condition.required!==false &&
+    item.state===checklist.state && item.evidence?.verificationId)?.evidence.verificationId:boundReceiptId;
 
   const ran=Boolean(latestStep && latestStep.state!=='queued' &&
     (Number.isFinite(latestStep.startedAt) || latestStep.state==='completed'));
@@ -414,6 +430,6 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
     receiptTone,
     timing,
     inspectTarget:{runId:run.id,stepId:latestStep?.id || null},
-    verificationTarget:{runId:run.id,recordId:boundReceiptId},
+    verificationTarget:{runId:run.id,recordId:targetId},
   };
 }

@@ -3,9 +3,9 @@
 const {diffRows,stepChanges,unlabeledDiffFile}=require('./diff-lines.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
 const {requiredTestError,reviewContinuationError,reReviewTarget}=require('./project-verification.cjs');
-const {ordinaryCollaboration,readOnlyExecutionNote,taskTitle}=require('./final-delivery-view.cjs');
+const {ordinaryCollaboration,readOnlyExecutionNote,namedDraftOutcome,taskTitle,checklistView,pendingChecks}=require('./final-delivery-view.cjs');
 const {finalDeliveryPreview}=require('./automation-delivery-preview.cjs');
-const {unresolvedVerifications,verificationFailed,verificationKey,verificationLabel,verificationKind,reusablePreReviewReceipt,
+const {verificationFailed,verificationKey,verificationLabel,verificationKind,reusablePreReviewReceipt,
   isReviewCombination,isInterruptedReviewReceipt,interruptedReviewProgress,reviewInterruptionReason,reviewStageTimings}=require('./verification-results.cjs');
 const {reviewReceiptSummary}=require('./project-test-log.cjs');
 const {runningReviewStage}=require('./review-stage-progress.cjs');
@@ -230,14 +230,34 @@ function antigravityWriteConflictFiles(step,project='') {
   }));
 }
 
+function inactiveGoalDetail(run,isLatest) {
+  const goal=run.goal;
+  if(goal?.state==='paused' && require('./goal-plan.cjs').pauseDeadline(run)<=Date.now())
+    return (isLatest?'持续目标':'旧轮次')+'已截止 · 可核对记录或取消目标，继续工作请新建目标';
+  if(isLatest) return '';
+  if(goal?.state==='paused') return goal.stage==='proof'?'旧轮次待复核证据 · 可查看记录或取消目标':'旧轮次已暂停 · 可查看记录或取消目标';
+  if(goal?.state==='passed' && goal.files?.length && !goal.adoptedAt && !goal.retainedAt) {
+    return '旧轮次草稿 · 核对差异并决定是否保留，不能写回项目';
+  }
+  return '';
+}
+
 function runEntry(run,edit,isLatest,project='') {
+  if(run.goal?.state==='unverified') return {kind:'run',status:'review',panel:'delivery',
+    detail:'持续目标的证据或授权待核对',at:run.finishedAt};
+  if(run.goal?.state==='paused' || run.goal?.state==='passed' && run.goal.files?.length && !run.goal.adoptedAt && !run.goal.retainedAt) {
+    const status=run.goal.state==='passed'?'adopt':run.goal.stage==='proof'?'review':'attention';
+    const detail=inactiveGoalDetail(run,isLatest) ||
+      (run.goal.state==='paused'?'持续目标暂停 · '+run.goal.reason:'持续目标达标 · 等待本机采纳');
+    return {kind:'run',status,panel:'delivery',detail,at:run.finishedAt};
+  }
   const verification=run.verifications?.at(-1);
   if(verification?.reReview && verification.state==='running') {
     return {kind:'run',status:'running',panel:'verification',detail:'重新验证并复审 · 运行项目测试',
       recordId:verification.id,at:verification.startedAt};
   }
   const pendingFailure=verification?.state==='running' && isLatest && ordinaryCollaboration(run) &&
-    unresolvedVerifications(run.verifications,run)[0];
+    pendingChecks(run)[0];
   if(pendingFailure) return verificationReview(run,pendingFailure);
   if(run.state==='queued' || run.state==='running') {
     const step=run.steps?.find(item=>item.state===run.state);
@@ -257,7 +277,17 @@ function runEntry(run,edit,isLatest,project='') {
     return {kind:'run',status:'running',panel:'verification',detail:'运行项目验证',recordId:verification.id,at:verification.startedAt};
   }
 
+  const checklist=isLatest && checklistView(run);
+  if(checklist?.blocked) {
+    return {kind:'run',status:'review',panel:'delivery',detail:checklist.detail,at:checklist.checkedAt};
+  }
   if(run.state==='completed') {
+    const draft=namedDraftOutcome(run);
+    if(draft && draft.status!=='completed') {
+      const [remaining]=pendingChecks(run,checklist);
+      if(remaining) return verificationReview(run,remaining);
+      return {kind:'run',status:draft.status,panel:'named-draft',detail:draft.label};
+    }
     const configuredReview=parallel && latestReview(parallel);
     if(configuredReview) return configuredReview;
     if(edit?.state==='ready' && edit.files?.length) {
@@ -271,7 +301,7 @@ function runEntry(run,edit,isLatest,project='') {
   const branch=run.state==='failed' && parallel && run.steps?.find(step=>step.failure?.kind==='delivery');
   if(branch) return {kind:'parallel',status:'review',stepId:branch.id,detail:'需要复核职位交付',at:branch.finishedAt};
   const delivery=run.deliveryChecks?.at(-1);
-  if(delivery?.state==='failed') {
+  if(!checklist && delivery?.state==='failed') {
     return {kind:'run',status:'review',panel:'delivery',detail:'需要复核交付条件',at:delivery.checkedAt};
   }
   if(run.requiredTest && run.steps?.length && run.steps.every(step=>step.state==='completed')) {
@@ -333,7 +363,7 @@ function runEntry(run,edit,isLatest,project='') {
   }
   if(parallel?.state==='failed') return {kind:'parallel',status:'attention',detail:'需要检查合并预览',at:run.finishedAt};
 
-  const [remaining]=unresolvedVerifications(run.verifications,run);
+  const [remaining]=pendingChecks(run,checklist);
   if(remaining) return verificationReview(run,remaining);
   return null;
 }
@@ -354,6 +384,7 @@ function completionTime(run,edit) {
   const finished=Number.isFinite(run.finishedAt) && run.finishedAt>0?run.finishedAt:
     (run.steps || []).reduce((at,step)=>Math.max(at,Number.isFinite(step.finishedAt)?step.finishedAt:0),0);
   return Math.max(finished,receipt?.checkedAt || 0,edit?.acceptedAt || 0,applied?.at || 0,projectCheck?.finishedAt || 0,
+    run.namedDraft?.state==='adopted'?validTime(run.namedDraft.acceptedAt) || 0:0,
     verificationResolvedAt(run.verifications),
     run.requiredTest && run.verifications?.findLast(item=>item?.kind==='test' && item.required && item.scriptId===run.requiredTest)?.finishedAt || 0);
 }
@@ -451,9 +482,13 @@ function getTaskBoard(threads,options,removedProjects=[],context=null) {
       if(!run?.id) continue;
       const candidate=run.proposalId && edits.get(run.id);
       const edit=candidate?.id===run.proposalId?candidate:null;
-      const completedAt=recent?completionTime(run,edit):0;
-      const completedDetail=completedAt?readOnlyExecutionNote(run):'';
-      let entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed',...(completedDetail?{detail:completedDetail}:{})}):runEntry(run,edit,run===latest,thread.project || '');
+      const goal=run.goal && (run.goal.state==='passed' || require('./goal-plan.cjs').incompleteHistory(run))?
+        require('./project-evidence-view.cjs').evidenceRun(thread,run).goal:run.goal;
+      const checked=goal===run.goal?run:Object.create(run,{goal:{value:goal}});
+      const completedAt=recent?completionTime(checked,edit):0;
+      const completedDetail=completedAt?[namedDraftOutcome(run)?.label || readOnlyExecutionNote(run),
+        checklistView(run)?.detail].filter(Boolean).join(' · '):'';
+      let entry=recent?(completedAt && {at:completedAt,kind:'run',status:'completed',...(completedDetail?{detail:completedDetail}:{})}):runEntry(checked,edit,run===latest,thread.project || '');
       const reReview=recent?undefined:reReviewTarget(thread,run)?.preview;
       if(reReview) {
         const verification=run.verifications?.at(-1);
@@ -515,4 +550,4 @@ function getTaskBoard(threads,options,removedProjects=[],context=null) {
   });
 }
 
-module.exports={getTaskBoard};
+module.exports={getTaskBoard,inactiveGoalDetail};

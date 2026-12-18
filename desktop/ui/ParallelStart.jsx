@@ -3,6 +3,7 @@ import PluginDialog from './PluginDialog.jsx';
 import {Icon,useProviderName} from './components.jsx';
 import {ModelField,EffortField,useVisibleCatalogs} from './ModelChoices.jsx';
 import {readConditions} from './DeliveryConditions.jsx';
+import {excerpt} from '../core/run-context.cjs';
 
 const writable=roles=>roles.filter(role=>role.enabled!==false && role.access==='write');
 const assignment=roleId=>({key:crypto.randomUUID(),roleId:roleId || '',goal:'',provider:'',model:'',effort:''});
@@ -20,12 +21,14 @@ function prepareAssignment(item,index) {
   }
   return result;
 }
-export function newParallelDraft(roles) {
+export function newParallelDraft(roles,{trial=false}={}) {
   const writers=writable(roles);
-  return {title:'',assignments:[assignment(writers[0]?.id),assignment((writers[1] || writers[0])?.id)]};
+  const assignments=[assignment(writers[0]?.id)];
+  if(!trial) assignments.push(assignment((writers[1] || writers[0])?.id));
+  return {title:'',assignments};
 }
 
-export default function ParallelStart({value,onChange,roles,tools,catalogs,project,onProject,onStart,onClose}) {
+export default function ParallelStart({value,onChange,roles,tools,catalogs,project,onProject,onStart,onClose,discussion}) {
   const providerName=useProviderName();
   const writers=writable(roles);
   const [pending,setPending]=useState(false),[error,setError]=useState('');
@@ -42,16 +45,20 @@ export default function ParallelStart({value,onChange,roles,tools,catalogs,proje
     if(lock.current || !ready) return;
     lock.current=true;setPending(true);setError('');
     try {
-      await onStart({title:value.title.trim(),assignments:entries.map(prepareAssignment)});
+      await onStart({title:value.title.trim(),assignments:entries.map(prepareAssignment),...(discussion?{trialRunId:discussion.id}:{})});
       onClose();
     } catch(problem) {setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,''));}
     finally {lock.current=false;setPending(false);}
   }
-  return <PluginDialog title="并行试改" testId="parallel-dialog" busy={pending} onClose={onClose} actions={<>
+  return <PluginDialog title={discussion?'试改此方案':'并行试改'} testId="parallel-dialog" busy={pending} onClose={onClose} actions={<>
     <button type="button" className="subtle" disabled={pending} onClick={onClose}>关闭</button>
-    <button type="submit" form="parallel-start-form" className="primary" disabled={pending || !ready} data-testid="parallel-start">{pending?'正在准备…':'开始并行试改'}</button></>}>
+    <button type="submit" form="parallel-start-form" className="primary" disabled={pending || !ready} data-testid="parallel-start">{pending?'正在准备…':discussion?'在独立副本试改':'开始并行试改'}</button></>}>
     <form id="parallel-start-form" onSubmit={submit} className="parallel-start-form"><fieldset disabled={pending}>
-      <p className="parallel-start-note">在同一份项目基线上分别试改。可以给同一职位安排不同目标，结果确认采纳后才写入原项目。</p>
+      {discussion?<><p className="parallel-start-note">只试改这一个方案，不合并其他方案。请重新填写允许修改的目标。副本以开始试改时的原项目为准；验证并确认采纳前不会写回。受管文件变化后需要重新试改。</p>
+        <details className="text-fold" data-testid="trial-reference">
+          <summary>只读讨论 · {excerpt(discussion.prompt,80)}</summary>
+          <pre>{excerpt(discussion.steps[0]?.output,4000)}</pre>
+        </details></>:<p className="parallel-start-note">在同一份项目基线上分别试改。可以给同一职位安排不同目标，结果确认采纳后才写入原项目。</p>}
       {project?<p className="parallel-project"><Icon name="folder" size={14}/>{project}</p>:<button type="button" className="subtle small-button" onClick={onProject}><Icon name="folder" size={14}/>选择项目文件夹</button>}
       <label className="field">任务名称（选填）<input maxLength={400} data-testid="parallel-title" value={value.title} onChange={e=>onChange({...value,title:e.target.value})} placeholder="例如，优化搜索体验"/></label>
       {!writers.length && <p className="inline-error">请先在职位管理中启用有文件修改权限的职位。</p>}
@@ -83,7 +90,7 @@ export default function ParallelStart({value,onChange,roles,tools,catalogs,proje
           </div>}
         </section>;
       })}
-      {entries.length<4 && <button type="button" className="subtle small-button" data-testid="parallel-add" onClick={()=>onChange({...value,
+      {!discussion && entries.length<4 && <button type="button" className="subtle small-button" data-testid="parallel-add" onClick={()=>onChange({...value,
         assignments:[...entries,assignment((writers.find(writer=>!entries.some(item=>item.roleId===writer.id)) || writers[0])?.id)]})}><Icon name="plus" size={14}/>添加目标</button>}
       {error && <p className="inline-error" role="alert" data-testid="parallel-start-error">{error}</p>}
     </fieldset></form>

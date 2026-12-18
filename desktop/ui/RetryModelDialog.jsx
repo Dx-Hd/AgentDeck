@@ -1,11 +1,14 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Icon, useProviderName, providerOptions, timeText} from './components.jsx';
 import {EffortField, ModelField, effortName, matchingCheck, useVisibleCatalogs} from './ModelChoices.jsx';
+import {stepModelDisplay} from './step-model-display.mjs';
+import {TransferPreview} from './RunContext.jsx';
 
 export default function RetryModelDialog({request,tools,checks,catalogs,onSubmit,onClose}) {
   const providerName=useProviderName();
   const dialog=useRef(null);
-  const {step}=request;
+  const {step,run}=request;
+  const model=stepModelDisplay(step,{isCurrent:true,providerName,effortName});
   const original=step.requestedProfile || {provider:step.provider,model:step.model || '',effort:step.effort || ''};
   function choiceFor(provider) {
     if(provider===original.provider) return original;
@@ -50,10 +53,11 @@ export default function RetryModelDialog({request,tools,checks,catalogs,onSubmit
     <form onSubmit={submit}>
       <div className="dialog-head"><h2 id="retry-model-title">{request.transfer?'换工具接力':'换模型重试'}</h2><button className="icon-btn" type="button" aria-label="关闭" onClick={onClose} disabled={sending}><Icon name="close"/></button></div>
       <div className="dialog-body">
-        <div className="retry-context"><strong>{step.roleName}</strong><span>{step.access==='write'?'可修改项目文件':'只读'}</span>
-          <p>上次使用 {providerName(step.provider)} · {step.model || 'CLI 默认'}{step.effort?' · '+effortName(step.effort):''}</p>
+        {request.transfer?<TransferPreview run={run} step={step} choice={choice}/>:<div className="retry-context"><strong>{step.roleName}</strong><span>{step.access==='write'?'可修改授权文件':'只读'}</span>
+          <p>{model.providerLabel} · 请求模型 {model.requestedModelText} · 思考程度 {model.requestedEffortText}</p>
+          <p>工具回报模型 {model.actualModelText} · 思考程度 {model.actualEffortText}</p>
           {step.error && <p className="retry-error-text">{step.error}</p>}
-        </div>
+        </div>}
         <label className="field">执行工具<select autoFocus value={choice.provider} disabled={sending} data-testid="retry-provider" onChange={e=>setChoice(choiceFor(e.target.value))}>
           {providerOptions(tools).map(p=><option key={p.id} value={p.id} disabled={p.access && !p.access.includes(step.access)}>{providerName(p.id)}</option>)}
         </select></label>
@@ -63,7 +67,7 @@ export default function RetryModelDialog({request,tools,checks,catalogs,onSubmit
         </fieldset>
         {tool && !tool.available && <p className="inline-error">{tool.detail || '请先在「工具连接」配置这个 CLI。'}</p>}
         {matchesCheck && <p className="retry-last-check"><Icon name="clock" size={13}/>这个模型上次实测成功于 {timeText(check.finishedAt)}</p>}
-        <p className="retry-scope">{request.transfer?'当前步骤会先结束这次调用，再把已完成的进度、改动和验收记录交给新工具。':'这次重试和该步骤委派后的续办会使用所选模型。已完成的交付会带入新会话。'}</p>
+        <p className="retry-scope">{request.transfer?'先结束当前调用，再按原权限从中断处接手。交接时会重新记录已知改动，原验证结果仅供参考。':'这次重试和该步骤委派后的续办会使用所选模型。已完成的交付会带入新会话。'}</p>
         {error && <p className="inline-error" role="alert">{error}</p>}
       </div>
       <div className="dialog-actions"><button type="button" className="subtle" onClick={onClose} disabled={sending}>取消</button>

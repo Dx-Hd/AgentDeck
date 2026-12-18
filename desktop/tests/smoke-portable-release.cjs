@@ -60,11 +60,13 @@ try {
     const bundle=path.join(app,'resources','app'),{Store}=require(path.join(bundle,'desktop/core/store.cjs'));
     const store=new Store(path.join(profile,'workspace.sqlite'));
     try {store.set('tools',{codex:path.join(root,'absent-codex.exe'),antigravity:path.join(root,'absent-agy.exe')});} finally {store.close();}
-    const runtime=await nativeRestart({bundle,profile,project:fixture,wait,env:{...process.env,AGENTDECK_SAMPLE_ROOT:path.join(root,'sample')},
+    const runtime=await nativeRestart({bundle,profile,project:fixture,wait,env:{...process.env,AGENTDECK_RELAY_TRIAL:'1',AGENTDECK_SAMPLE_ROOT:path.join(root,'sample')},
       check:async(dom,exe)=>{
         const click=async id=>{await wait(id,()=>dom(id=>{const n=document.querySelector('[data-testid="'+id+'"]');if(n&&!n.disabled&&n.getClientRects().length){n.click();return true;}return false;},id));};
         const state=await dom(()=>window.agentDeck.workspaceState());
         assert.equal(state.version,manifest.version);assert.ok(state.roles.some(r=>r.id==='developer'));
+        const {handoff,eventSync,mobile,projectHandoff,publicEventSync,iphoneSharing}=state.features;
+        assert.deepEqual([handoff,eventSync,mobile,projectHandoff,publicEventSync,iphoneSharing],[false,false,false,true,true,true]);
         const screens={};
         for(const id of ['roles','workflows','automations','plugins','tools','search']) {
           await click('nav-'+id);
@@ -78,7 +80,7 @@ try {
         await click('settings-back');await click('new-thread');
         await wait('并行试改',()=>dom(()=>Boolean(document.querySelector('[data-testid="composer-parallel"]')?.getClientRects().length)));
         assert.equal((await dom(()=>window.agentDeck.workspaceState())).threads.length,0);
-        return {exeSHA256:hash(exe),version:state.version,roles:state.roles.length,screens,appearance:true,parallelComposer:true,createdConversations:0};
+        return {exeSHA256:hash(exe),version:state.version,roles:state.roles.length,screens,standardFeatures:true,appearance:true,parallelComposer:true,createdConversations:0};
       }});
     const report={version:manifest.version,archive:path.basename(zip),archiveBytes:fs.statSync(zip).size,sha256:hash(zip),verifiedFiles:names.length,runtime};
     fs.writeFileSync(path.resolve(reportFile),JSON.stringify(report,null,2)+'\n');

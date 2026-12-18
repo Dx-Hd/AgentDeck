@@ -86,18 +86,21 @@ function VisualChanges({thread,choice,project,onBack,onReview}) {
   </div>;
 }
 
-export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose,environment,children,roles,visualFocus,onVisualSubmit,onVisualAccept,onVisualDiscard,onRetry,onReview,onOpenVerification,overviewBack}) {
+export function ProjectPanel({project,thread,runId,stepId,inspectRequest,initialChoice,onTabSelect,onClose,environment,children,roles,visualFocus,onVisualSubmit,onVisualAccept,onVisualDiscard,onRetry,onReview,onOpenVerification,overviewBack}) {
   const pending=(thread?.visualEdits || []).filter(item=>item.state==='ready').length;
   const deliveryRun=thread?.runs.find(item=>item.id===runId) || thread?.runs.at(-1);
-  const initialPreview=Boolean(visualFocus?.id || visualFocus?.open);
-  const [tab,setTab]=useState(()=>visualFocus?.diff?'diff':initialPreview?'preview':inspectRequest?.panel || 'environment');
+  const restored=initialChoice?.proposalId && thread?.visualEdits?.find(item=>item.id===initialChoice.proposalId);
+  const initialTab=initialChoice?.proposalId && !restored?'preview':initialChoice?.tab;
+  const initialPreview=initialTab?initialTab==='preview':Boolean(visualFocus?.id || visualFocus?.open);
+  const [tab,setTab]=useState(()=>initialTab || (visualFocus?.diff?'diff':initialPreview?'preview':inspectRequest?.panel || 'environment'));
   const [expanded,setExpanded]=useState(false);
   const [previewOpened,setPreviewOpened]=useState(initialPreview);
   const [verificationOpened,setVerificationOpened]=useState(false);
   const [parallelOpened,setParallelOpened]=useState(false);
   useEffect(()=>{if(tab==='verification')setVerificationOpened(true);},[tab]);
   useEffect(()=>{if(tab==='parallel')setParallelOpened(true);},[tab]);
-  const [visualDiff,setVisualDiff]=useState(()=>visualFocus?.diff?{id:visualFocus.id}:null);
+  const [visualDiff,setVisualDiff]=useState(()=>restored?{id:restored.id,file:restored.target.file}:
+    !initialTab && visualFocus?.diff?{id:visualFocus.id}:null);
   const group=useId();
   const prior=useRef({inspectRequest,runId,stepId,visualFocus});
   useEffect(()=>{
@@ -117,6 +120,7 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
     if(id==='preview') setPreviewOpened(true);
     if(id==='verification') setVerificationOpened(true);
     if(id==='diff') setVisualDiff(null);
+    onTabSelect?.(id);
     setTab(id);
   }
   function keyDown(e,index) {
@@ -140,7 +144,7 @@ export function ProjectPanel({project,thread,runId,stepId,inspectRequest,onClose
       {tab==='run' && children}
       {(parallelOpened || tab==='parallel') && <div className="project-parallel-slot" hidden={tab!=='parallel'}><ParallelPane key={scope} project={project} thread={thread} runId={runId} request={inspectRequest} visible={tab==='parallel'} onReview={onReview}/></div>}
       {(verificationOpened || tab==='verification') && <div className="project-verification-slot" hidden={tab!=='verification'}><VerificationPane key={scope} project={project} thread={thread} runId={runId} request={inspectRequest} visible={tab==='verification'}/></div>}
-      {previewOpened && <div className="project-preview-slot" hidden={tab!=='preview'}><VisualPreview key={scope} project={project} thread={thread} roles={roles} visible={tab==='preview'} visualFocus={visualFocus} onVisualSubmit={onVisualSubmit} onVisualAccept={onVisualAccept} onVisualDiscard={onVisualDiscard} onRetry={onRetry} onDiff={(id,file)=>{setVisualDiff({id,file});setTab('diff');}}/></div>}
+      {previewOpened && <div className="project-preview-slot" hidden={tab!=='preview'}><VisualPreview key={scope} project={project} thread={thread} roles={roles} visible={tab==='preview'} visualFocus={visualFocus} onVisualSubmit={onVisualSubmit} onVisualAccept={onVisualAccept} onVisualDiscard={onVisualDiscard} onRetry={onRetry} onDiff={(id,file)=>{onTabSelect?.('diff',id);setVisualDiff({id,file});setTab('diff');}}/></div>}
       {tab==='diff' && (visualDiff?<VisualChanges key={scope+'|'+visualDiff.id} thread={thread} choice={visualDiff} project={project} onBack={()=>selectTab('preview')} onReview={onReview}/>:
         <DiffPane key={scope+'|'+runId+'|'+(inspectRequest?.diffRevision || 0)} project={project} thread={thread}
           runId={runId} stepId={stepId} file={inspectRequest?.file} location={inspectRequest?.location} onReview={onReview}/>)}

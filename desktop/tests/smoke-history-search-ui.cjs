@@ -1,9 +1,10 @@
 'use strict';
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'右侧副屏';
 
 // Real release UI and search worker with an owned temporary profile; delay replies to exercise races.
 // Electron --user-data-dir=%TEMP%/agentdeck-search-ui-<32 hex>/profile
 const {app,BrowserWindow,dialog,ipcMain,screen}=require('electron');
-const {parseDisplayConfig}=require('./fixtures/windows-ui-display.cjs');
+const {assertTestDisplay,parseDisplayConfig}=require('./fixtures/windows-ui-display.cjs');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
 const {once}=require('node:events'),{createServer}=require('node:http');
 const {DatabaseSync}=require('node:sqlite');
@@ -652,11 +653,12 @@ async function verify() {
   const checkDisplay=displayId!==null && preserveFocus;
   function paginationWindowEvidence(scenario='分页恢复') {
     const bounds=win.getBounds(),display=screen.getDisplayMatching(bounds),primary=screen.getPrimaryDisplay();
-    assert.equal(display.id,displayId,`${scenario}窗口应在配置的副屏`);
-    assert.ok(display.id!==primary.id && display.bounds.x>primary.bounds.x,`${scenario}窗口应在主屏右侧`);
+    assert.equal(display.id,displayId,`${scenario}窗口应在配置的${process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'副屏'}`);
+    if(process.env.AGENTDECK_UI_TEST_PRIMARY!=='1') assert.notEqual(display.id,primary.id,`${scenario}窗口应在主屏右侧`);
+    assertTestDisplay(display,primary,{fullRight:false});
     assert.equal(win.isVisible(),true,`${scenario}期间窗口应可见`);
     assert.equal(win.isFocused(),false,`${scenario}期间窗口应保持未激活`);
-    return `右侧副屏 ${display.id}（屏幕 x=${display.bounds.x}，主屏 x=${primary.bounds.x}），窗口 (${bounds.x},${bounds.y},${bounds.width},${bounds.height}) 可见且未激活`;
+    return `${displayLabel} ${display.id}（屏幕 x=${display.bounds.x}，主屏 x=${primary.bounds.x}），窗口 (${bounds.x},${bounds.y},${bounds.width},${bounds.height}) 可见且未激活`;
   }
   let windowEvidence='';
   try {
@@ -1019,6 +1021,7 @@ async function verify() {
   {
     const scriptId='npm:test:review',runIds=['script-search-first','script-search-second'];
     const rounds=['第 1 轮','第 2 轮'];
+    let scriptWindowEvidence='',visibleScriptHits=0;
     const rows=()=>dom(()=>[...document.querySelectorAll('[data-result-index]')]
       .map(row=>({button:row.dataset.testid,run:row.dataset.runId,origin:row.querySelector('.history-result-origin').textContent,
         selected:row.classList.contains('current')})));
@@ -1027,27 +1030,49 @@ async function verify() {
       const origin=`${round} · ${path.basename(project)}`;
       const row=(await rows()).find(row=>row.origin===origin);
       assert.ok(row,origin);
+      const checkWindow=checkDisplay && term===scriptId;
+      if(checkWindow) paginationWindowEvidence('脚本标识搜索');
       await click(row.button);await present(match);
       assert.equal(await read('verification-run','value'),verificationRun);
       assert.deepEqual(await dom(()=>{
         const marks=document.querySelectorAll('[data-testid="history-search-match"]'),mark=marks[0];
         return [marks.length,mark.dataset.runId,mark.dataset.recordId,mark.textContent,mark.closest('code')?.dataset.testid];
       }),[1,verificationRun,record,term,fieldTestId]);
+      if(checkWindow) {
+        scriptWindowEvidence=paginationWindowEvidence('脚本标识搜索');
+        visibleScriptHits++;
+      }
       await shortcut();await present(input);await present(count);
       assert.equal((await rows()).find(row=>row.selected)?.origin,origin);
     }
-    await shortcut();await present(input);
-    await type(projectFilter,'');
-    await query(scriptId);
-    assert.match(await read(count),/共 3 个匹配/);
-    await type(projectFilter,project);
-    for(const field of ['all','verification']) {
-      for(const [i,verificationRun] of runIds.entries()) {
-        await query(scriptId,field);
-        await waitForPage('1–2');
-        assert.deepEqual((await rows()).map(row=>row.origin),rounds.map(round=>`${round} · ${path.basename(project)}`));
-        await openTestHit(rounds[i],verificationRun,scriptId,'verification-script-id-'+verificationRun+'-receipt');
+    const restoreHiddenWindow=checkDisplay && !win.isVisible();
+    try {
+      if(restoreHiddenWindow) {
+        win.showInactive();
+        await wait('脚本标识搜索窗口可见',()=>win.isVisible());
       }
+      await shortcut();await present(input);
+      await type(projectFilter,'');
+      await query(scriptId);
+      assert.match(await read(count),/共 3 个匹配/);
+      await type(projectFilter,project);
+      for(const field of ['all','verification']) {
+        for(const [i,verificationRun] of runIds.entries()) {
+          await query(scriptId,field);
+          await waitForPage('1–2');
+          assert.deepEqual((await rows()).map(row=>row.origin),rounds.map(round=>`${round} · ${path.basename(project)}`));
+          await openTestHit(rounds[i],verificationRun,scriptId,'verification-script-id-'+verificationRun+'-receipt');
+        }
+      }
+    } finally {
+      if(restoreHiddenWindow) {
+        win.hide();
+        await wait('脚本标识搜索窗口恢复隐藏',()=>!win.isVisible());
+      }
+    }
+    if(checkDisplay) {
+      assert.equal(visibleScriptHits,4);
+      console.log('PASS · 脚本标识搜索专项：全部字段和验证记录各打开两轮，四次均在'+scriptWindowEvidence+'。');
     }
     await query('npm run test:review','verification');
     assert.deepEqual((await rows()).map(row=>row.run),runIds);

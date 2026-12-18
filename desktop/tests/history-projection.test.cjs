@@ -10,6 +10,35 @@ const {Engine}=require('../core/engine.cjs');
 const {Store}=require('../core/store.cjs');
 const {projectTeamKey}=require('../core/project-team.cjs');
 
+test('历史摘要区分执行状态与缺证，搜索可按原路径定位逐项配置及不同轮次的证据',()=>{
+  const {HistoryProjection}=require('../core/history-projection.cjs');
+  const {searchContent}=require('../core/history-search-content.cjs');
+  const run={id:'run',state:'failed',acceptance:{version:1,items:[
+    {id:'file',kind:'file',text:'文件要求',path:'结果.md',required:true},
+    {id:'page',kind:'browser',text:'网络分支',url:'http://localhost',required:true,steps:[
+      {action:'fill',selector:'#search',value:'私密输入'},{action:'assertText',selector:'#error',value:'网络错误'}]},
+  ]},deliveryChecks:[
+    {checkedAt:10,state:'failed',items:[{id:'page',state:'failed',detail:'旧分支错误'}]},
+    {checkedAt:20,state:'unverified',items:[{id:'page',state:'unverified',verificationId:'browser-id',detail:'未执行'},
+      {id:'file',state:'passed',sha256:'摘要'}]},
+  ]};
+  const thread={id:'thread',project:'C:/project',runs:[run]};
+  const history=new HistoryProjection({threads:new Map([[thread.id,thread]])});
+  const summary=history.summary(thread.id);
+  assert.equal(summary.latestRunState,'failed');
+  assert.equal(summary.latestDeliveryState,'unverified');
+  assert.doesNotMatch(JSON.stringify(summary),/网络分支|browser-id/);
+  const entries=searchContent(thread);
+  for(const value of ['文件要求','结果.md','网络分支','网络错误','旧分支错误','未执行','browser-id','摘要']) {
+    const {location}=entries.find(entry=>entry.value===value);
+    assert.equal(location.scope,'delivery');
+    assert.equal(location.valuePath.reduce((object,key)=>object[key],thread),value);
+  }
+  assert.equal(entries.find(entry=>entry.value==='旧分支错误').location.recordId,'10');
+  assert.equal(entries.find(entry=>entry.value==='未执行').location.recordId,'20');
+  assert.ok(!entries.some(entry=>entry.value==='私密输入'));
+});
+
 async function fixture(t,adapters={}) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-history-')),project=path.join(root,'project'),database=path.join(root,'workspace.sqlite');
   await fs.mkdir(project);

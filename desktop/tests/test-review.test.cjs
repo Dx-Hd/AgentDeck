@@ -675,6 +675,7 @@ test('round-345 shape: 64KiB truncation retains hidden-group schedule and window
   const visibility = 'PASS · 隔离副屏不激活模式下日志回归保持真实隐藏窗口（win.isVisible() === false）。';
   const receiptSearch = 'PASS · 回执 ID 搜索专项：通过复制摘要定位原回执；右侧副屏 413813444 可见且未激活，专项结束恢复隐藏。';
   const historySearch = 'PASS · 历史搜索恢复专项：右侧副屏 413813444（屏幕 x=2560，主屏 x=0），窗口 (2744,106,1160,760) 可见且未激活。';
+  const scriptSearch = 'PASS · 脚本标识搜索专项：全部字段和验证记录各打开两轮，四次均在右侧副屏 413813444（屏幕 x=2560，主屏 x=0），窗口 (2744,106,1160,760) 可见且未激活。';
   const boardFailureWindow = 'PASS · 看板失败摘要窗口专项：复制后窗口在右侧副屏 413813444 可见，win.isFocused() === false，专项结束恢复隐藏。';
   const summaryFiles = 'PASS · 运行摘要导出专项：.agentdeck-overview-test/run-AbCdEf/（排队时.md、开始执行后.md）';
   const triggerSummaryFiles = 'PASS · 运行摘要触发方式专项：.agentdeck-overview-test/run-GhIjKl/（运行摘要.md、定时跳过摘要.md）';
@@ -689,7 +690,7 @@ test('round-345 shape: 64KiB truncation retains hidden-group schedule and window
       // Match the saved 345 tail while placing the missing evidence in the omitted middle.
       for (let i = 0; i < 40; i++) process.stdout.write('[Windows UI] warmup ' + 'w'.repeat(80) + '\\n');
       process.stdout.write('[Windows UI] 测试显示器 413813444 · 不激活模式（不验证系统前台焦点）\\n');
-      process.stdout.write(${JSON.stringify([group, visibility, receiptSearch, historySearch, boardFailureWindow, summaryFiles, triggerSummaryFiles, browserDelivery, browserDeliveryFiles, ''].join('\n'))});
+      process.stdout.write(${JSON.stringify([group, visibility, receiptSearch, historySearch, scriptSearch, boardFailureWindow, summaryFiles, triggerSummaryFiles, browserDelivery, browserDeliveryFiles, ''].join('\n'))});
       const padLine = '[Windows UI] middle trace ' + 'm'.repeat(120) + '\\n';
       const padCount = Math.ceil((${maxLog} + 8192) / padLine.length);
       for (let i = 0; i < padCount; i++) process.stdout.write(padLine);
@@ -711,7 +712,7 @@ test('round-345 shape: 64KiB truncation retains hidden-group schedule and window
   assert.equal(result.boundedOutput.length, maxLog);
   const truncation = testLogTruncation(result.boundedOutput);
   assert.ok(truncation);
-  for (const line of [group, visibility, historySearch, boardFailureWindow, summaryFiles, triggerSummaryFiles, browserDelivery, browserDeliveryFiles]) {
+  for (const line of [group, visibility, historySearch, scriptSearch, boardFailureWindow, summaryFiles, triggerSummaryFiles, browserDelivery, browserDeliveryFiles]) {
     assert.ok(result.stdout.split('\n').includes(line));
     assert.ok(!result.boundedOutput.split('\n').includes(line));
   }
@@ -739,6 +740,7 @@ test('round-345 shape: 64KiB truncation retains hidden-group schedule and window
   assert.ok(summary.diagnostics.windowsEvidence.some(line => line.includes('win.isVisible() === false')));
   assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${receiptSearch}`));
   assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${historySearch}`));
+  assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${scriptSearch}`));
   assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${boardFailureWindow}`));
   assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${summaryFiles}`));
   assert.ok(summary.diagnostics.windowsEvidence.includes(`[stdout] ${triggerSummaryFiles}`));

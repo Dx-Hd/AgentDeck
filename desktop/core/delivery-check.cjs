@@ -9,6 +9,7 @@ const textLimit=4*1024*1024;
 function normalizeAcceptance(value) {
   if(value==null) return null;
   if(typeof value!=='object' || Array.isArray(value)) throw new Error('交付验收条件格式无效。');
+  if(Object.hasOwn(value,'items') || Object.hasOwn(value,'version')) throw new Error('逐项验收清单只能用于普通对话，不能转为单一条件。');
   const file=value.path ?? '';
   if(typeof file!=='string' || file.length>512) throw new Error('请填写项目内的相对文件路径。');
   const target=file.trim().replaceAll('\\','/');
@@ -92,6 +93,7 @@ async function observeFile(project,file,contains='',fullDigest=false) {
       else {
         try {
           result.textMatched=new TextDecoder('utf-8',{fatal:true}).decode(text).includes(contains);
+          result.textReadable=true;
           result.detail=result.textMatched?'已读到要求的原文。':'文件中没有找到要求的原文。';
         } catch {result.detail='文件不是有效的 UTF-8 文本。';}
       }
@@ -117,7 +119,7 @@ function fileChange(current,baseline) {
   return baseline.sha256===current.sha256?'unchanged':'changed';
 }
 
-async function verifyDelivery(project,input,finalReply='',baseline=null,{fullDigest=false}={}) {
+async function verifyDelivery(project,input,finalReply='',baseline=null,{fullDigest=false,distinguishMissingProof=false}={}) {
   const spec=normalizeAcceptance(input);
   if(!spec) throw new Error('请先设置交付验收条件。');
   const evidence={path:spec.path,state:'passed',checkedAt:Date.now(),bytes:null,sha256:'',detail:'',failureKinds:[]};
@@ -132,6 +134,8 @@ async function verifyDelivery(project,input,finalReply='',baseline=null,{fullDig
       pass=pass && ['changed','created'].includes(evidence.freshness);
     }
     evidence.fileState=pass?'passed':'failed';
+    if(distinguishMissingProof && (file.state==='unreadable' || evidence.freshness==='unknown' ||
+        (spec.contains && file.state==='present' && file.textMatched===false && !file.textReadable))) evidence.fileState='unverified';
     if(!pass) evidence.failureKinds.push('file');
   }
   if(spec.replyContains) {
@@ -142,6 +146,7 @@ async function verifyDelivery(project,input,finalReply='',baseline=null,{fullDig
     if(!matched) evidence.failureKinds.push('reply');
   }
   if(evidence.failureKinds.length) evidence.state='failed';
+  if(evidence.fileState==='unverified') evidence.state='unverified';
   return evidence;
 }
 

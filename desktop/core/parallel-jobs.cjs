@@ -15,6 +15,13 @@ const message=error=>String(error?.message || error).slice(0,2400);
 const finalStates=new Set(['applying','applied','discarded']);
 const lastCombined=(parallel,key)=>parallel.checks.findLast(item=>item.phase==='combined' && item.reviewKey===key);
 
+function confirmAppliedDigest(parallel,key,digest) {
+  if(parallel.applied?.reviewKey!==key || parallel.applied.undo) throw new Error('当前合并版本未采纳或已撤销。');
+  const combined=lastCombined(parallel,key);
+  if(combined?.state!=='passed' || !combined.digest) throw new Error('缺少已通过的合并验证摘要，无法确认原项目版本。');
+  if(digest!==combined.digest) throw new Error('原项目的文件内容与已核对的合并副本不同。');
+}
+
 async function mergedDeliveries(steps,root,signal) {
   const receipts=[];
   for(const step of steps) {
@@ -50,10 +57,26 @@ class ParallelJobs {
     this.engine=engine;this.workspaces=workspaces;this.commands=commands;
     this.jobs=new Map();this.closing=false;engine.parallel=this;
   }
-  async start({threadId='',title='',assignments,project}={}) {
-    if(this.closing || !Array.isArray(assignments) || assignments.length<2 || assignments.length>4) throw new Error('请选择 2 至 4 项独立试改。');
+  async start({threadId='',title='',assignments,project,trialRunId}={}) {
+    const trial=trialRunId!==undefined;
+    if(this.closing) throw new Error('应用正在关闭。');
+    if(trial && (!Array.isArray(assignments) || assignments.length!==1)) throw new Error('每次方案试改只能有一个独立目标。');
+    if(!trial && (!Array.isArray(assignments) || assignments.length<2 || assignments.length>4)) throw new Error('请选择 2 至 4 项独立试改。');
     if(typeof title!=='string' || title.length>400) throw new Error('任务标题过长。');
     const thread=await this.engine.prepareThread(threadId,title.trim() || '并行试改',project);
+    const source={kind:'parallel'};
+    if(trial) {
+      const discussion=thread.runs.find(run=>run.id===trialRunId);
+      if(discussion?.source?.kind!=='aside' || !discussion.reviewOnly || discussion.state!=='completed' ||
+          discussion.steps.length!==1 || discussion.steps[0].access!=='read' || !discussion.steps[0].output) {
+        throw new Error('请选择当前对话中已完成的只读讨论。');
+      }
+      const parent=this.engine.store.threads.get(discussion.source.threadId);
+      if(parent?.project!==thread.project || !parent.runs.some(run=>run.id===discussion.source.runId)) {
+        throw new Error('原任务已不可用，不能从这条讨论开始试改。');
+      }
+      source.trialRunId=discussion.id;
+    }
     const roles=this.engine.store.rolesForRun(undefined,thread.project);
     const items=assignments.map(input=>{
       const role=roles.find(r=>r.id===input?.roleId);
@@ -66,14 +89,19 @@ class ParallelJobs {
       if(adapter && !adapter.access.includes('write')) throw new Error('所选 CLI 未登记写入能力。');
       return {role:{...role,...profile},goal:input.goal.trim(),acceptance:normalizeBranchAcceptance(input.acceptance)};
     });
-    const text=title.trim() || '并行试改 · '+items.map(item=>item.goal.split('\n')[0].slice(0,36)).join(' / ');
+    const text=title.trim() || (trial?'方案试改 · ':'并行试改 · ')+items.map(item=>item.goal.split('\n')[0].slice(0,36)).join(' / ');
     if(!threadId) thread.title=text.replace(/[\r\n]+/g,' ').slice(0,34);
-    return this.engine.startRun(thread,text,roles,[...new Set(items.map(item=>item.role.id))],null,{kind:'parallel'},null,null,{items,title:title.trim()});
+    return this.engine.startRun(thread,text,roles,[...new Set(items.map(item=>item.role.id))],null,source,null,null,{items,title:title.trim()});
   }
   async prepare(thread,run) {
     const parallel=run.parallel;
     parallel.error='';parallel.state='preparing';this.engine.save(thread);
-    const {directories}=await this.workspaces.prepare(run.id,thread.project,parallel.branches);
+    const trial=Boolean(run.source?.trialRunId);
+    const {directories,baseDigest}=await this.workspaces.prepare(run.id,thread.project,parallel.branches,{trial});
+    if(trial) {
+      if(!/^[a-f0-9]{64}$/.test(baseDigest)) throw new Error('未取得方案试改的文件基线。');
+      parallel.baseDigest=baseDigest;
+    }
     const actual=Object.create(null);
     const unique=[];
     for(const {id} of parallel.branches) {
@@ -254,6 +282,9 @@ class ParallelJobs {
       if(phase==='combined') copy=await this.workspaces.testCopy(run.id,thread.project,reviewKey);
       const root=copy?.directory || thread.project;
       if(phase==='combined' && (!copy?.directory || within(thread.project,root) || within(root,thread.project))) throw new Error('未能取得独立的验证副本。');
+      const files=[...p.review.files];
+      const digest=await fingerprint(root,files);
+      if(phase==='project') confirmAppliedDigest(p,reviewKey,digest);
       const required=run.steps.filter(step=>step.branchAcceptance);
       const verifyFiles=async()=>{
         if(!required.length) return;
@@ -263,20 +294,27 @@ class ParallelJobs {
       };
       await verifyFiles();
       const {tests}=await this.commands.catalog(root);
+      let outcome='passed';
       if(scriptId) {
         if(!tests.some(entry=>entry.id===scriptId)) throw new Error('这份项目中没有所选测试脚本。');
         if(phase==='combined') result.dependencies=await copyInstalledDependencies(thread.project,root,signal);
         const tested=await this.commands.runTest(root,scriptId,{signal});
-        Object.assign(result,{state:tested.state,command:tested.command,exitCode:tested.exitCode,log:tested.log,error:tested.error || ''});
+        Object.assign(result,{command:tested.command,exitCode:tested.exitCode,log:tested.log,error:tested.error || ''});
         if(isTestProcessResult(tested)) result.workbenchTest=true;
-        if(tested.state==='passed') await verifyFiles();
+        outcome=tested.state;
+        if(outcome==='passed') await verifyFiles();
       } else {
         if(tests.length) throw new Error('项目有可运行的测试，请选择一个脚本。');
-        const digest=await fingerprint(root,p.review.files);
-        if(phase==='project' && digest!==lastCombined(p,reviewKey)?.digest) throw new Error('原项目的文件内容与已核对的合并副本不同。');
-        Object.assign(result,{state:'passed',digest,command:'核对改动文件内容',log:'已核对 '+p.review.files.length+' 个改动路径的内容摘要。'});
+        Object.assign(result,{command:'核对改动文件内容',log:'已核对 '+files.length+' 个改动路径的内容摘要。'});
+      }
+      if(outcome==='passed') {
+        const after=await fingerprint(root,files);
+        if(phase==='project') confirmAppliedDigest(p,reviewKey,after);
+        if(after!==digest) throw new Error('验证期间改动文件内容发生了变化。');
+        result.digest=digest;
       }
       signal.throwIfAborted();
+      result.state=outcome;
     } catch(error) {Object.assign(result,{state:signal.aborted?'interrupted':'failed',error:message(error)});}
     finally {
       if(copy) try {await copy.dispose();} catch(error) {result.cleanupError=message(error);}
@@ -320,7 +358,7 @@ class ParallelJobs {
         if(missing) throw new Error('原项目中的约定文件发生了变化。'+missing);
       }
       p.state='applying';p.applyKey=key;p.error='';this.engine.save(thread);
-      const files=await this.workspaces.accept(run.id,thread.project,key);
+      const files=await this.workspaces.accept(run.id,thread.project,key,run.source?.trialRunId?p.baseDigest:undefined);
       p.applied={files,at:Date.now(),reviewKey:key};p.state='applied';delete p.applyKey;
       this.engine.save(thread);
       if(!recovering && !signal.aborted) await this.check(thread,run,key,verified.scriptId,'project',signal);
@@ -344,9 +382,10 @@ class ParallelJobs {
     });
   }
   async recover() {
-    for(const thread of this.engine.store.threads.values()) for(const run of thread.runs) {
+    for(const thread of this.engine.store.threads.loaded?.() || this.engine.store.threads.values()) for(const run of thread.runs) {
       const p=run.parallel;
       if(!p) continue;
+      try {this.engine.store.relayLock?.assert(thread.project);} catch {continue;}
       const hasUnsentContinuation=run.state==='interrupted' && run.recovery?.events.some(event=>
         event.kind==='project-quota' && event.status==='reserved' && !event.startedAt && event.branch?.identity);
       let change=false;

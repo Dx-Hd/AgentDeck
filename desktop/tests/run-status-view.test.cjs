@@ -12,6 +12,43 @@ async function loadTimingHelpers() {
   return import('../ui/run-status-view.mjs');
 }
 
+test('看板与状态栏按最新回执逐项判定，选填测试失败不阻断，必需项缺证不能被其他通过覆盖',async()=>{
+  const runStatusView=await loadView();
+  const {getTaskBoard}=require('../core/task-board.cjs');
+  const {finalDeliveryView}=require('../core/final-delivery-view.cjs');
+  const run={id:'run',state:'completed',finishedAt:10,steps:[{id:'answer',state:'completed',output:'已完成'}],
+    acceptance:{version:1,items:[
+      {id:'manual',text:'核对',kind:'manual',required:true},
+      {id:'extra',text:'额外测试',kind:'test',scriptId:'npm:test',required:false},
+    ]},verifications:[{id:'optional',kind:'test',scriptId:'npm:test',state:'failed'}],
+    deliveryChecks:[{checkedAt:11,state:'passed',items:[
+      {id:'extra',state:'failed',verificationId:'optional'},{id:'manual',state:'passed',manualNote:'已复核'},
+    ]}]};
+  const thread={id:'thread',runs:[run]};
+  const completed=()=>getTaskBoard([thread],{view:'completed'});
+  assert.equal(getTaskBoard([thread]).length,0);
+  assert.equal(completed()[0].detail,runStatusView(thread).receiptLabel);
+  assert.equal(runStatusView(thread).stageTone,'success');
+  assert.equal(finalDeliveryView(run).saveableReply.id,'answer');
+  run.verifications.push({id:'other',kind:'test',workbenchTest:true,exitCode:0,state:'passed'});
+  for(const [state,itemState,label,tone] of [
+    ['unverified','unverified','未验证','warning'],['failed','failed','失败','danger'],['passed',null,'未验证','warning'],
+  ]) {
+    run.state=state==='passed'?'completed':'failed';
+    run.deliveryChecks.push({state,checkedAt:12,items:itemState?[{id:'manual',state:itemState}]:[]});
+    const [row]=getTaskBoard([thread]);
+    const view=runStatusView(thread);
+    assert.equal(row.panel,'delivery');
+    assert.ok(row.detail.includes(label));
+    assert.ok(view.stageLabel.includes(row.detail));
+    assert.equal(view.stageTone,tone);
+    assert.ok(view.receiptLabel.includes(label));
+    assert.equal(view.verificationTarget.recordId,undefined);
+    assert.equal(completed().length,0);
+    assert.equal(finalDeliveryView(run).saveableReply,undefined);
+  }
+});
+
 test('empty threads and switched projects do not show a run status bar',async()=>{
   const runStatusView=await loadView();
   assert.equal(runStatusView(null),null);
@@ -138,6 +175,26 @@ test('multi-round, cancelled, and failed states never leak historical passes',as
   assert.equal(reviewFailedView.stageTone,'danger');
   assert.equal(reviewFailedView.receiptLabel,'已通过');
   assert.deepEqual(reviewFailedView.inspectTarget,{runId:'r-fail',stepId:'s2'});
+});
+
+test('completed named runs distinguish pending adoption, conflicts and actual adoption',async()=>{
+  const view=await loadView();
+  const run={id:'latest',state:'completed',steps:[{id:'dev',state:'completed',access:'write'}]};
+  const thread={runs:[run]};
+  for(const [state,label,tone] of [
+    ['ready',/待采纳/,'warning'],['conflict',/采纳冲突/,'danger'],['adopted',/已采纳/,'success'],
+  ]) {
+    run.namedDraft={state};
+    const status=view(thread);
+    assert.match(status.stageLabel,label);
+    assert.equal(status.stageTone,tone);
+    assert.equal(status.isLive,false);
+  }
+  run.namedDraft={state:'ready'};
+  run.verifications=[{id:'test',kind:'test',scriptId:'test',state:'failed'}];
+  assert.match(view(thread).stageLabel,/验证未通过/);
+  run.verifications[0].state='running';
+  assert.equal(view(thread).stageLabel,'正在项目验证');
 });
 
 test('pending failures take priority while an unrelated success leaves the current review receipt selected',async()=>{

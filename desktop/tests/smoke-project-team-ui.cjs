@@ -42,6 +42,7 @@ const createProviders=providers.createProviders;
 const continueReview=Promise.withResolvers();
 const reviewSession='fixture-original-review';
 let catalogGate,reviewCalls=0,listModelsCalls=0;
+let modelGroupProvider;
 providers.createProviders=(...args)=>({...createProviders(...args),
   findBinary:()=>process.execPath,
   async probeTools() {
@@ -49,6 +50,7 @@ providers.createProviders=(...args)=>({...createProviders(...args),
   },
   async listModels({provider,project}) {
     listModelsCalls++;
+    if(modelGroupProvider && project===modelGroupProvider.project) return modelGroupProvider.listModels({provider,project});
     assert.ok([target,blank].includes(project),'模型目录应使用当前项目');
     if(provider==='antigravity') return {defaultModel:'gemini-4-neon',models:[{id:'gemini-4-neon'}]};
     if(catalogGate) {
@@ -59,7 +61,11 @@ providers.createProviders=(...args)=>({...createProviders(...args),
       {id:'target-reviewer'},{id:'source-developer',efforts:['high']},{id:'shared-reviewer',efforts:['low']},
     ]};
   },
+  async readCodexRateLimits() {
+    return {status:'ready',aboveReserve:true,windows:[{remainingPercent:100}]};
+  },
   async runStep(call) {
+    if(modelGroupProvider) return modelGroupProvider.runStep(call);
     if(call.role.id==='reviewer' && call.prompt.includes('权限原因显示夹具')) {
       assert.deepEqual([call.role.provider,call.role.access],['antigravity','read']);
       throw new AntigravityEmptyAfterDenial('fixture-denial-card','gemini-4-neon','',
@@ -482,6 +488,18 @@ async function verify() {
   await wait('关闭项目团队编辑',async()=>!await read(field('editor'),'open'));
   keyboard.detach();
   console.log('PASS 任务对话只读项目模型入口不触发目录请求，展示启用岗位与接续配置，Escape 归还焦点并可进入编辑界面。');
+  const {createModelGroupProvider,exerciseModelGroups}=require('./fixtures/model-groups-ui.cjs');
+  pickedFolder=path.join(base,'model-groups');
+  fs.mkdirSync(pickedFolder);
+  modelGroupProvider=createModelGroupProvider(pickedFolder);
+  function replaceProject() {
+    const previous=path.join(base,'model-groups-previous');
+    assert.equal(fs.realpathSync.native(pickedFolder),path.join(base,'model-groups'));
+    assert.equal(fs.existsSync(previous),false);
+    fs.renameSync(pickedFolder,previous);
+    fs.mkdirSync(pickedFolder);
+  }
+  await exerciseModelGroups({provider:modelGroupProvider,projectKey:projectTeamKey(pickedFolder),dom,read,choose,wait,saveTeam,savedTeams,win,replaceProject});
   app.quit();
 }
 

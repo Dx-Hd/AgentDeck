@@ -54,7 +54,8 @@ function summaryRow(entry,store) {
   let location;
   if(hasFilename && receipt.state==='saved') {
     const run=store.threads?.get(entry.threadId)?.runs.find(item=>item.id===entry.runId);
-    if(run) location={id:run.id,source:{...run.source},deliveryRecord:{state:receipt.state,filename}};
+    if(run) location={id:run.id,source:{...run.source},deliveryRecord:{state:receipt.state,filename},
+      deliveryRecordProof:run.deliveryRecordProof?{...run.deliveryRecordProof}:undefined};
   }
   return {body:lines.join('\n'),threadId:entry.threadId,location};
 }
@@ -96,7 +97,7 @@ async function saveAutomationOverviewSummary(store,automations,filters,choosePat
     }
   }
   return saveMarkdownFile({title:'保存运行摘要',defaultPath:'自动化运行摘要-'+localDate(new Date(report.generatedAt))+'.md',
-    body:[header,...rows.map(row=>row.body)].join('\n\n')+'\n'},choosePath);
+    body:[header,...rows.map(row=>row.body)].join('\n\n')+'\n',relayLock:store.relayLock},choosePath);
 }
 
 module.exports={saveAutomationOverviewSummary};

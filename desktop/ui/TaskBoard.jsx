@@ -5,10 +5,14 @@ import {historyTime} from './sidebar-history.mjs';
 import {boardProjectOptions,projectGroups as buildProjectGroups} from './project-groups.mjs';
 import {projectTeamKey} from '../core/project-team.cjs';
 import {formatDuration} from './run-status-view.mjs';
+import BoardInsights from './BoardInsights.jsx';
 import {formatFailureReceiptSummary,formatInterruptedReceiptSummary,formatInterruptedWindowsProgress,formatPassedReceiptSummary,formatReviewStageTiming,formatReviewWindowsCounts} from './verification-view.mjs';
 import './task-board.css';
 
-const statuses={attention:'失败待处理',review:'待验收',adopt:'待采纳',running:'执行中',queued:'排队中'};
+const statuses={attention:'待决策',review:'待补证',adopt:'待采纳',running:'执行中',queued:'排队中'};
+const boardViews=Object.entries({tasks:'任务看板',activity:'团队现场',inbox:'事件收件箱',efficiency:'效能'})
+  .map(([value,label])=>({value,label,testId:'board-view-'+value}));
+const projectViews=[...boardViews,{value:'projects',label:'项目总览',testId:'board-view-projects'}];
 const actionable=new Set(['attention','review','adopt']);
 const taskActions={adopt:'查看差异',review:'打开验收',attention:'处理任务',completed:'查看交付'};
 const statusTones={attention:'danger',review:'warning',adopt:'warning',running:'info',completed:'success'};
@@ -34,9 +38,42 @@ const recentDurationSorts=new Map([
   ['execution',{label:'执行用时',read:row=>validDuration(row.executionDurationMs)}],
 ]);
 
-export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],projectGroups,project,onProjectChange,status,onStatusChange,
+export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],projectGroups,project,onProjectChange,status,onStatusChange,features={},onInboxChange,
   previews,onPreviewsChange,onOpen,onOpenReceipt,onOpenConflictDiff,onSupplementReview,onContinueFallback,onReReview,pending=false,reReviewPending=false,
-  recent,recentProject,onRecentProjectChange,recentSort='completed',onRecentSortChange,onBack,visible=true}) {
+  recent,recentProject,onRecentProjectChange,recentSort='completed',onRecentSortChange,onBack,visible:pageVisible=true}) {
+  const board=useRef(null);
+  const projectKey=projectTeamKey(project);
+  const back=useRef(!recent && previews.insightReturn?.navigation.projectKey===projectKey?previews.insightReturn:null);
+  const [navigation,setNavigation]=useState(()=>back.current?.navigation || {view:'tasks',groupBy:'project',offset:0,projectKey});
+  const {view,groupBy,offset}=navigation;
+  const insights=!recent && view!=='tasks';
+  const visible=pageVisible && !insights;
+  if(navigation.projectKey!==projectKey) setNavigation({...navigation,projectKey,offset:0});
+  useEffect(()=>{
+    if(!previews.insightReturn) return;
+    onPreviewsChange(current=>{
+      if(current.insightReturn!==previews.insightReturn) return current;
+      const next={...current};
+      delete next.insightReturn;
+      return next;
+    });
+  },[previews.insightReturn,onPreviewsChange]);
+  function navigate(change) {
+    back.current=null;
+    board.current.scrollTop=0;
+    setNavigation({...navigation,offset:0,...change});
+  }
+  function openInsight({threadId,runId,stepId},button) {
+    const insightReturn={navigation,focus:button.dataset.testid,scrollTop:board.current.scrollTop};
+    onPreviewsChange(current=>({...current,insightReturn}));
+    onOpen({threadId,runId,stepId});
+  }
+  function visitProject(path,view) {
+    if(!projectOptions.some(item=>item.key===projectTeamKey(path))) return;
+    navigate({projectKey:projectTeamKey(path),view,groupBy:'project',filters:view==='inbox'?{state:'pending'}:undefined});
+    onProjectChange(path);
+    if(view==='tasks') onStatusChange('action');
+  }
   const query=recent?recentProject || '':null;
   const [list,setList]=useState(()=>({query,visible,rows:null,error:''}));
   // Reset before showing a different query or reopening a hidden board.
@@ -80,6 +117,8 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],pr
     const resolvedGroups=Array.isArray(projectGroups)?projectGroups:buildProjectGroups(threads);
     return boardProjectOptions(resolvedGroups);
   },[projectGroups,threads]);
+  const projectOption=projectOptions.find(item=>item.key===selectedProjectKey);
+  const insightProject=projectOption?.path || '';
   const groups=useMemo(()=>{
     const byStatus=Object.fromEntries(Object.keys(statuses).map(value=>[value,[]]));
     const targetKey=projectTeamKey(project);
@@ -151,18 +190,24 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],pr
     });
   },[rows,onPreviewsChange,previewId,rememberedRow,scope]);
 
-  return <section className={'task-board'+(recent?' task-board-recent':'')} aria-label={recent?'最近完成':'跨项目任务看板'} data-testid="task-board" aria-busy={rows===null && !error}>
+  return <section ref={board} className={'task-board'+(recent?' task-board-recent':'')} aria-label={recent?'最近完成':'跨项目任务看板'} data-testid="task-board" aria-busy={!insights && rows===null && !error}>
+    {!recent && <ToggleGroup className="task-board-views" aria-label="看板视图" type="single" value={view}
+      items={features.projectOverview?projectViews:boardViews} onChange={value=>{if(value) navigate({view:value,filters:undefined});}}/>}
     <div className="task-board-controls">
       {recent?<Button variant="secondary" size="sm" data-testid="task-board-back" onClick={onBack} icon={<Icon name="back" size={14}/>}>返回看板</Button>:
+        insights?<span className="task-board-context">{{activity:'在办与待处理的职位步骤',inbox:'来自 GitHub 的项目事件',efficiency:'已结束的任务轮次',projects:'跨项目待办与效能比较'}[view]}</span>:
         <ToggleGroup className="task-board-filters" aria-label="按状态筛选" type="single" value={chosen}
           onChange={id=>{if(id)onStatusChange(id==='all'?'':id);}}
           items={filters.map(([id,label])=>({
             value:id,testId:'task-board-status-'+id,label:<>{label}<Badge className="task-board-count">{counts[id]}</Badge></>
           }))}/>}
-      <label className="task-board-project">项目<select data-testid="task-board-project" value={projectOptions.some(item=>item.key===selectedProjectKey)?selectedProjectKey:''} onChange={event=>{
+      <label className="task-board-project">项目<select data-testid="task-board-project" value={projectOption?.key || ''} onChange={event=>{
         const path=projectOptions.find(item=>item.key===event.target.value)?.path || '';
         if(recent) onRecentProjectChange(path);
-        else onProjectChange(path);
+        else {
+          if(insights) navigate({projectKey:projectTeamKey(path),filters:undefined});
+          onProjectChange(path);
+        }
       }}><option value="">全部项目</option>{projectOptions.map(item=><option key={item.key} value={item.key} title={item.path} data-pinned={item.pinned?'true':undefined}>{item.label}</option>)}</select></label>
       {recent && <label className="task-board-sort">排序<select data-testid="task-board-recent-sort" value={recentSort} onChange={event=>onRecentSortChange(event.target.value)}>
         <option value="completed">完成时间从近到远</option>
@@ -170,6 +215,10 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],pr
         <option value="execution">执行用时从长到短</option>
       </select></label>}
     </div>
+    {insights?pageVisible && <BoardInsights key={JSON.stringify([view,insightProject,groupBy,offset,navigation.filters])} api={api}
+      project={insightProject} navigation={navigation} revision={revision} trial={features.eventSync===true}
+      publicOnly={features.publicEventSync===true && !features.eventSync} onVisit={visitProject}
+      board={board} back={back} navigate={navigate} onOpen={openInsight} onInboxChange={onInboxChange}/>:<>
     {error && <div className="task-board-error" role="alert"><span>{error}</span><Button size="sm" variant="secondary" onClick={()=>request.current?.()}>重新读取</Button></div>}
     {rows===null && !error?<p className="task-board-empty" role="status">正在读取任务…</p>:rows!==null && !shown&&
       <EmptyState className="task-board-empty" role="status" data-testid="task-board-empty" icon={<Icon name={recent?'clock':'stack'} size={22}/>}
@@ -183,6 +232,7 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],pr
       <TaskPreview api={api} row={selected} onOpen={onOpen} onOpenReceipt={onOpenReceipt} onOpenConflictDiff={onOpenConflictDiff} onSupplementReview={onSupplementReview}
         onContinueFallback={onContinueFallback} onReReview={onReReview} pending={pending} reReviewPending={reReviewPending} visible={visible}/>
     </div>}
+    </>}
   </section>;
 }
 
@@ -207,7 +257,7 @@ function TaskGroup({id,label,rows,heading,durationSort,onOpen,selectedId,selecte
               <span title={detail?[row.project,detail].filter(Boolean).join(' · '):row.project}><Icon name="folder" size={13}/>{projectName(row.project)}{detail && <> · <span className="task-board-row-detail" data-testid={'task-board-detail-'+row.runId}>{detail}</span></>}</span>
             </span>
             <span className="task-board-row-action" title={stamp?.full}>
-              {row.reviewContinuation?'补做验证':taskActions[id] || '查看进度'}
+              {row.panel==='named-draft'?'查看草稿':row.reviewContinuation?'补做验证':taskActions[id] || '查看进度'}
               {duration!==null && <> · {durationSort.label} {formatDuration(duration)}</>}
             </span>
           </button><Button className="task-board-preview-button" variant="ghost" size="sm" onClick={()=>onPreview(row)}
@@ -323,7 +373,7 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
   const deliveryIdentity=row.deliveryIdentity;
   const executionDurationMs=isCompleted?validDuration(row.executionDurationMs):null;
   const receiptDurationMs=verificationDuration(receipt);
-  const action=row.reviewContinuation?'补做验证':row.status==='attention'?'打开任务':taskActions[row.status] || '查看进度';
+  const action=row.panel==='named-draft'?'查看草稿':row.reviewContinuation?'补做验证':row.status==='attention'?'打开任务':taskActions[row.status] || '查看进度';
   const conflictFallback=row.conflictFallback;
   const showFallback=Boolean(conflictFallback?.eligible && onContinueFallback);
   const showReReview=Boolean(row.reReview && onReReview);

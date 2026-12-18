@@ -2,12 +2,16 @@
 
 const {requestedProfile,sameProfile,retryChoice,requeueStep}=require('./step-retry.cjs');
 const {createHash}=require('node:crypto');
+const {isDeepStrictEqual}=require('node:util');
 const path=require('node:path');
+const {projectTeamKey}=require('./project-team.cjs');
+const {directoryId}=require('./relay-lock.cjs');
 const {resumedReviewVerification,savedReviewFreshnessError,claimedReviewKey}=require('./project-verification.cjs');
 const {antigravityQuotaFailure}=require('./antigravity-provider.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
 const {within}=require('./workspace.cjs');
 const {savedReviewWorkspaceKey}=require('./saved-review-files.cjs');
+const routing=require('./model-routing.cjs');
 
 const profileOnly=choice=>choice?{provider:choice.provider,model:choice.model || '',effort:choice.effort || ''}:null;
 
@@ -31,7 +35,7 @@ function eventScope(run,event) {
 }
 
 function isProjectScope(scope) {
-  return scope==='project-review' || scope==='project-quota';
+  return scope==='project-review' || scope==='project-quota' || scope==='model-group';
 }
 
 function isReliableAntigravityQuotaFailure(error) {
@@ -105,17 +109,133 @@ function observedProfile(step) {
   return {provider:step.provider || prior.provider,model:step.model || prior.model,effort:step.effort ?? prior.effort};
 }
 
+function automationPermission(engine,thread,run,step) {
+  const {source,recovery}=run,policy=source?.recoveryPolicy;
+  if(source?.kind!=='automation' || !source.id || !source.occurrence || paused(engine,run) ||
+      !policy || ![1,2,3].includes(policy.maxRetries) || !recovery || recovery.scope ||
+      recovery.maxRetries!==policy.maxRetries || !Array.isArray(recovery.events) ||
+      recovery.used!==recovery.events.length || recovery.used>policy.maxRetries ||
+      run.relayPause || engine.closing || engine.stopped) return false;
+  const {store}=engine;
+  const rules=store.settings.get('automations.v1');
+  if(rules!==undefined) {
+    const live=Array.isArray(rules) && rules.find(rule=>rule.id===source.id);
+    if(!live?.enabled || projectTeamKey(live.project)!==projectTeamKey(thread.project) ||
+        !isDeepStrictEqual(live.recoveryPolicy,policy)) return false;
+  }
+  try {
+    store.assertProjectAvailable(thread.project);
+    const current=store.projectRoles(thread.project).find(role=>role.id===step.roleId);
+    if(!current || current.enabled===false || step.role?.id!==step.roleId ||
+       !['read','write'].includes(step.access) || step.access==='write' &&
+       (current.access!=='write' || step.role.access!=='write' || run.reviewOnly || run.restrictedRoleIds?.includes(step.roleId)) ||
+       !routing.planFor(run,step) && store.projectTeam(thread.project)?.modelGroups?.[step.roleId]?.enabled) return false;
+    return true;
+  } catch {return false;}
+}
+
+function automationBinding(engine,thread,run,step) {
+  const {provider}=step;
+  const identity=engine.adapters.cliIdentity?.(provider,engine.overrides[provider]);
+  const rule=engine.store.settings.get('automations.v1')?.find(row=>row.id===run.source.id);
+  const role=engine.store.projectRoles(thread.project).find(item=>item.id===step.roleId);
+  return createHash('sha256').update(JSON.stringify([
+    directoryId(thread.project),run.source.id,run.source.occurrence,run.source.recoveryPolicy,step.access,
+    rule?.roleId,rule?.workflow,role,requestedProfile(step),engine.dispatchProfile?.(provider),identity,
+  ])).digest('hex');
+}
+
+function automationFailure(step,reason) {
+  if(!['network','quota','model','region','login','verification'].includes(reason) ||
+      step?.state!=='failed' || step.failure?.recoverableKind!==reason || step.failure.observedPermissionDenial ||
+      step.failure.unverifiedTurn || step.verdict || step.unverifiedFileChanges?.length || step.handoffUnsafe ||
+      /tests? failed|测试失败|验证失败|exit code [1-9]/i.test(step.error || '') ||
+      recoverableFailure(step.error,step.failure.kind)!==reason) return false;
+  if(step.access==='read' && (step.files?.length || step.diff)) return false;
+  const warning=reason==='quota' && step.provider==='antigravity' &&
+    (!step.output || step.output===step.rawOutput) &&
+    isReliableAntigravityQuotaFailure({message:step.error,providerOutput:step.rawOutput});
+  // A quota diagnostic may include raw CLI metadata and a captured file
+  // excerpt. A partial answer or uncertain write still needs manual review.
+  return warning || !step.failure.sawReplyText && !step.output && (!step.rawOutput || reason==='quota');
+}
+
+function automationReserve(engine,run,step) {
+  if(step.provider!=='codex') return null;
+  const floors=[run.source.codexReservePercent,engine.automationCodexReserve?.(run.source.id),
+    engine.store.settings.get('automations.v1')?.find(item=>item.id===run.source.id)?.codexReservePercent]
+    .filter(value=>value!=null);
+  if(floors.some(value=>!Number.isFinite(value) || value<0 || value>100)) throw new Error('自动化额度配置无效。');
+  return floors.length?Math.max(...floors):null;
+}
+
+function validAutomation(engine,thread,run,step,event,restart=false) {
+  if(!automationPermission(engine,thread,run,step) || eventScope(run,event)!=='automation' ||
+      step.modelDecision || routing.planFor(run,step) || event.codexHandoff || event.savedReview || event.branch ||
+      !event.to || !event.from || !Number.isSafeInteger(event.attempt) || event.attempt<2 ||
+      !sameProfile(event.to,requestedProfile(step)) || event.to.provider!==step.provider ||
+      run.recovery.events.at(-1)!==event || run.recovery.events.some(item=>item!==event &&
+        (['reserved','running'].includes(item.status) || item.stepId===step.id && item.attempt===event.attempt))) return false;
+  const history=step.attemptHistory,prior=history?.at(-1);
+  if(!prior?.requested || prior.attempt!==event.attempt-1 || prior.access!==step.access ||
+      history.filter(item=>item.attempt===prior.attempt).length!==1 || !sameProfile(event.from,observedProfile(prior)) ||
+      prior.requested.provider!==prior.provider || !automationFailure(prior,event.reason) ||
+      restart && (step.access!=='read' || !sameProfile(step,event.to) || step.output || step.rawOutput ||
+        step.diff || step.files?.length || step.unverifiedFileChanges?.length || step.verdict)) return false;
+  const same=sameProfile(prior.requested,event.to);
+  const choice=run.source.recoveryPolicy.fallback;
+  if(same?event.reason!=='network':!choice || !sameProfile(profileOnly(choice),event.to)) return false;
+  try {
+    if(event.automationBinding && event.automationBinding!==automationBinding(engine,thread,run,step)) return false;
+    if(!event.automationBinding && (!same || step.access!=='read')) return false;
+    return toolPermitted(engine,step.provider,step.access) &&
+      (event.reservePercent ?? null)===automationReserve(engine,run,step);
+  } catch {return false;}
+}
+
+function assertAutomationReservation(engine,thread,run,step) {
+  if(run.source?.kind!=='automation' || !run.recovery) return;
+  const event=eventFor(run,step);
+  if(event?.status==='running' && eventScope(run,event)==='automation' && !validAutomation(engine,thread,run,step,event))
+    throw new Error('自动化接续的权限、工具或授权规则已变化，未派发。');
+}
+
+async function reserveGroup(engine,thread,run,step,signal,reason) {
+  const plan=routing.planFor(run,step);
+  const notice=isAntigravityQuotaStep(step) && (!step.output || step.output===step.rawOutput) &&
+    isReliableAntigravityQuotaFailure({message:step.error,providerOutput:step.rawOutput,
+      observedPermissionDenial:step.failure?.observedPermissionDenial});
+  if(!plan || plan.autoFailover===false || !step.modelDecision?.selected || routing.rejectRecovery(step,reason,notice)) return false;
+  if(paused(engine,run) || run.source?.kind==='automation' && !run.recovery) return false;
+  if(!run.recovery) run.recovery={scope:'model-group',maxRetries:plan.maxRetries,used:0,events:[]};
+  if(!routing.remaining(run,plan)) return note(run,step,'budget','本轮自动重试次数已用完。');
+  const directory=run.goal?.directory || thread.project;
+  const next=await routing.choose(engine,thread,run,step,directory,signal,{retry:reason});
+  if(signal.aborted || engine.closing || paused(engine,run)) return false;
+  if(!next.selected) {
+    step.modelDecision.skipped.push(...next.skipped);
+    return note(run,step,'no-fallback','没有其他符合授权且可用的候选模型。');
+  }
+  if(!routing.remaining(run,plan) || !routing.currentPlan(engine,thread,run,step,directory)) return false;
+  next.remaining--;
+  return reserve(engine,thread,run,step,routing.profile(next.selected),reason,'model-group',null,null,null,next);
+}
+
 async function reserveRetry(engine,thread,run,step,signal,project) {
   const reason=step.failure?.recoverableKind;
+  // A cross-device confirmation names the receiver's exact local role. A
+  // project fallback cannot replace it or consume a synthetic second try.
+  if(run.source?.kind==='relay' || run.source?.kind==='device') return false;
   if(signal.aborted || engine.closing || !reason || step.state!=='failed') return false;
+  if(routing.planFor(run,step)) return reserveGroup(engine,thread,run,step,signal,reason);
   const budget=run.recovery;
   if(!budget || isProjectScope(budget.scope)) {
     if(isAntigravityQuotaStep(step)) return reserveAntigravityQuota(engine,thread,run,step,reason,signal,project);
     return reserveProjectReview(engine,thread,run,step,reason,signal,project);
   }
-  if(reason==='empty') return false;
+  if(!automationFailure(step,reason)) return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
-  if(!rolePermitted(engine,step)) return note(run,step,'permission','原职位已停用、移除或不再具有本步骤的权限。');
+  if(!automationPermission(engine,thread,run,step)) return note(run,step,'permission','自动化授权、项目或原职位的权限已经变化。');
   if(Math.max(budget.used,budget.events.length)>=budget.maxRetries) return note(run,step,'budget','本轮自动重试次数已用完。');
   const current=requestedProfile(step);
   const prior=budget.events.findLast(event=>event.stepId===step.id && event.attempt===step.attempt);
@@ -124,7 +244,8 @@ async function reserveRetry(engine,thread,run,step,signal,project) {
   if(reason!=='network' || !sameAvailable || prior?.reason==='network') replacement=await fallbackFor(engine,thread,step,run.source.recoveryPolicy.fallback,signal);
   if(signal.aborted || engine.closing) return false;
   if(paused(engine,run)) return note(run,step,'paused','自动化已暂停或删除，已停止自动重试。');
-  if(!rolePermitted(engine,step)) return note(run,step,'permission','原职位已停用、移除或不再具有本步骤的权限。');
+  if(!automationPermission(engine,thread,run,step) || !automationFailure(step,reason))
+    return note(run,step,'permission','自动化授权、项目或原职位的权限已经变化。');
   if(replacement && !toolPermitted(engine,replacement.provider,step.access)) replacement=null;
   if(!replacement && (reason!=='network' || !toolPermitted(engine,current.provider,step.access))) {
     return note(run,step,'no-fallback','没有已选择且可用的其他工具或模型能以本步骤原权限继续。');
@@ -206,7 +327,7 @@ async function checkSavedReviewFiles(project,record,signal) {
 }
 
 async function reserveSavedReviewQuota(engine,thread,run,step,signal) {
-  if(signal.aborted || engine.closing || !step.savedReviewQuota || !isAntigravityQuotaStep(step) ||
+  if(signal.aborted || engine.closing || routing.planFor(run,step) || !step.savedReviewQuota || !isAntigravityQuotaStep(step) ||
       !step.failure.confirmedSavedReviewQuota || (run.recovery && !isProjectScope(run.recovery.scope))) return false;
   return reserveAntigravityQuota(engine,thread,run,step,'quota',signal,undefined,step.savedReviewQuota);
 }
@@ -380,13 +501,23 @@ function projectReviewPermitted(engine,thread,step,choice) {
   return current && sameProfile(current,choice) && toolPermitted(engine,choice.provider,step.access);
 }
 
-function reserve(engine,thread,run,step,replacement,reason,kind,branch,savedReview,codexHandoff) {
+function reserve(engine,thread,run,step,replacement,reason,kind,branch,savedReview,codexHandoff,modelDecision) {
   const budget=run.recovery,from=observedProfile(step);
   const scope=kind || budget.scope || 'automation';
   const trigger=scope==='project-review' || scope==='project-quota'?resumedReviewVerification(run,step,step.attempt):null;
+  let authorization;
+  if(scope==='automation') {
+    const next=replacement?{...step,...replacement,role:{...step.role,...replacement}}:step;
+    try {
+      const reservePercent=automationReserve(engine,run,next);
+      authorization={automationBinding:automationBinding(engine,thread,run,next),...(reservePercent!=null?{reservePercent}:{})};
+    } catch {return note(run,step,'permission','无法确认接续的原项目和提供方。');}
+  }
   requeueStep(step,replacement);
+  if(modelDecision) step.modelDecision=modelDecision;
   if(trigger) step.reviewVerificationId=trigger.record.id;
   const event={at:Date.now(),stepId:step.id,roleName:step.roleName,attempt:step.attempt,from,to:requestedProfile(step),reason,status:'reserved',
+    ...authorization,
     ...(branch?{branch}:{}),
     ...(savedReview?{savedReview}:{}),
     ...(codexHandoff?{codexHandoff}:{}),
@@ -410,6 +541,16 @@ async function recheckReserved(engine,thread,run,step,signal,project) {
   const event=eventFor(run,step);
   if(!event || event.status!=='reserved') return {ok:true};
   const scope=eventScope(run,event);
+  if(scope==='model-group') return {ok:Boolean(step.modelDecision?.selected && routing.currentPlan(engine,thread,run,step,project))};
+  if(scope==='automation') {
+    if(paused(engine,run)) return {ok:false,reason:'paused',detail:'自动化已暂停或删除，未发出这次请求。'};
+    if(!validAutomation(engine,thread,run,step,event)) return {ok:false};
+    if(event.resumedAt && !await recheckReservedModel(engine,thread,run,step,signal,project)) return {ok:false};
+    const quota=await checkCodexQuotaForHandoff(engine,thread,signal,event.reservePercent ?? null,project,
+      event.reservePercent!=null?engine.adapters.findBinary?.('codex',engine.overrides.codex):undefined);
+    if(quota) return {ok:false,reason:'codex-quota',detail:quota.error};
+    return {ok:!signal.aborted && validAutomation(engine,thread,run,step,event)};
+  }
   if(scope!=='project-quota') {
     return {ok:!event.resumedAt || await recheckReservedModel(engine,thread,run,step,signal,project)};
   }
@@ -493,8 +634,9 @@ function startReserved(engine,thread,run,step,signal,check=true) {
   if(block) stopReserved(engine,thread,run,step,event,block);
   const modelAvailable=result.ok!==false;
   if(paused(engine,run) || !rolePermitted(engine,step) || !toolPermitted(engine,step.provider,step.access) ||
+      (scope==='automation' && (!modelAvailable || !validAutomation(engine,thread,run,step,event))) ||
       (projectReview && (!modelAvailable || !projectReviewPermitted(engine,thread,step,event.to))) ||
-      (projectQuota && !modelAvailable)) {
+      ((projectQuota || scope==='model-group') && !modelAvailable)) {
     const stopped=paused(engine,run);
     const detail=stopped?'自动化已暂停或删除，未发出这次请求。'
       :projectReview?'备用审查设置、模型可用性或职位权限已变化，未发出这次请求。'
@@ -520,7 +662,8 @@ function finishEvent(run,step) {
 
 function recoverReservations(engine) {
   let enqueued=0;
-  for(const thread of engine.store.threads.values()) for(const run of thread.runs) {
+  for(const thread of engine.store.threads.loaded?.() || engine.store.threads.values()) for(const run of thread.runs) {
+    if(run.goal) continue;
     const projectScoped=isProjectScope(run.recovery?.scope);
     if(!run.recovery || (!projectScoped && run.source?.kind!=='automation') || engine.active.has(run.id) || engine.pending.some(item=>item.run.id===run.id)) continue;
     let changed=false,resume=false;
@@ -539,13 +682,21 @@ function recoverReservations(engine) {
       const parallelSafe=!run.parallel || (projectQuota && event.branch?.identity && event.branch.access===step?.access &&
         ['running','interrupted'].includes(run.parallel.state) && run.parallel.prepared && !run.parallel.applied &&
         !run.parallel.pendingManual && !run.steps.some(item=>item.state==='cancelled'));
-      const safe=step && parallelSafe && event.status==='reserved' && !event.startedAt && ['queued','interrupted','running'].includes(step.state) &&
+      // Older versions could save a fallback before the device guard had
+      // a chance to reject it. Never revive that pending request on reopen.
+      let writable=!run.relayPause && run.source?.kind!=='relay' && run.source?.kind!=='device';
+      try {engine.store.relayLock?.assert(thread.project);} catch {writable=false;}
+      const safe=writable && step && parallelSafe && event.status==='reserved' && !event.startedAt && ['queued','interrupted','running'].includes(step.state) &&
         ['queued','interrupted','running'].includes(run.state) && thread.runs.at(-1)===run && !engine.closing && !paused(engine,run) &&
         rolePermitted(engine,step) && toolPermitted(engine,step.provider,step.access) &&
+        (scope==='automation'?depsDone && validAutomation(engine,thread,run,step,event,true):
+          scope==='model-group'?depsDone && routing.validReservation(engine,thread,run,step,event,prior,
+          quotaConfirmed && (!prior.output || prior.output===prior.rawOutput)):
+          (projectReview || projectQuota) && !routing.planFor(run,step) && !step.modelDecision) &&
         (!projectReview || (projectReviewPermitted(engine,thread,step,event.to) && depsDone)) &&
         (!projectQuota || (quotaConfirmed && hasHandoffSnapshot(event,step) && antigravityQuotaPermitted(engine,thread,step,event.to) && depsDone));
       if(safe) {
-        if(projectReview || projectQuota) event.resumedAt=Date.now();
+        if(projectReview || projectQuota || scope==='automation') event.resumedAt=Date.now();
         Object.assign(step,{state:'queued',startedAt:undefined,finishedAt:undefined,error:'',detail:'继续上次已预留的重试'});
         resume=true;continue;
       }
@@ -574,4 +725,4 @@ function recoverReservations(engine) {
   return enqueued;
 }
 
-module.exports={initialRecovery,recoverableFailure,isReliableAntigravityQuotaFailure,isProjectReviewFailure,isProjectReviewStep,isAntigravityQuotaStep,originalReviewPermitted,summaryRecoveryPermitted,reserveRetry,reserveSavedReviewQuota,savedReviewQuotaClaim,checkSavedReviewFiles,recheckReserved,startReserved,quotaHandoffOptions,finishEvent,recoverReservations,eventFor,eventScope,parallelReservedDirectory,parallelWorkspaceStop};
+module.exports={initialRecovery,recoverableFailure,isReliableAntigravityQuotaFailure,isProjectReviewFailure,isProjectReviewStep,isAntigravityQuotaStep,originalReviewPermitted,summaryRecoveryPermitted,reserveRetry,reserveSavedReviewQuota,savedReviewQuotaClaim,checkSavedReviewFiles,recheckReserved,startReserved,quotaHandoffOptions,finishEvent,recoverReservations,eventFor,eventScope,parallelReservedDirectory,parallelWorkspaceStop,assertAutomationReservation};

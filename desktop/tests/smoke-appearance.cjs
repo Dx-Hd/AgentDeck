@@ -50,6 +50,8 @@ function seed() {
     const primary = {id:'bookstore', project, title:'优化书店的搜索提示', createdAt:now-65000, updatedAt:now, runs:[{
       id:'copy-run', state:'completed', createdAt:now-65000, finishedAt:now-60000, roles:store.roles,
       prompt:'@交互设计师 读者在书店搜不到书时，该怎么提示？给我一版可以直接用的文案。', steps:[step]}]};
+    primary.visualEdits=[{id:'appearance-copy',runId:'copy-run',state:'ready',files:['index.html'],revision:1,
+      target:{file:'index.html',selector:'#theme-probe',tag:'main',text:'山间书店'},instruction:'调整标题',updatedAt:now-2000}];
     store.save(primary);
     store.save({id:'shelves', project, title:'整理本周新书', createdAt:now-85000, updatedAt:now-80000, runs:[]});
     store.save({id:'archive', project:archivedProject, title:'校对旧书目录', createdAt:now-95000, updatedAt:now-90000, runs:[]});
@@ -87,7 +89,8 @@ async function verify() {
   // The hidden test window supports keyboard focus without taking the user's foreground window.
   w.webContents.debugger.attach('1.3');
   await w.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
-  const dom = (fn,...args) => w.webContents.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true);
+  const dom = (fn,...args) => w.webContents.executeJavaScript('('+fn.toString()+')(...'+JSON.stringify(args)+')',true)
+    .catch(error=>{throw new Error('外观检查失败 '+fn.toString().slice(0,120)+' '+JSON.stringify(args),{cause:error});});
   const read = () => dom(() => window.agentDeck.snapshot());
   const click = id => dom(id => document.querySelector('[data-testid="'+id+'"]').click(),id);
   const visible = id => dom(id => !!document.querySelector('[data-testid="'+id+'"]')?.getClientRects().length,id);
@@ -147,6 +150,8 @@ async function verify() {
     await waitFor('跨项目搜索结果', async()=>await visible('thread-archive') && !(await visible('thread-bookstore')));
     await key('Escape');
     check('固定设置入口、同名项目区分和跨项目搜索');
+    assert.equal(await visible('project-panel'),false,'初始双栏工作台应收起项目面板');
+    await click('toggle-inspector');
     await waitFor('当前 Git 分支',()=>dom(()=>document.querySelector('[data-testid="environment-git"]')?.innerText.includes('feature/search-copy')));
     await capture('任务工作区');
     await click('new-thread');
@@ -185,7 +190,12 @@ async function verify() {
     for (const [fontSize,pixels] of [['small','13px'],['standard','15px'],['large','17px']]) {
       await click('font-'+fontSize);
       await applied({...customized,fontSize},'light');
+      await click('settings-back');
+      await waitFor('检查对话字号',()=>visible('prompt'));
       assert.equal(await dom(()=>getComputedStyle(document.querySelector('#task-prompt')).fontSize),pixels);
+      assert.equal(await dom(()=>document.querySelector('#task-prompt').value),'请保留这段尚未发送的修改意见');
+      await click('nav-settings');
+      await waitFor('继续设置外观',()=>visible('appearance-page'));
     }
     await capture('外观设置-深色');
     check('四种强调色和三档对话字号即时生效');
@@ -194,12 +204,37 @@ async function verify() {
     assert.equal(await dom(()=>document.querySelector('#task-prompt').value),'请保留这段尚未发送的修改意见');
     assert.equal(await dom(()=>document.querySelector('[data-testid="panel-tab-diff"]').getAttribute('aria-selected')),'true');
     check('从设置返回保留任务、草稿及差异标签');
+    const {ProposalWorkspaces}=require(path.join(bundle,'desktop/core/proposal-workspace.cjs'));
+    const draft=await new ProposalWorkspaces(profile).create('appearance-copy',project,'index.html');
+    fs.writeFileSync(path.join(draft,'index.html'),fs.readFileSync(fixture,'utf8').replace('<title>山间书店','<title>书店试改标题'));
     await click('panel-tab-preview');
     await waitFor('嵌入的项目预览',()=>visible('preview-frame'));
     const webpage = await waitFor('项目网页',()=>w.webContents.mainFrame.framesInSubtree.find(frame=>/^http:\/\/127\.0\.0\.1[:/]/.test(frame.url)));
     const sampleColor = await waitFor('项目配色',()=>webpage.executeJavaScript("document.querySelector('#theme-probe') && getComputedStyle(document.body).backgroundColor"));
     assert.equal(sampleColor,'rgb(245, 242, 239)');
     check('深色工作台中，嵌入的网页仍按系统浅色绘制');
+    await click('visual-diff');
+    await waitFor('累计试改',()=>visible('visual-diff-back'));
+    const hasTitleChange=()=>dom(()=>document.querySelector('[data-testid="diff-content"]')?.innerText.includes('书店试改标题'));
+    await waitFor('试改原文',hasTitleChange);
+    await click('nav-settings');
+    await waitFor('从试改打开设置',()=>visible('appearance-page'));
+    await click('settings-back');
+    await waitFor('返回累计试改',()=>visible('visual-diff-back'));
+    await waitFor('恢复试改原文',hasTitleChange);
+    assert.equal(await dom(()=>document.querySelector('[data-testid="panel-tab-diff"]').getAttribute('aria-selected')),'true');
+    await click('visual-diff-back');
+    await waitFor('返回试改预览',()=>visible('preview-frame'));
+    check('从设置返回时区分累计试改与普通差异');
+    await click('thread-shelves');
+    await waitFor('切换到新书任务',()=>dom(()=>document.querySelector('[data-testid="thread-shelves"]')?.getAttribute('aria-current')==='page' &&
+      document.querySelector('[data-testid="panel-tab-environment"]')?.getAttribute('aria-selected')==='true'));
+    assert.equal(await dom(()=>document.querySelector('#task-prompt').value),'');
+    assert.equal(await visible('preview-frame'),false);
+    await click('thread-bookstore');
+    await waitFor('回到原书店任务',()=>visible('reply-copy'));
+    assert.equal(await dom(()=>document.querySelector('#task-prompt').value),'请保留这段尚未发送的修改意见');
+    check('同项目不同任务不沿用上一任务的预览和草稿');
     await click('panel-tab-environment');
     await capture('深色对话');
     await click('nav-roles');

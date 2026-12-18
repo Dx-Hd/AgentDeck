@@ -49,6 +49,36 @@ const direct={id:'direct',prompt:'单职位旧轮',state:'completed',finishedAt:
   steps:[{id:'direct-work',kind:'work',roleName:'开发工程师',state:'completed',output:directReply}]};
 const ref={threadId:'conversation',runId:'old',stepId:'summary',attempt:1};
 
+test('逐项报告按原要求顺序绑定最新证据，保留选填失败和未验证，不复制输入值或测试日志',async t=>{
+  const {root,archive}=await fixture(t);
+  const thread=archive.readArchivedThread(ref.threadId);
+  const run=thread.runs[0];
+  run.acceptance={version:1,items:[
+    {id:'doc',text:'更新说明',required:true,kind:'file',path:'说明.md',contains:'原文',freshness:'changed'},
+    {id:'reply',text:'说明结果',required:true,kind:'reply',replyContains:'原话'},
+    {id:'check',text:'跑测试',required:true,kind:'test',scriptId:'npm:test'},
+    {id:'web',text:'网络错误',required:false,kind:'browser',url:'http://localhost/',steps:[
+      {action:'fill',selector:'#input',value:'私密输入'},{action:'assertText',selector:'#error',value:'网络错误提示'}]},
+    {id:'human',text:'核对页面',required:false,kind:'manual'},
+  ]};
+  run.deliveryChecks.push({state:'passed',checkedAt:completedAt,items:[
+    {id:'human',state:'failed',manualNote:'布局错位'},
+    {id:'web',state:'unverified',detail:'未执行网络分支'},
+    {id:'check',state:'passed',verificationId:passedId,workspace:'原项目',attempt:2},
+    {id:'reply',state:'passed',replyStepId:'summary',replySHA256:'c'.repeat(64)},
+    {id:'doc',state:'passed',sha256:'d'.repeat(64),freshness:'created'},
+  ].map(item=>({...item,checkedAt:completedAt}))});
+  archive.save(thread);
+  const output=path.join(root,'逐项.md');
+  await saveDeliveryRecord(archive,ref,async()=>({filePath:output}));
+  const body=await fs.readFile(output,'utf8');
+  const report=body.slice(body.indexOf('交付验收'));
+  assert.match(report,/更新说明.*说明结果.*跑测试.*选填 · 浏览器 · 未验证.*选填 · 人工确认 · 失败/s);
+  for(const value of ['说明.md','created','d'.repeat(64),'summary','c'.repeat(64),passedId,'原项目','尝试','网络错误提示',
+    '未执行网络分支','布局错位','2026-12-03T09:00:00.000Z']) assert.ok(report.includes(value),value);
+  assert.doesNotMatch(body,/私密输入|内部运行日志|内部验收详情/);
+});
+
 async function fixture(t) {
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-delivery-record-')));
   let archive;

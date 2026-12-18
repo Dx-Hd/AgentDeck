@@ -350,7 +350,7 @@ function resolveAntigravityWriteConflictFallback({
   tools = [],
   projectRemoved = false,
 } = {}) {
-  if (projectRemoved || !run || !step || step.state !== 'failed') {
+  if (projectRemoved || !run || !step || step.state !== 'failed' || ['relay','device'].includes(run.source?.kind)) {
     return { eligible: false, available: false, conflicts: [] };
   }
   if (step.access !== 'write' || ['review', 'plan', 'summary'].includes(step.kind)) {

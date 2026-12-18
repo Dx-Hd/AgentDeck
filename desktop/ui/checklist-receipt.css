@@ -1,0 +1,17 @@
+.checklist-receipt { overflow-wrap: anywhere; line-height: 1.55; }
+.checklist-item { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.checklist-meta { display: flex; flex-wrap: wrap; gap: 3px 10px; align-items: baseline; color: var(--text-secondary); }
+.checklist-meta span + span { margin-left: auto; font-size: 11px; }
+.checklist-text { display: block; white-space: pre-wrap; margin: 3px 0; }
+.checklist-item > button { max-width: 100%; text-align: left; margin-top: 4px; }
+.checklist-item > p { white-space: pre-wrap; }
+.checklist-item > p code { font-size: 11px; }
+.checklist-workspace, .delivery-origin { overflow-wrap: anywhere; }
+.checklist-manual { width: 100%; }
+.checklist-manual textarea { display: block; box-sizing: border-box; width: 100%; resize: vertical; margin: 4px 0; padding: 6px 8px; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.checklist-receipt .file-receipt-head { margin-top: 6px; }
+.checklist-receipt details > div { border-left: 2px solid var(--border); padding-left: 10px; margin-top: 12px; }
+.checklist-timing { display: grid; gap: 4px; margin-top: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--raised); }
+.checklist-timing > span, .checklist-timing small { color: var(--text-secondary); font-size: 11px; }
+.checklist-timing > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; border-top: 1px solid var(--border); padding-top: 5px; font-variant-numeric: tabular-nums; }
+.checklist-timing small { width: 100%; }

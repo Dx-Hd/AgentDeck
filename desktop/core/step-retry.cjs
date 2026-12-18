@@ -30,14 +30,18 @@ function requeueStep(step, replacement) {
   if (attempted) {
     const projectConflictFallback=projectConflictFallbackFor(step);
     (step.attemptHistory ||= []).push({
-      attempt, state:step.state, provider:step.provider, model:step.model, effort:step.effort,
+      attempt, state:step.state, provider:step.provider, model:step.model, effort:step.effort,access:step.access,
       ...(step.confirmedModel?{confirmedModel:step.confirmedModel}:{}),
+      ...(step.confirmedCost?{confirmedCost:step.confirmedCost}:{}),
       ...(step.confirmedEffort?{confirmedEffort:step.confirmedEffort}:{}),
       requested:requestedProfile(step), startedAt:step.startedAt, finishedAt:step.finishedAt,
+      ...(step.experienceRefs?.length?{experienceRefs:step.experienceRefs}:{}),
+      ...(step.modelDecision?{modelDecision:step.modelDecision}:{}),
       error:step.error || step.detail || '', files:[...(step.files || [])],
       ...(step.unverifiedFileChanges?.length?{unverifiedFileChanges:step.unverifiedFileChanges}:{}),
       ...(step.verdict?{verdict:step.verdict}:{}),
       ...(step.preReviewVerificationId?{preReviewVerificationId:step.preReviewVerificationId}:{}),
+      ...(step.reviewVerificationId?{reviewVerificationId:step.reviewVerificationId}:{}),
       ...(step.namedBrowserVerificationId?{namedBrowserVerificationId:step.namedBrowserVerificationId}:{}),
       ...(step.namedBrowserReview?{namedBrowserReview:step.namedBrowserReview}:{}),
       ...(projectConflictFallback?{projectConflictFallback:structuredClone(projectConflictFallback)}:{}),
@@ -49,6 +53,8 @@ function requeueStep(step, replacement) {
     });
   }
   step.attempt = attempted ? attempt + 1 : attempt;
+  delete step.experienceRefs;
+  delete step.modelDecision;
   delete step.projectConflictFallback;
   delete step.reviewVerificationId;
   delete step.savedReviewQuota;
@@ -63,6 +69,7 @@ function requeueStep(step, replacement) {
   delete step.handoffUnsafe;
   delete step.unverifiedFileChanges;
   delete step.confirmedModel;
+  delete step.confirmedCost;
   delete step.confirmedEffort;
   if (replacement) {
     // This is the step's run-time snapshot. A new delegation can resume the

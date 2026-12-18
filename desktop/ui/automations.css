@@ -83,6 +83,19 @@
 .automation-background p { margin-top: 5px; line-height: 1.6; }
 .automation-background label, .automation-command-choice { align-items: flex-start; gap: 7px; margin-top: 9px; color: var(--text-secondary); font-size: 12px; }
 .automation-background input, .automation-command-choice input { flex: none; margin: 3px 0 0; accent-color: var(--accent); }
+.night-power { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle); }
+.night-power-head, .night-power-head h3, .night-power-controls, .night-power-controls .field {
+  display: flex; flex-flow: row wrap; align-items: center; gap: 6px 10px;
+}
+.night-power-head h3 { gap: 7px; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
+.night-power-head span { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.night-power-head span.active { color: var(--success); }
+.night-power-head span.warning { color: var(--danger); }
+.night-power .subtle { flex: none; height: 32px; font-size: 12px; }
+.night-power-controls { margin-top: 10px; }
+.night-power-controls .field { margin: 0; max-width: 100%; }
+.night-power-controls .field input { width: 218px; min-width: 0; max-width: 100%; margin: 0; font-size: 12px; }
+.night-power-controls .field input:disabled { color: var(--text-muted); background: var(--sidebar); }
 .automation-command-choice { margin: 0; }
 .automation-command-choice code { overflow-wrap: anywhere; font-size: 11px; }
 .automation-verification { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
@@ -105,4 +118,6 @@
 @container (max-width: 440px) {
   .automation-example-list { grid-template-columns: 1fr; }
   .automation-actions { gap: 7px; }
+  .night-power-controls { align-items: flex-end; }
+  .night-power-controls .field { align-items: flex-start; flex-direction: column; }
 }

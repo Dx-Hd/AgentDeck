@@ -1,5 +1,8 @@
 'use strict';
 
+const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'右侧副屏';
+
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
 const fs=require('node:fs');
@@ -116,7 +119,7 @@ async function verifyDeliveryBrowserSteps(dom,round) {
   let message='内容未就绪';
   const server=http.createServer((_request,response)=>{
     response.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
-    response.end(`<!doctype html><button id="start" onclick="document.querySelector('#result').textContent='${message}'">显示结果</button>
+    response.end(`<!doctype html><button id="start" onclick="if(event.isTrusted){const result=document.querySelector('#result');result.textContent=result.dataset.received?'重复点击':'${message}';result.dataset.received='yes'}">显示结果</button>
       <p id="result">尚未点击</p><span class="item"></span><span class="item"></span><span class="item"></span>`);
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
@@ -130,11 +133,12 @@ async function verifyDeliveryBrowserSteps(dom,round) {
     const run=()=>dom(input=>window.agentDeck.verifyProject(input),input);
     const first=await run();
     assert.equal(first.state,'failed');
+    assert.equal(first.results[0]?.state,'passed',first.results[0]?.detail || first.error);
     assert.deepEqual(first.results.map(({action,state})=>[action,state]),[['click','passed'],['assertText','failed']]);
     assert.match(first.results[1].detail,/内容未就绪/);
     message='内容已确认';
     const second=await run();
-    assert.equal(second.state,'passed');
+    assert.equal(second.state,'passed',second.error || JSON.stringify(second.results));
     assert.deepEqual(second.results.map(({action,state})=>[action,state]),steps.map(({action})=>[action,'passed']));
     assert.notEqual(first.id,second.id);
     return [first.id,second.id];
@@ -189,7 +193,7 @@ async function verify() {
     assert.equal(win.isVisible(),true);
     const display=screen.getDisplayMatching(win.getBounds());
     assert.equal(display.id,Number(inactiveDisplayId));
-    assert.ok(display.bounds.x>screen.getPrimaryDisplay().bounds.x,'专项窗口应位于右侧副屏');
+    assertTestDisplay(display,screen.getPrimaryDisplay(),{fullRight:false});
     assert.equal(win.isFocused(),false,'专项窗口应保持未激活');
   };
 
@@ -276,7 +280,7 @@ async function verify() {
     fs.copyFileSync(manualPath,path.join(evidenceDir,'手动交付记录.md'));
     fs.copyFileSync(path.join(exportsDir,filename),path.join(evidenceDir,'自动交付记录.md'));
   }
-  const displayEvidence=inactiveDisplayId?`右侧副屏 ${inactiveDisplayId} 可见未激活；`:'';
+  const displayEvidence=inactiveDisplayId?`${displayLabel} ${inactiveDisplayId} 可见未激活；`:'';
   console.log(`PASS · 浏览器交付记录专项：${displayEvidence}手动与自动化 Markdown 逐字节一致；${browserLines[1].trim().slice(2)}；3 项通过；回执 ID ${browserIds.join('、')}；最终回复 ${JSON.stringify(rawReply)}`);
 
   await click('nav-automations');
@@ -297,6 +301,7 @@ async function verify() {
   const failedHistory='automation-history-delivery-record-'+failed.runId;
   const failedOverview='overview-delivery-record-'+failed.runId;
   assert.equal(await read(failedHistory+'-open'),undefined);
+  assert.equal(await read(failedHistory+'-directory'),' · 请核对重存位置 '+unavailable);
   const failedJournal=fs.readFileSync(journal,'utf8');
   assert.equal(failedJournal.trim().split('\n').length,2);
   assert.deepEqual(fs.readdirSync(exportsDir),[filename]);
@@ -340,6 +345,7 @@ async function verify() {
   assert.deepEqual(openedRecords,[canonicalFile,canonicalFile]);
   assert.equal(await read(failedOverview+'-open'),undefined);
   assert.equal(await read(failedOverview+'-retry'),'重新保存交付');
+  assert.equal(await read(failedOverview+'-directory'),' · 请核对重存位置 '+unavailable);
 
   const movedFile=path.join(root,filename);
   fs.renameSync(originalFile,movedFile);

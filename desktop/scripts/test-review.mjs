@@ -32,6 +32,7 @@ function runNpm(args, windowsToken) {
   delete env[reviewStageTokenEnv];
   delete env.AGENTDECK_SAVE_OVERVIEW_TEST_EVIDENCE;
   if (args[1] === 'test:windows-ui') env.AGENTDECK_SAVE_OVERVIEW_TEST_EVIDENCE = '1';
+  else delete env.AGENTDECK_UI_TEST_PRIMARY;
   if (windowsToken) env[reviewStageTokenEnv] = windowsToken;
   const options = { cwd: repository, env, stdio: ['inherit', 'pipe', 'pipe'], windowsHide: true };
   const npmCli = process.env.npm_execpath;
@@ -189,12 +190,12 @@ export function createStageDiagnosticsCollector(stageId) {
           return;
         }
         const passMatch = /^PASS\s+·\s+(.+)$/.exec(clean);
-        const windowCheck = /^(回执 ID 搜索专项|历史搜索恢复专项|看板失败摘要窗口专项|运行摘要导出专项|运行摘要触发方式专项|浏览器交付记录专项|浏览器交付记录文件|正式 PR 交付记录专项|正式 PR 交付记录文件)：/.exec(passMatch?.[1] || '');
+        const windowCheck = /^(回执 ID 搜索专项|历史搜索恢复专项|脚本标识搜索专项|看板失败摘要窗口专项|运行摘要导出专项|运行摘要触发方式专项|浏览器交付记录专项|浏览器交付记录文件|正式 PR 交付记录专项|正式 PR 交付记录文件)：/.exec(passMatch?.[1] || '');
         if (windowCheck) {
           namedWindowEvidence.set(windowCheck[1], truncateDiagText(passMatch[0]));
           return;
         }
-        if (passMatch && /(?:^中断摘要专项：|isVisible\(\)|隔离副屏不激活模式下.*隐藏窗口)/.test(passMatch[1])) {
+        if (passMatch && /(?:^中断摘要专项：|isVisible\(\)|隔离[主副]屏不激活模式下.*隐藏窗口)/.test(passMatch[1])) {
           if (!keepUnique(visibilityEvidence, seenVisibility, passMatch[0], 2)) omittedEvidence = true;
           return;
         }
@@ -460,10 +461,15 @@ export async function main() {
   const { AGENTDECK_UI_TEST_DISPLAY_ID, AGENTDECK_UI_TEST_NATIVE_FOCUS, AGENTDECK_REVIEW_SERIAL_PHASES } = process.env;
   const displayId = AGENTDECK_UI_TEST_DISPLAY_ID?.trim() || '';
   const nativeFocus = AGENTDECK_UI_TEST_NATIVE_FOCUS === '1';
+  const primaryOnly = process.env.AGENTDECK_UI_TEST_PRIMARY === '1';
+  const screenLabel = primaryOnly ? '主屏' : '副屏';
   const uiGroupCount = resolveParallelGroupCount(process.env, process.platform);
   const parallel = uiGroupCount > 1 && AGENTDECK_REVIEW_SERIAL_PHASES !== '1';
+  const workbenchInactive = process.platform === 'win32' && Boolean(process.env[reviewStageTokenEnv]) && !nativeFocus;
   const uiMode = uiGroupCount > 1
-    ? `测试副屏显示器 ID ${displayId} · Windows UI 不激活模式 · ${uiGroupCount} 组并行`
+    ? `测试${screenLabel}显示器 ID ${displayId} · Windows UI 不激活模式 · ${uiGroupCount} 组并行`
+    : primaryOnly ? `测试主屏显示器 ID ${displayId} · Windows UI 不激活模式`
+    : workbenchInactive ? 'Windows UI 探测副屏并使用不激活模式'
     : nativeFocus ? '原生焦点模式' : displayId ? `显示器 ID ${displayId}` : '默认模式';
   const scheduleInfo = parallel
     ? `两阶段并行（${uiMode}）`
@@ -472,7 +478,7 @@ export async function main() {
   const resultsById = new Map();
   let failed = 0;
   if (parallel) {
-    console.log(`[Review] 两个阶段并行运行。已配置测试副屏（显示器 ID ${displayId}），Windows UI 使用不激活模式。`);
+    console.log(`[Review] 两个阶段并行运行。已配置测试${screenLabel}（显示器 ID ${displayId}），Windows UI 使用不激活模式。`);
     const results = await Promise.all(stages.map(runStage));
     for (const result of results) resultsById.set(result.id, result);
     failed = results.find(result => result.exitCode !== 0)?.exitCode ?? 0;

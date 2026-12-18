@@ -112,7 +112,7 @@ class HistorySearchIndex {
       this.source.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON');
       this.readVersion=this.source.prepare('PRAGMA data_version');
       this.readRevisions=this.source.prepare('SELECT id,revision FROM history_search_revisions');
-      this.readThread=this.source.prepare('SELECT body FROM threads WHERE id=?');
+      this.readThread={get:require('./thread-storage.cjs').archivedReader(this.source)};
       try {
         this.cache=diskCache(cacheFile);
         if(this.cache) {this.prepareCache();this.persistent=true;}
@@ -177,7 +177,7 @@ class HistorySearchIndex {
           if(old===expected) continue;
           if(old!==undefined) this.dropThread(id);
           const item=this.readThread.get(id);
-          if(item) this.indexThread(id,expected,JSON.parse(item.body));
+          if(item) this.indexThread(id,expected,item);
         }
         for(const id of known.keys()) this.dropThread(id);
         this.source.exec('COMMIT');

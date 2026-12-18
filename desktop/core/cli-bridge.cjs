@@ -1,4 +1,8 @@
 'use strict';
+const {mergeModelLimits,effortLimits}=require('./model-limits.cjs');
+const {projectTeamKey}=require('./project-team.cjs');
+const budget=require('./goal-cost.cjs');
+const {createHash}=require('node:crypto');
 
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -54,10 +58,12 @@ function manifest(input) {
 async function request(def, method, params, cwd, signal, onLifecycle) {
   if (signal?.aborted) throw abortError();
   const binary=executablePath(def.executable);
-  const timeout=method==='describe' ? 8000 : 30*60*1000;
+  const timeout=method==='run' ? 30*60*1000 : 8000;
   const packet=JSON.stringify({protocol,method,params})+'\n';
   return new Promise((resolve,reject)=>{
-    const ownRuntime=process.versions.electron && binary.toLowerCase()===process.execPath.toLowerCase();
+    // A portable workbench can be launched through a directory junction.
+    // Compare actual paths on both sides or an adapter can start a second GUI.
+    const ownRuntime=process.versions.electron && binary.toLowerCase()===executablePath(process.execPath).toLowerCase();
     const env=ownRuntime?{...process.env,ELECTRON_RUN_AS_NODE:'1'}:process.env;
     const child=spawn(binary,def.args,{cwd,env,windowsHide:true,shell:false,stdio:['pipe','pipe','pipe']});
     const chunks=[];
@@ -92,7 +98,11 @@ async function request(def, method, params, cwd, signal, onLifecycle) {
       if (code!==0) return reject(new Error(def.name+' 异常退出（'+code+'）。'+printable(diagnostic)));
       try {
         let response;
-        try { response=JSON.parse(Buffer.concat(chunks).toString('utf8').trim()); }
+        try { response=JSON.parse(Buffer.concat(chunks).toString('utf8').trim(),(key,value,context)=>{
+          if((key==='maxPerRequest' || key==='maximum' || key==='amount' && params.chargeLimit) &&
+              !budget.exactAmount(value,context?.source)) throw new Error('无效的金额精度');
+          return value;
+        }); }
         catch { throw new Error('CLI 没有返回有效的单条 JSON 协议回复。'); }
         if (response?.protocol!==protocol || typeof response.ok!=='boolean') throw new Error('CLI 返回的协议版本或完成标识不正确。');
         if (!response.ok) throw new Error(printable(response.error)||def.name+' 请求失败。');
@@ -119,11 +129,20 @@ function catalog(result,def) {
     const efforts=item.efforts ?? [];
     if (!Array.isArray(efforts) || efforts.length>24 || !(efforts.every(effortId)) || new Set(efforts).size!==efforts.length) throw new Error('CLI 返回了无效的思考强度。');
     if (item.defaultEffort && !efforts.includes(item.defaultEffort)) throw new Error('默认思考强度不在模型允许的档位中。');
-    return {id:item.id,label:item.label || item.id,efforts,defaultEffort:item.defaultEffort || ''};
+    const restrictions=item.effortLimits;
+    if(restrictions!==undefined && (!isObject(restrictions) ||
+        Object.entries(restrictions).some(([id,rule])=>!efforts.includes(id) || !isObject(rule))))
+      throw new Error('CLI 思考强度限制与模型目录不符。');
+    const perEffort=restrictions && Object.fromEntries(Object.entries(restrictions)
+      .map(([id,rule])=>[id,mergeModelLimits(rule,rule.limits)]));
+    return {id:item.id,label:item.label || item.id,efforts,defaultEffort:item.defaultEffort || '',
+      ...mergeModelLimits(item,item.limits,item.hidden?{available:false}:null),...(perEffort?{effortLimits:perEffort}:{})};
   });
   const chosen=models.find(item=>item.id===result.defaultModel);
   if (!chosen) throw new Error('CLI 返回的默认模型不在模型目录内。');
-  return {provider:def.id,defaultModel:chosen.id,defaultEffort:chosen.defaultEffort,models,access:[...def.access]};
+  const costControl=budget.control(result.costControl);
+  return {provider:def.id,defaultModel:chosen.id,defaultEffort:chosen.defaultEffort,models,
+    ...mergeModelLimits({access},result,result.limits),...(costControl?{costControl}:{})};
 }
 
 async function describe(def,signal) {
@@ -132,32 +151,93 @@ async function describe(def,signal) {
   finally { await fsp.rm(folder,{recursive:true,force:true,maxRetries:3,retryDelay:80}); }
 }
 
-async function run(def,{role,project,prompt,sessionId,signal,onUpdate=()=>{},schema,onLifecycle}) {
+// An adapter must lock the rate and ceiling without receiving the prompt.
+// Bind the grant to the exact outbound bytes, not to an account's monthly cap.
+async function reserveCharge(def,params,signal) {
+  const {chargeLimit,model,effort,access}=params;
+  const requestHash=createHash('sha256').update(JSON.stringify(params)).digest('hex');
+  const started=Date.now();
+  const folder=await fsp.mkdtemp(path.join(os.tmpdir(),'agentdeck-cli-reserve-'));
+  let receipt;
+  try {
+    receipt=await request(def,'reserveCharge',{chargeLimit,model,effort,access,requestHash},folder,signal);
+  } finally {await fsp.rm(folder,{recursive:true,force:true,maxRetries:3,retryDelay:80});}
+  if(receipt.enforcement!=='hard' || receipt.scope!=='request' || receipt.version!==2 ||
+      receipt.id!==chargeLimit.id || receipt.maximum!==chargeLimit.maximum ||
+      receipt.currency!==chargeLimit.currency || receipt.requestHash!==requestHash ||
+      !Number.isSafeInteger(receipt.expiresAt) || Date.now()<started || receipt.expiresAt<=Date.now() ||
+      receipt.expiresAt>Date.now()+60000)
+    throw new Error('未能核实单次费用上限，未发送模型请求。');
+  return {requestHash,expiresAt:receipt.expiresAt};
+}
+
+// A direct run, connection test or manual retry may not have gone through
+// model-group selection. An adapter can start requiring a hard limit after
+// installation. Check without the project, session or prompt before run.
+async function ordinaryAdmission(def,role,root,signal) {
+  const catalog=await describe(def,signal);
+  if(catalog.costControl) throw new Error('此工具现已启用计费上限。请重新校验适配器并为本次目标授权费用，未发送任务。');
+  const model=catalog.models.find(item=>item.id===(role.model || catalog.defaultModel));
+  if(!model || role.effort && !model.efforts.includes(role.effort))
+    throw new Error('所选 CLI 模型或思考强度已不在当前目录中，未发送任务。');
+  const effort=role.effort || model.defaultEffort || '';
+  const limits=mergeModelLimits(catalog,model,effortLimits(model,effort));
+  if(limits.available===false || limits.connected===false || limits.workspaceAvailable===false ||
+      limits.access && !limits.access.includes(role.access) ||
+      limits.workspace && projectTeamKey(limits.workspace)!==projectTeamKey(root) ||
+      limits.workspaces && !limits.workspaces.some(item=>projectTeamKey(item)===projectTeamKey(root)))
+    throw new Error('所选 CLI 模型当前不可用，或没有本项目要求的文件权限，未发送任务。');
+  if(limits.quotaExhausted) throw new Error('所选 CLI 模型额度已耗尽，未发送任务。');
+  return {limits,effort};
+}
+
+async function run(def,{role,project,prompt,sessionId,signal,onUpdate=()=>{},schema,onLifecycle,beforePrompt,chargeLimit}) {
+  if(def.costControl && !chargeLimit) throw new Error('计费适配器需要本次目标明确授权的费用硬上限，未发送。');
   if (!def.access.includes(role.access)) throw new Error(def.name+' 未声明 '+role.access+' 工作权限，请选择支持的职位或工具。');
   if (!validText(role.name,100) || typeof prompt!=='string' || !prompt.trim()) throw new Error('CLI 职位或任务无效。');
   const root=await directory(project);
   onUpdate({detail:'正在等待 '+def.name+' 回执'});
-  const result=await request(def,'run',{project:root,prompt,role:{id:role.id,name:role.name},access:role.access,
-    model:role.model || '',effort:role.effort || '',sessionId:sessionId || '',outputSchema:schema ?? null},root,signal,onLifecycle);
-  if (result.access!==role.access) throw new Error('CLI 未确认本轮要求的文件权限。');
-  if (!validText(result.model,120) || typeof result.text!=='string') throw new Error('CLI 未提供已使用的模型或有效正文。');
-  if (role.model && result.model!==role.model) throw new Error('CLI 回报的模型与所选模型不符。');
-  if (result.effort && !effortId(result.effort)) throw new Error('CLI 回报的思考强度无效。');
-  if (role.effort && result.effort!==role.effort) throw new Error('CLI 回报的思考强度与所选档位不符。');
-  if (result.sessionId && !validText(result.sessionId,512)) throw new Error('CLI 返回了无效会话标识。');
-  if (result.files!==undefined && (!Array.isArray(result.files) || result.files.length>160 ||
-      result.files.some(f=>!validText(f,2048) || path.isAbsolute(f) || f.split(/[\\/]/).includes('..')))) throw new Error('CLI 改动文件清单须使用项目内相对路径。');
-  if (result.diff!==undefined && typeof result.diff!=='string') throw new Error('CLI 回报的文件差异无效。');
-  if (role.access==='read' && (result.files?.length || result.diff)) throw new Error('CLI 在只读任务中回报了文件改动。');
-  if (!result.text.trim()) {
-    onUpdate({model:result.model,effort:result.effort,sessionId:result.sessionId,
-      confirmedModel:result.model,confirmedEffort:result.effort || null});
-    throw new Error('工具没有返回有效正文。');
+  const admission=chargeLimit?await budget.beforeSubmission(def,chargeLimit,role,root,()=>describe(def,signal)):
+    await ordinaryAdmission(def,role,root,signal);
+  signal?.throwIfAborted();
+  const params={project:root,prompt,role:{id:role.id,name:role.name},access:role.access,
+    ...(chargeLimit?{chargeLimit}:{}),
+    model:role.model || '',effort:role.effort || '',sessionId:sessionId || '',outputSchema:schema ?? null};
+  const grant=chargeLimit?.version===2?await reserveCharge(def,params,signal):null;
+  const approvedAt=Date.now();
+  signal?.throwIfAborted();
+  beforePrompt?.({sessionId,model:role.model,effort:role.effort,...admission});
+  signal?.throwIfAborted();
+  if(grant && (Date.now()<approvedAt || Date.now()>=grant.expiresAt ||
+      grant.requestHash!==createHash('sha256').update(JSON.stringify(params)).digest('hex')))
+    throw new Error('单次费用上限已失效，未发送模型请求。');
+  const result=await request(def,'run',grant?{...params,grant}:params,root,signal,onLifecycle);
+  if(chargeLimit) budget.confirmSettlement(chargeLimit,result,grant);
+  try {
+    if (result.access!==role.access) throw new Error('CLI 未确认本轮要求的文件权限。');
+    if (!validText(result.model,120) || typeof result.text!=='string') throw new Error('CLI 未提供已使用的模型或有效正文。');
+    if (role.model && result.model!==role.model) throw new Error('CLI 回报的模型与所选模型不符。');
+    if (result.effort && !effortId(result.effort)) throw new Error('CLI 回报的思考强度无效。');
+    if (role.effort && result.effort!==role.effort) throw new Error('CLI 回报的思考强度与所选档位不符。');
+    if (result.sessionId && !validText(result.sessionId,512)) throw new Error('CLI 返回了无效会话标识。');
+    if (result.files!==undefined && (!Array.isArray(result.files) || result.files.length>160 ||
+        result.files.some(f=>!validText(f,2048) || path.isAbsolute(f) || f.split(/[\\/]/).includes('..')))) throw new Error('CLI 改动文件清单须使用项目内相对路径。');
+    if (result.diff!==undefined && typeof result.diff!=='string') throw new Error('CLI 回报的文件差异无效。');
+    if (role.access==='read' && (result.files?.length || result.diff)) throw new Error('CLI 在只读任务中回报了文件改动。');
+    if (!result.text.trim()) {
+      onUpdate({model:result.model,effort:result.effort,sessionId:result.sessionId,
+        confirmedModel:result.model,confirmedEffort:result.effort || null});
+      throw new Error('工具没有返回有效正文。');
+    }
+    return {text:result.text,model:result.model,effort:result.effort || '',
+      ...(result.confirmedCost?{confirmedCost:{amount:result.confirmedCost.amount,currency:result.confirmedCost.currency}}:{}),
+      confirmedModel:result.model,confirmedEffort:result.effort || null,
+      sessionId:result.sessionId || '',
+      contextUsage:measuredUsage(result.contextUsage),canCompact:false,files:result.files || [],diff:result.diff || ''};
+  } catch(error) {
+    if(chargeLimit) error.confirmedCost=result.confirmedCost;
+    throw error;
   }
-  return {text:result.text,model:result.model,effort:result.effort || '',
-    confirmedModel:result.model,confirmedEffort:result.effort || null,
-    sessionId:result.sessionId || '',
-    contextUsage:measuredUsage(result.contextUsage),canCompact:false,files:result.files || [],diff:result.diff || ''};
 }
 
 module.exports={protocol,manifest,executablePath,describe,run};

@@ -4,11 +4,12 @@ const {runPermissionPolicy,isReviewRole,reviewRoleNames}=require('./permission-p
 const {namedFileRequest}=require('./named-file-request.cjs');
 
 function resolveDispatchPermissions(text,roles,{source=null,ordinary=true,continuesNamedDraft=false}={}) {
-  const allowContentPreservation=ordinary && (!source || source.kind==='followup');
+  const readOnly={reviewOnly:true,restrictedRoleIds:[]};
+  if(['aside','inbox','device'].includes(source?.kind)) return {...readOnly,namedRequest:null};
+  const allowContentPreservation=ordinary && (!source || source.kind==='followup' || source.kind==='relay');
   const namedRequest=allowContentPreservation
     ? namedFileRequest(text) || (continuesNamedDraft?{eligible:false,protected:[]}:null)
     : null;
-  const readOnly={reviewOnly:true,restrictedRoleIds:[]};
   if(namedRequest) return {...readOnly,namedRequest};
   const permission=source?.kind==='ci-repair'
     ? {reviewOnly:false,restrictedRoleIds:[]}

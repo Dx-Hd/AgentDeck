@@ -20,11 +20,11 @@ const relative=value=>value.split(path.sep).join('/');
 const limitFiles=160;
 const gitEnvironmentKeys=new Set(['GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_NAMESPACE','GIT_PREFIX','GIT_CEILING_DIRECTORIES','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS','GIT_LITERAL_PATHSPECS','GIT_GLOB_PATHSPECS','GIT_NOGLOB_PATHSPECS','GIT_ICASE_PATHSPECS']);
 
-function runProcess(binary,args,{cwd,extra={},input,allow=[0],limit=2*1024*1024,timeout=30000}={}) {
+function runProcess(binary,args,{cwd,extra={},input,allow=[0],limit=2*1024*1024,timeout=30000,signal}={}) {
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!gitEnvironmentKeys.has(key.toUpperCase())));
   Object.assign(env,{LC_ALL:'C',GIT_TERMINAL_PROMPT:'0',GIT_LFS_SKIP_SMUDGE:'1',GH_PROMPT_DISABLED:'1',...extra});
   return new Promise((resolve,reject)=>{
-    const child=execFile(binary,args,{cwd,env,windowsHide:true,encoding:'buffer',maxBuffer:limit,timeout},(error,stdout,stderr)=>{
+    const child=execFile(binary,args,{cwd,env,windowsHide:true,encoding:'buffer',maxBuffer:limit,timeout,signal},(error,stdout,stderr)=>{
       if (!error || allow.includes(error.code)) return resolve({stdout,code:error?.code || 0});
       const detail=printable(String(stderr || '').replace(/(https?:\/\/)[^\s/@]+@/gi,'$1[已隐藏]@')) || (error.code==='ENOENT'?'本机找不到 '+path.basename(binary):'命令退出或超时。');
       reject(new Error(detail));
@@ -294,17 +294,38 @@ class GitDelivery {
       if(pr?.state!=='OPEN') throw new Error('原 PR 已关闭或发生变化，请核对后再推送。');
     }
     await this.command(root,['push','--porcelain','--no-follow-tags','--recurse-submodules=no','--',remote,`${receipt.commit}:refs/heads/${receipt.branch}`],{timeout:60000});
-    return {...receipt,remote,pushedAt:Date.now(),...(receipt.remote===remote?{}:{pr:null,prCheckedAt:null})};
+    // Remember the sanitized destination at push time, even before a PR exists.
+    // A later change to the remote URL must never redirect an existing receipt.
+    const {repository:previous,...priorReceipt}=receipt;
+    const repository=config.github?config.repository:'';
+    return {...priorReceipt,remote,pushedAt:Date.now(),...(repository?{repository}:{}),
+      ...(receipt.remote===remote && (!previous || previous.toLowerCase()===repository.toLowerCase())?{}:{pr:null,prCheckedAt:null})};
   }
 
   async ghContext({project,receipt,remote}) {
     const {root,config}=await this.remoteFor(project,receipt,remote);
-    if (!config.github || receipt.remote!==remote || !receipt.pushedAt || !oid(receipt.baseCommit)) throw new Error('请先将这轮提交推送到可识别的 GitHub 仓库。');
+    if (!config.github || receipt.remote!==remote || !receipt.pushedAt || !oid(receipt.baseCommit) ||
+        receipt.repository && receipt.repository.toLowerCase()!==config.repository.toLowerCase())
+      throw new Error('请先将这轮提交推送到可识别的 GitHub 仓库并核对推送目标。');
     return {root,repository:config.repository};
   }
 
-  async findPR({root,repository},receipt) {
+  async findPR({root,repository},receipt,{eventNumber,signal}={}) {
     const fields='number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup';
+    if(Number.isSafeInteger(eventNumber) && eventNumber>0) {
+      // A missing item in "pr list" may be outside its first page. Resolve the
+      // exact PR before treating an old check or comment as superseded.
+      const {stdout}=await this.ghCommand(root,['pr','view',String(eventNumber),'--repo',repository,'--json',fields],
+        {signal,timeout:15000,limit:1024*1024,extra:{GH_HOST:'github.com'}});
+      const row=JSON.parse(clean(stdout));
+      if(row?.number!==eventNumber || row.url?.toLowerCase()!=='https://'+repository.toLowerCase()+'/pull/'+eventNumber ||
+          !['OPEN','CLOSED','MERGED'].includes(row.state) || !oid(row.headRefOid) ||
+          typeof row.headRefName!=='string' || typeof row.baseRefName!=='string') throw new Error('无法核对原 PR。');
+      const list=row.statusCheckRollup;
+      return {url:row.url,number:row.number,state:row.state,headRefOid:row.headRefOid,headRefName:row.headRefName,
+        baseRefName:row.baseRefName,checkedAt:Date.now(),checksComplete:Array.isArray(list) && list.length<100 && list.every(Boolean),
+        checks:Array.isArray(list)?list.filter(Boolean).map(item=>normalizeCheck(item,repository)):[]};
+    }
     const {stdout}=await this.ghCommand(root,['pr','list','--repo',repository,'--state','all','--head',receipt.branch,'--base',receipt.baseBranch,'--json',fields]);
     const rows=JSON.parse(clean(stdout));
     const expected=receipt.history?.at(-1)?.pr?.number || receipt.pr?.number;
@@ -379,4 +400,4 @@ class GitDelivery {
   }
 }
 
-module.exports={GitDelivery};
+module.exports={GitDelivery,ghCoordinates};

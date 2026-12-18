@@ -44,10 +44,30 @@ function searchContent(thread) {
   function evidence(location,entry,base) {
     fields('file',location,entry,base,'path');
     fields('verification',location,entry,base,'detail','sha256','replySHA256');
+    for(const [index,item] of array(entry?.items).entries()) {
+      const path=[...base,'items',index];
+      fields('file',location,item,path,'path');
+      fields('verification',location,item,path,'id','state','detail','sha256','replySHA256','replyStepId',
+        'verificationId','manualNote','workspace','freshness');
+    }
   }
   function requirement(location,spec,base) {
     fields('file',location,spec,base,'path');
     fields('verification',location,spec,base,'contains','replyContains');
+    if(spec?.version!==1) return;
+    for(const [index,item] of array(spec.items).entries()) {
+      const path=[...base,'items',index];
+      fields('file',location,item,path,'path');
+      fields('verification',location,item,path,'id','text','contains','replyContains','freshness','scriptId','url');
+      for(const [stepIndex,step] of array(item?.steps).entries()) {
+        const stepPath=[...path,'steps',stepIndex];
+        fields('verification',location,step,stepPath,'selector');
+        if(step.action==='assertText') fields('verification',location,step,stepPath,'value');
+        if(step.action==='assertCount' && parseExpectedCount(step.value)!==null) {
+          add('verification',location,[...stepPath,'value'],String(step.value));
+        }
+      }
+    }
   }
   add('title',{scope:'thread'},['title'],thread.title);
   for(const [ri,run] of array(thread.runs).entries()) {

@@ -193,7 +193,7 @@ class ExtensionPacks {
       return normalizeManifest(item);
     });
     const workflows=workflowIds.map(id=>{
-      const flow=this.workflows.local().find(item=>item.id===id);
+      const flow=this.workflows.checkedLocal(id);
       if(!flow) throw new Error('找不到要导出的本地流程。');
       return {id:flow.id,name:flow.name,text:flow.text,steps:flow.steps,acceptance:flow.acceptance || null};
     });

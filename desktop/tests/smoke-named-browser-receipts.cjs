@@ -176,9 +176,12 @@ async function driveWorkbench({ids,review,later,development,binding,summary,firs
   await fix(other,'verification-step-value-0','1');
   await assert.rejects(acceptance(),/缺少当前草稿版本/u);
   await reviewAgain();
-  await click(selector('named-draft-'+ids.runId)+' summary');
+  await click(selector('nav-board'));
+  await click(selector('task-board-row-'+ids.runId)+'[data-state="adopt"]');
+  await wait('从看板定位并展开原轮次的待采纳草稿',()=>dom(query=>document.querySelector(query)?.open,selector('named-draft-'+ids.runId)));
   await click(acceptButton);
   await wait('原轮次采纳',async()=>(await oldRun()).namedDraft.state==='adopted');
+  assert.equal(await dom(async runId=>(await window.agentDeck.taskBoard()).some(row=>row.runId===runId),ids.runId),false);
   assert.equal((await detail()).thread.runs.at(-1).id,later.id);
   assert.ok(cliDiscoveryCalls>0,'The workbench must use the fixture CLI discovery.');
 }

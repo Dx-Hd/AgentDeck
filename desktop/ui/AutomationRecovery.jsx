@@ -56,7 +56,7 @@ export function RecoveryPolicyText({policy}) {
   return '每轮最多 '+policy.maxRetries+' 次 · '+(policy.fallback?testedName(policy.fallback,providerName):'网络错误使用原模型');
 }
 
-export function DeliveryRecordStatus({record,canRetry,threadId,runId,api,testId}) {
+export function DeliveryRecordStatus({record,canRetry,directory,threadId,runId,api,testId}) {
   const [pending,setPending]=useState(false);
   const [error,setError]=useState('');
   if(!record) return null;
@@ -74,6 +74,7 @@ export function DeliveryRecordStatus({record,canRetry,threadId,runId,api,testId}
       <span className="delivery-record-open-error" role="alert" data-testid={testId+'-retry-error'}> · 重新保存失败 · {record.retryError}</span>}
     {record.state==='saved' && threadId && runId && <> · <button type="button" className="automation-link"
       data-testid={testId+'-open'} onClick={()=>act(api.openAutomationDeliveryRecord)} disabled={pending}>打开交付记录</button></>}
+    {canRetry && directory && <span data-testid={testId+'-directory'}> · 请核对重存位置 <bdi>{directory}</bdi></span>}
     {canRetry && threadId && runId && <> · <button type="button" className="automation-link"
       data-testid={testId+'-retry'} onClick={()=>act(api.retryAutomationDeliveryRecord)} disabled={pending}>
       {pending?'正在重新保存…':'重新保存交付'}</button></>}
@@ -304,7 +305,7 @@ export function AutomationOverview({report,rules=noEntries,api,onOpenTask,onOpen
             <PreReviewTestStatus test={item.preReviewTest} testId={testId}
               logOnly={Boolean(active && item.progress && item.preReviewTest?.state==='running')}
               onOpenLog={recordId=>openTask(recordId,testId+'-log')}/>
-            <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} threadId={item.threadId} runId={item.runId}
+            <DeliveryRecordStatus record={item.deliveryRecord} canRetry={item.canRetryDelivery} directory={item.retryDirectory} threadId={item.threadId} runId={item.runId}
               api={api} testId={'overview-delivery-record-'+item.runId}/>
             {(item.recovery?.used>0 || item.recovery?.events?.length>0 || item.recovery?.lastStop) && <RecoveryLog recovery={item.recovery} testId={'overview-recovery-'+id}/>}
           </div>

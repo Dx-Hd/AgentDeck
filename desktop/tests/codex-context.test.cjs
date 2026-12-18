@@ -197,6 +197,19 @@ test('Codex steers the active turn by ID and requires a matching acknowledgment'
   assert.equal(fixture.methods.filter(method=>method==='turn/start').length,1);
 });
 
+test('a revoked reference after loading a Codex session stops the compaction request',async t=>{
+  let loaded=false,verified=0;
+  const fixture=adapter(t,method=>{if(method==='thread/resume') loaded=true;});
+  await assert.rejects(fixture.compactCodex({...options,beforeCompact(){
+    assert.ok(loaded);
+    verified++;
+    throw new Error('经验授权已撤销');
+  }}),/经验授权已撤销/);
+  assert.equal(verified,1);
+  assert.ok(!fixture.methods.includes('thread/compact/start'));
+  assert.ok(fixture.methods.includes('thread/unsubscribe'));
+});
+
 test('manual compaction verifies the original session and waits for its own item and successful turn', async t => {
   const updates = [];
   const fixture = adapter(t, (method, params, emit) => {

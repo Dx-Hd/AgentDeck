@@ -1,13 +1,39 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
-const { randomBytes } = require('node:crypto');
+const { randomBytes,createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const {recoverCompactions} = require('./session-context.cjs');
+const {ProjectExperience} = require('./project-experience.cjs');
+const {StreamJournal,ThreadHeaders}=require('./thread-storage.cjs');
 const {projectTeamKey,projectRolesFor,isRequiredTestId} = require('./project-team.cjs');
+const {directoryIdentity}=require('./project-directory.cjs');
 
 const projectTeamsKey='projectTeamsV1';
+const modelDirectoriesKey='projectModelDirectoriesV1';
+const modelScopeVersion=(key,directory,team)=>createHash('sha256')
+  .update(JSON.stringify([key,directory,team?.profiles,team?.modelGroups])).digest('hex');
+const reviewModels='目录已变化或旧记录缺少目录凭据，请在项目团队重新核对模型组、跨工具和付费授权。';
+const automationKey='automations.v1';
+const retiredKey='automationRetiredHistory.v1';
+// Only these settings can change the identity, project or capabilities of a
+// dispatched step. UI preferences and connection observations are independent.
+const dispatchKeys=new Set(['roles',projectTeamsKey,modelDirectoriesKey,'removedProjectsV1','tools','cliAdaptersV1',
+  'plugins.v1','workflowsV1','extensionPacks.v1']);
+const guardedKey=key=>dispatchKeys.has(key) || key===automationKey || key===retiredKey;
+
+// Compare all required settings in one SQLite snapshot. A missing row is
+// different from a stored JSON null. Preserve legacy UTF-16 text comparisons.
+function settingsGuard(db,keys,utf8) {
+  const placeholders=keys.map(()=>'(?,?)').join(',');
+  const value=utf8?'CAST(s.body AS BLOB)':'s.body COLLATE BINARY';
+  const difference=db.prepare(`WITH expected(name,stamp) AS (VALUES ${placeholders})
+    SELECT 1 FROM expected LEFT JOIN settings s ON s.key=expected.name
+    WHERE CASE WHEN expected.stamp IS NULL THEN s.key IS NOT NULL
+      ELSE typeof(s.body)!='text' OR ${value} IS NOT expected.stamp END LIMIT 1`);
+  return bodies=>!difference.get(...keys.flatMap(key=>[key,bodies.get(key) ?? null]));
+}
 
 function plainRecord(value) {
   if (!value || typeof value!=='object') return false;
@@ -134,22 +160,95 @@ function clearRemovedCommitBackups(run) {
   return changed;
 }
 
+// The last streamed round and an ordinary persisted round share the same
+// interruption rules. No project or filesystem checks belong in this step.
+function interruptRun(run) {
+  if (!['running', 'queued'].includes(run.state)) return false;
+  delete run.waitingForProject;
+  run.state = 'interrupted';
+  run.error = '上次运行中断。可核对已完成的步骤后继续。';
+  for (const step of run.steps) {
+    if (step.summarySessionRecovery?.state === 'running') {
+      const state = ['completed','failed','cancelled'].includes(step.state) ? step.state : 'interrupted';
+      Object.assign(step.summarySessionRecovery,{state,finishedAt:step.finishedAt || Date.now()});
+      if (state === 'failed' && step.error) step.summarySessionRecovery.recoveryError = step.error;
+    }
+    if (['connecting','running'].includes(step.originalReviewContinuation?.state)) {
+      Object.assign(step.originalReviewContinuation,{state:'interrupted',finishedAt:Date.now()});
+    }
+    if (step.state === 'running') {
+      step.state = 'interrupted';
+      step.error = '应用关闭前该步骤尚未取得完成回执。';
+    }
+  }
+  // A queued step is the entry point if the app stopped between two steps.
+  if (!run.steps.some(s => ['failed','interrupted'].includes(s.state))) {
+    const reserved=run.recovery?.events?.findLast(event=>event.status==='reserved' && !event.startedAt);
+    const next=run.steps.find(s=>s.id===reserved?.stepId && s.attempt===reserved.attempt && s.state==='queued') || run.steps.find(s=>s.state==='queued');
+    if (next) { next.state = 'interrupted'; next.error = run.error; }
+    else if (run.steps.every(s => s.state === 'completed')) {
+      run.state = 'completed'; run.error = '';
+    }
+  }
+  return true;
+}
+
 // The sidebar can detect also the import and recovery paths that write to
 // this Map directly. SQLite changes to settings or indexes do not affect it.
 class ThreadRecords extends Map {
-  constructor(rows) {
+  constructor(headers,journal) {
     super();
     this.revision=0;
-    for(const {id,body} of rows) super.set(id,JSON.parse(body));
+    this.cold=new Map();
+    this.read=id=>{
+      const thread=journal.load(id);
+      const header=this.cold.get(id);
+      if(header && (!thread || thread.id!==id || projectTeamKey(header.project)!==projectTeamKey(thread.project) ||
+          journal.versions.get(thread)?.revision!==journal.known.get(id)))
+        throw new Error('这条历史记录的项目或版本已变化，请重开工作台后核对。');
+      return thread;
+    };
+    for(const row of headers.rows()) {
+      journal.known.set(row.id,row.revision);
+      const summary=headers.validated(row);
+      if(summary) {
+        this.cold.set(row.id,summary);
+        super.set(row.id,undefined);
+      } else {
+        const thread=row.body==null?this.read(row.id):journal.observe(JSON.parse(row.body),row.revision);
+        const projected=headers.schedule(thread,row.revision);
+        if(headers.initial && projected) {
+          // First migration can release a completed body immediately, without
+          // waiting for the next restart or rewriting any conversation.
+          this.cold.set(row.id,projected);
+          super.set(row.id,undefined);
+        } else super.set(row.id,thread);
+      }
+    }
   }
-  set(id,thread) {super.set(id,thread);this.revision++;return this;}
+  get(id) {
+    if(!this.cold.has(id)) return super.get(id);
+    const thread=this.read(id);
+    if(!thread || thread.id!==id) throw new Error('历史对话已变更，请刷新工作台。');
+    this.cold.delete(id);
+    super.set(id,thread);
+    return thread;
+  }
+  *loaded() {for(const [id,thread] of super.entries()) if(!this.cold.has(id)) yield thread;}
+  *values() {for(const id of this.keys()) yield this.get(id);}
+  *entries() {for(const id of this.keys()) yield [id,this.get(id)];}
+  [Symbol.iterator]() {return this.entries();}
+  forEach(callback,owner) {for(const [id,thread] of this) callback.call(owner,thread,id,this);}
+  set(id,thread) {this.cold.delete(id);super.set(id,thread);this.revision++;return this;}
   delete(id) {
+    this.cold.delete(id);
     const removed=super.delete(id);
     if(removed) this.revision++;
     return removed;
   }
   clear() {
     if(this.size) this.revision++;
+    this.cold.clear();
     super.clear();
   }
 }
@@ -158,70 +257,109 @@ class Store {
   constructor(file) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
+    try {this.#initialize();}
+    catch(error) {
+      try {if(this.db.isTransaction) this.db.exec('ROLLBACK');}
+      finally {this.db.close();}
+      throw error;
+    }
+  }
+  #initialize() {
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000; CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, body TEXT NOT NULL);');
     installHistoryRevisions(this.db);
+    this.journal=new StreamJournal(this.db,interruptRun);
+    // Group the DDL on first migration. A deferred savepoint avoids taking
+    // a write lock on an existing, up-to-date profile during a normal reopen.
+    this.db.exec('SAVEPOINT workspace_schema');
+    this.headers=new ThreadHeaders(this.db);
+    this.relayLock=new (require('./relay-lock.cjs').RelayLock)(this.db);
+    this.goalClock=new (require('./goal-clock.cjs').GoalClock)(this.db);
+    this.projectExperience=new ProjectExperience(this);
+    this.db.exec('RELEASE workspace_schema');
     this.putThread = this.db.prepare('INSERT INTO threads(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body');
-    this.getThread = this.db.prepare('SELECT body FROM threads WHERE id=?');
-    this.putSetting = this.db.prepare('INSERT INTO settings(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
-    this.settings = new Map(this.db.prepare('SELECT key,body FROM settings').all().map(row => [row.key, JSON.parse(row.body)]));
-    this.threads = new ThreadRecords(this.db.prepare('SELECT id,body FROM threads').iterate());
+    this.putSetting = this.db.prepare('INSERT INTO settings(key,body) VALUES(?,CAST(? AS TEXT)) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
+    // Keep the exact original bytes, including legacy JSON whitespace and
+    // ordering. Read the value and token from the same SQLite snapshot.
+    const utf8=this.db.prepare('PRAGMA encoding').get().encoding==='UTF-8';
+    this.settingStamp=body=>utf8?Buffer.from(body,'utf8'):body;
+    this.dispatchUnchanged=settingsGuard(this.db,[...dispatchKeys],utf8);
+    this.automationUnchanged=settingsGuard(this.db,[...dispatchKeys,retiredKey,automationKey],utf8);
+    this.guardedBodies=new Map();
+    this.settings = new Map(this.db.prepare('SELECT key,body FROM settings').all().map(row => {
+      if(guardedKey(row.key)) this.guardedBodies.set(row.key,this.settingStamp(row.body));
+      return [row.key, JSON.parse(row.body)];
+    }));
+    this.threads = new ThreadRecords(this.headers,this.journal);
+    this.conflicts=new Map();
     const savedRoles = this.settings.get('roles');
     this.roles = loadRoles(savedRoles);
     if (savedRoles && JSON.stringify(savedRoles) !== JSON.stringify(this.roles)) this.set('roles', this.roles);
-    for (const thread of this.threads.values()) {
+    this.goalClock.restore(this.threads.loaded());
+    for (const thread of this.threads.loaded()) {
       let changed = recoverCompactions(thread);
       for (const run of thread.runs) {
+        if(run.relayPause?.state==='stopping') this.relayLock.unsettled.set(run.id,thread.project);
         if (clearRemovedCommitBackups(run)) changed = true;
-        if (!['running', 'queued'].includes(run.state)) continue;
-        delete run.waitingForProject;
-        run.state = 'interrupted';
-        run.error = '上次运行中断。可核对已完成的步骤后继续。';
-        for (const step of run.steps) {
-          if (step.summarySessionRecovery?.state === 'running') {
-            const state = ['completed','failed','cancelled'].includes(step.state) ? step.state : 'interrupted';
-            Object.assign(step.summarySessionRecovery,{state,finishedAt:step.finishedAt || Date.now()});
-            if (state === 'failed' && step.error) step.summarySessionRecovery.recoveryError = step.error;
-          }
-          if (['connecting','running'].includes(step.originalReviewContinuation?.state)) {
-            Object.assign(step.originalReviewContinuation,{state:'interrupted',finishedAt:Date.now()});
-          }
-          if (step.state === 'running') {
-            step.state = 'interrupted';
-            step.error = '应用关闭前该步骤尚未取得完成回执。';
-          }
-        }
-        // A queued step is the entry point if the app stopped between two steps.
-        if (!run.steps.some(s => ['failed','interrupted'].includes(s.state))) {
-          const reserved=run.recovery?.events?.findLast(event=>event.status==='reserved' && !event.startedAt);
-          const next=run.steps.find(s=>s.id===reserved?.stepId && s.attempt===reserved.attempt && s.state==='queued') || run.steps.find(s=>s.state==='queued');
-          if (next) { next.state = 'interrupted'; next.error = run.error; }
-          else if (run.steps.every(s => s.state === 'completed')) {
-            run.state = 'completed'; run.error = '';
-          }
-        }
-        changed = true;
+        if (interruptRun(run)) changed = true;
       }
       if (changed) this.save(thread);
     }
   }
   readArchivedThread(id) {
-    const row=this.getThread.get(id);
-    return row ? JSON.parse(row.body) : null;
+    return this.threads.read(id);
   }
 
+  automationChanged() {
+    this.automationConflict??=Object.assign(new Error('另一工作台的自动化规则、权限或任务已变化。本窗口已停止调度，请关闭重复的工作台并重新打开。'),
+      {code:'STALE_AUTOMATIONS'});
+    return this.automationConflict;
+  }
+  assertDispatchSettingsCurrent() {
+    if(!this.dispatchUnchanged(this.guardedBodies)) throw new Error('另一工作台的项目、职位或执行权限已变化，请重新打开工作台核对。');
+  }
+  assertAutomationsCurrent() {
+    if(this.automationConflict || !this.automationUnchanged(this.guardedBodies))
+      throw this.automationChanged();
+  }
+  assertAutomationStart(project) {
+    // Two processes can both recover the exact same pending reservation.
+    // Only the first may add a run. Check the durable thread set while the
+    // journal holds the same writer transaction that inserts this thread.
+    this.assertAutomationsCurrent();
+    try {this.assertThreadSetCurrent();}
+    catch(error) {
+      if(error.code==='STALE_THREAD') throw this.automationChanged();
+      throw error;
+    }
+    this.assertProjectAvailable(project);
+  }
   set(key, value) {
+    if(guardedKey(key)) return this.setMany([[key,value]]);
     this.putSetting.run(key, JSON.stringify(value));
     this.settings.set(key, value);
   }
   setMany(entries) {
+    const guarded=new Map();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const [key,value] of entries) this.putSetting.run(key,JSON.stringify(value));
+      // A batch can remove a project and pause its rules together. Compare
+      // the original settings once, before writing any member of the batch.
+      if(entries.some(([key])=>key===automationKey || key===retiredKey)) this.assertAutomationsCurrent();
+      else if(entries.some(([key])=>dispatchKeys.has(key))) this.assertDispatchSettingsCurrent();
+      for (const [key,value] of entries) {
+        const body=JSON.stringify(value);
+        // Reuse the encoded bytes for the write. Existing readers still see
+        // the original TEXT column, including on UTF-16 databases.
+        const data=guardedKey(key)?this.settingStamp(body):body;
+        if(guardedKey(key)) guarded.set(key,data);
+        this.putSetting.run(key,data);
+      }
       this.db.exec('COMMIT');
     } catch(error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
+    for(const [key,body] of guarded) this.guardedBodies.set(key,body);
     for (const [key,value] of entries) this.settings.set(key,value);
   }
   get removedProjects() { return this.settings.get('removedProjectsV1') || []; }
@@ -248,11 +386,55 @@ class Store {
   }
   isProjectRemoved(project) { return this.removedProjects.includes(projectKey(project)); }
   assertProjectAvailable(project) {
+    this.relayLock.assert(project);
     if (this.isProjectRemoved(project)) throw new Error('该项目已从工作台删除，请重新选择项目文件夹。');
   }
-  save(thread) {
-    this.putThread.run(thread.id, JSON.stringify(thread));
-    this.threads.set(thread.id, thread);
+  assertThreadCurrent(thread) {
+    if(this.conflicts.has(thread.id)) throw this.conflicts.get(thread.id);
+    this.journal.assertCurrent(thread);
+  }
+  assertThreadSetCurrent() {
+    if(this.conflicts.size) throw this.conflicts.values().next().value;
+    this.journal.assertSet(this.threads);
+  }
+  assertRelayStart(project,source) {
+    // The second window may have continued or returned this transfer between
+    // preview and insertion. Hold the same write transaction for both checks
+    // and the new conversation. Later saves use the normal revision token.
+    this.assertThreadSetCurrent();
+    this.assertProjectAvailable(project);
+    const active=this.db.prepare("SELECT root,json_extract(body,'$.task.threadId') AS originThread,"+
+      "json_extract(body,'$.task.runId') AS originRun FROM task_relay WHERE id=? AND phase='active'").get(source.transferId);
+    if(!active || projectTeamKey(active.root)!==projectTeamKey(project) || active.originThread!==source.originThread ||
+        active.originRun!==source.originRun) throw new Error('交接状态已变化，请核对当前工作台的接管记录。');
+  }
+  save(thread,streams,checkpoint) {
+    if(this.conflicts.has(thread.id)) throw this.conflicts.get(thread.id);
+    try {
+      if(!(streams || checkpoint) || !this.journal.append(thread,streams,checkpoint)) {
+        const source=thread.runs?.at(-1)?.source;
+        let check;
+        if(source && thread.runs.at(-1).state==='queued' && !this.threads.has(thread.id)) {
+          if(source.kind==='relay') check=()=>this.assertRelayStart(thread.project,source);
+          if(source.kind==='automation') check=()=>this.assertAutomationStart(thread.project);
+        }
+        const revision=this.journal.full(thread,this.putThread,check);
+        this.headers.schedule(thread,revision);
+      }
+      this.threads.set(thread.id, thread);
+      const latest=thread.runs?.at(-1);
+      if(latest?.goal) this.goalClock.track(latest);
+    } catch(error) {
+      if(error.code==='STALE_THREAD') {
+        this.conflicts.set(thread.id,error);
+        this.headers.queue.delete(thread.id);
+        this.journal.large.delete(thread.id);
+        const current=this.journal.load(thread.id);
+        if(current) this.threads.set(thread.id,current);
+        else this.threads.delete(thread.id);
+      }
+      throw error;
+    }
   }
   assertProviderAccess(provider,access) {
     const adapter=this.settings.get('cliAdaptersV1')?.find(def=>def.id===provider);
@@ -297,6 +479,31 @@ class Store {
     this.assertProviderAccess(profile.provider,role.access);
     return profile;
   }
+  checkedModelGroup(group,{loading=false,previous}={}) {
+    if(!plainRecord(group) || Object.keys(group).some(key=>!['enabled','allowCrossProvider','allowPaid','maxRetries','candidates',
+      'strategy','autoFailover','independentReview','codexReservePercent'].includes(key)))
+      throw new Error('职位模型组设置无效。');
+    const {enabled,allowCrossProvider,allowPaid,maxRetries,candidates}=group;
+    if(typeof enabled!=='boolean' || typeof allowCrossProvider!=='boolean' || typeof allowPaid!=='boolean')
+      throw new Error('请明确设置模型组开关、跨来源和付费授权。');
+    if(![1,2,3].includes(maxRetries)) throw new Error('模型组重试次数须为 1 至 3 次。');
+    if(!Array.isArray(candidates) || candidates.length>4 || enabled && !candidates.length)
+      throw new Error('模型组最多配置 4 个候选，启用时至少需要 1 个。');
+    const choices=[];
+    for(const choice of candidates) {
+      if(!plainRecord(choice) || Object.keys(choice).some(key=>!['provider','model','effort'].includes(key)))
+        throw new Error('模型组候选只接受执行工具、模型和思考强度。');
+      const profile=modelSettings({},choice,id=>typeof id==='string' && /^[a-z][a-z0-9-]{1,39}$/.test(id));
+      if(!profile.model) throw new Error('请为模型组候选指定明确的模型。');
+      if(!loading && !this.hasProvider(profile.provider)) {
+        const retained=!enabled && Array.isArray(previous?.candidates) && previous.candidates.some(candidate=>
+          candidate?.provider===profile.provider && candidate.model===profile.model && (candidate.effort ?? '')===profile.effort);
+        if(!retained) throw new Error('请为模型组候选选择已注册的执行工具。');
+      }
+      if(!choices.some(item=>item.provider===profile.provider && item.model===profile.model)) choices.push(profile);
+    }
+    return {enabled,allowCrossProvider,allowPaid,maxRetries,candidates:choices,...require('./model-strategy.cjs').strategyOptions(group)};
+  }
   checkedReviewFallback(choice) {
     const profile=this.checkedTeamProfile({access:'read'},choice);
     if (!profile.model) throw new Error('请选择明确的备用审查模型。');
@@ -331,6 +538,15 @@ class Store {
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles:Object.fromEntries(profiles),
       ...(isRequiredTestId(saved.requiredTest)?{requiredTest:saved.requiredTest}:{}),
       ...(isRequiredTestId(saved.autoReviewTest)?{autoReviewTest:saved.autoReviewTest}:{})};
+    if(plainRecord(saved.modelGroups)) {
+      const groups=[];
+      for(const roleId of team.roleIds) {
+        if(!Object.hasOwn(saved.modelGroups,roleId)) continue;
+        try { groups.push([roleId,this.checkedModelGroup(saved.modelGroups[roleId],{loading:true})]); }
+        catch { continue; }
+      }
+      if(groups.length) team.modelGroups=Object.fromEntries(groups);
+    }
     if(team.autoReviewTest && saved.autoReviewTiming==='before-review') team.autoReviewTiming=saved.autoReviewTiming;
     if(saved.continueOriginalReview===true) team.continueOriginalReview=true;
     if (saved.reviewFallback) {
@@ -349,6 +565,18 @@ class Store {
   }
   projectTeam(project) {
     return this.readProjectTeam(this.projectTeamSnapshot(project));
+  }
+  projectModelScope(project,directory=directoryIdentity(project)) {
+    const key=projectKey(project),saved=this.projectTeamSnapshot(project);
+    const version=modelScopeVersion(key,directory,saved);
+    const grants=this.settings.get(modelDirectoriesKey);
+    const recorded=plainRecord(grants) && Object.hasOwn(grants,key)?grants[key]:undefined;
+    return {version,needsReview:!!saved?.modelGroups && recorded!==version};
+  }
+  assertProjectModelScope(project) {
+    const groups=this.projectTeamSnapshot(project)?.modelGroups;
+    if(groups && Object.values(groups).some(group=>group?.enabled===true) &&
+       this.projectModelScope(project).needsReview) throw new Error(reviewModels);
   }
   projectTeams() {
     const records=this.settings.get(projectTeamsKey);
@@ -394,21 +622,25 @@ class Store {
   projectRoles(project) {
     return projectRolesFor(this.roles,this.projectTeam(project));
   }
-  saveProjectTeam(project,input) {
+  saveProjectTeam(project,input,review) {
     if (!projectKey(project)) throw new Error('请选择本机项目文件夹。');
-    let key;
+    let key,root;
     try {
-      const root=fs.realpathSync(project);
+      root=fs.realpathSync.native(project);
       if(fs.statSync(root).isDirectory()) key=projectKey(root);
     } catch { /* Report a consistent error for missing and inaccessible folders. */ }
     if (!key) throw new Error('项目文件夹不存在或无法打开。');
     const records={...this.settings.get(projectTeamsKey)};
+    // Keep projectTeamsV1 readable by earlier workbenches. The second
+    // settings row is compared and committed in the same SQLite transaction.
+    const bindings={...this.settings.get(modelDirectoriesKey)};
     if (input===null) {
       delete records[key];
-      this.set(projectTeamsKey,records);
+      delete bindings[key];
+      this.setMany([[projectTeamsKey,records],[modelDirectoriesKey,bindings]]);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','modelGroups','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -428,16 +660,33 @@ class Store {
       throw new Error('请选择本项目的测试脚本和执行时机。');
     const team={roleIds:this.roles.filter(role=>members.has(role.id)).map(role=>role.id),profiles,
       ...(requiredTest?{requiredTest}:{}),...(autoReviewTest?{autoReviewTest}:{})};
+    if(input.modelGroups!==undefined) {
+      if(!plainRecord(input.modelGroups)) throw new Error('项目模型组设置无效。');
+      const groups=Object.entries(input.modelGroups).map(([roleId,group])=>{
+        if(!members.has(roleId)) throw new Error('模型组须属于当前项目团队的职位。');
+        return [roleId,this.checkedModelGroup(group,{previous:records[key]?.modelGroups?.[roleId]})];
+      });
+      if(groups.length) team.modelGroups=Object.fromEntries(groups);
+    }
     if(input.autoReviewTiming) team.autoReviewTiming=input.autoReviewTiming;
     if(input.continueOriginalReview!==undefined && typeof input.continueOriginalReview!=='boolean')
       throw new Error('请选择是否自动继续原审查。');
     if(input.continueOriginalReview) team.continueOriginalReview=true;
     if (input.reviewFallback!=null) team.reviewFallback=this.checkedReviewFallback(input.reviewFallback);
     if (input.antigravityQuotaFallback!=null) team.antigravityQuotaFallback=this.checkedAntigravityQuotaFallback(input.antigravityQuotaFallback);
-    this.set(projectTeamsKey,{...records,[key]:team});
+    if(team.modelGroups || review) {
+      const directory=directoryIdentity(root);
+      const scope=this.projectModelScope(root,directory);
+      if(review && review.version!==scope.version) throw new Error('目录或模型组已变化，请重新打开项目团队核对。');
+      if(team.modelGroups && scope.needsReview && review?.confirmed!==true) throw new Error(reviewModels);
+      if(team.modelGroups) bindings[key]=modelScopeVersion(key,directory,team);
+    }
+    if(!team.modelGroups) delete bindings[key];
+    this.setMany([[projectTeamsKey,{...records,[key]:team}],[modelDirectoriesKey,bindings]]);
     return structuredClone(team);
   }
   rolesForRun(overrides,project) {
+    this.assertProjectModelScope(project);
     return rolesForRun(this.projectRoles(project),overrides,id=>this.hasProvider(id));
   }
   setRoleEnabled(id, enabled) {
@@ -447,7 +696,16 @@ class Store {
     if (role.enabled === enabled) return {...role};
     return this.persistRole({...role, enabled});
   }
-  close() { this.db.close(); }
+  close() {
+    try {
+      try {this.projectExperience.expiry.flush(true);}
+      finally {this.goalClock.flush();}
+    }
+    finally {
+      try {this.headers.flush(true);}
+      finally {this.db.close();}
+    }
+  }
 }
 
 module.exports = { Store, defaults, rolesForRun, modelSettings, builtinProvider };

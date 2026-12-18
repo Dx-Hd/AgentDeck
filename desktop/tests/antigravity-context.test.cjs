@@ -1078,6 +1078,20 @@ test('Antigravity never reports a resumed session default zero as historical use
   assert.deepEqual(await provider.readAntigravityContext(opts), {canCompact:false});
 });
 
+test('a revoked reference after loading an Antigravity session stops the prompt before compaction',async t=>{
+  let verified=0;
+  const {provider,opts,history}=await fixture(t,(method,params,notify)=>{
+    if(method==='session/resume') notify(commands('compact'));
+  });
+  await assert.rejects(provider.compactAntigravity({...opts,beforeCompact(){
+    assert.ok(history.some(call=>call.method==='session/resume'));
+    verified++;
+    throw new Error('经验授权已撤销');
+  }}),/经验授权已撤销/);
+  assert.equal(verified,1);
+  assert.ok(!history.some(call=>call.method==='session/prompt'));
+});
+
 test('native Antigravity compaction keeps the role and session and reads the resulting window from a fresh replay', async t => {
   const {provider,opts,history} = await fixture(t, (method, params, notify) => {
     if (method === 'session/resume') { notify(commands('compact')); notify(occupancy(830)); }

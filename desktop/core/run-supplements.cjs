@@ -1,7 +1,15 @@
 'use strict';
 
+function includesNote(receipt,item,index) {
+  return Array.isArray(receipt.ids)?receipt.ids.includes(item.id):receipt.count>index;
+}
+
 function hasSubmission(step,item,index) {
-  return step.supplementSubmissions?.find(receipt=>Array.isArray(receipt.ids)?receipt.ids.includes(item.id):receipt.count>index);
+  return step.supplementSubmissions?.find(receipt=>includesNote(receipt,item,index));
+}
+
+function submissionsFor(step,item,index) {
+  return (step.supplementSubmissions || []).filter(receipt=>includesNote(receipt,item,index));
 }
 
 function queuedRun(thread,id) {
@@ -20,4 +28,4 @@ function supplementText(text,others) {
   return value;
 }
 
-module.exports={hasSubmission,queuedRun,pendingQueue,supplementText};
+module.exports={hasSubmission,submissionsFor,queuedRun,pendingQueue,supplementText};

@@ -2,31 +2,57 @@
 
 const {randomUUID}=require('node:crypto');
 const fs=require('node:fs/promises');
+const {lstatSync,unlinkSync}=require('node:fs');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const limit=256*1024;
 
-async function writeManifest(file,value,{maxBytes}={}) {
+async function writeManifest(file,value,{maxBytes,relayLock}={}) {
   let body=JSON.stringify(value,null,2)+'\n';
   if(maxBytes && Buffer.byteLength(body)>maxBytes) {
     body=JSON.stringify(value);
     if(Buffer.byteLength(body)>maxBytes) throw new Error('清单超过可导出的文件大小。');
   }
-  await writeUtf8File(file,body);
+  await writeUtf8File(file,body,{relayLock});
 }
 
-async function writeUtf8File(file,body,{exclusive=false}={}) {
+function ownsStagingFile(file,created) {
+  if(!created) return false;
+  const current=lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  return current?.isFile() && current.dev===created.dev && current.ino===created.ino &&
+    current.birthtimeNs===created.birthtimeNs;
+}
+
+async function writeUtf8File(file,body,{exclusive=false,relayLock,assertDestination}={}) {
+  if(relayLock) return relayLock.output(file,target=>writeUtf8File(target,body,{exclusive,assertDestination}));
   const staging=path.join(path.dirname(file),'.agentdeck-'+randomUUID()+'.tmp');
+  let created;
+  const verifyStaging=()=>{
+    if(!assertDestination) return;
+    assertDestination();
+    if(!ownsStagingFile(staging,created)) throw new Error('保存目录中的临时记录已变化，请重新核对。');
+  };
   const handle=await fs.open(staging,'wx');
   try {
-    try {await handle.writeFile(body,'utf8');await handle.sync();} finally {await handle.close();}
+    try {
+      // The parent may have been replaced while the exclusive open was
+      // pending. Do not send any bytes until this handle belongs to it.
+      if(assertDestination) {
+        created=await handle.stat({bigint:true});
+        verifyStaging();
+      }
+      await handle.writeFile(body,'utf8');
+      await handle.sync();
+    } finally {await handle.close();}
     if(exclusive) {
       // Publish the complete file without replacing an existing directory entry.
+      verifyStaging();
       try {await fs.link(staging,file);}
       catch(error) {
         // Windows exFAT can report an unsupported hard link as EISDIR (nodejs/node#65817).
         const windowsUnsupportedLink=process.platform==='win32' && error.code==='EISDIR';
         if(!windowsUnsupportedLink && !['ENOTSUP','EOPNOTSUPP','ENOSYS'].includes(error.code)) throw error;
+        verifyStaging();
         await fs.copyFile(staging,file,fs.constants.COPYFILE_EXCL);
       }
       return;
@@ -39,7 +65,12 @@ async function writeUtf8File(file,body,{exclusive=false}={}) {
         await delay(15 * 2**attempt);
       }
     }
-  } finally {await fs.rm(staging,{force:true});}
+  } finally {
+    if(!assertDestination) await fs.rm(staging,{force:true});
+    // A different directory may now contain an unrelated file with the
+    // same name. Only unlink the exact temporary entry we just created.
+    else if(ownsStagingFile(staging,created)) unlinkSync(staging);
+  }
 }
 
 async function readManifest(file) {

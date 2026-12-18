@@ -262,6 +262,9 @@ h1, h2, h3, h4, p { margin: 0; }
 .artifact span { overflow-wrap: anywhere; min-width: 0; flex: 1; font: 11px/1.5 "Cascadia Code",Consolas,"Microsoft YaHei UI",monospace; }
 .artifact .icon { margin-top: 2px; }
 .text-fold { padding-top: 9px; }
+.experience-references { margin: 0 0 8px 34px; color: var(--text-secondary); font-size: 12px; }
+.experience-references > div { display: flex; flex-wrap: wrap; gap: 5px 10px; align-items: center; padding-top: 6px; overflow-wrap: anywhere; }
+.experience-references code { color: var(--text-muted); }
 .text-fold summary { cursor: pointer; color: var(--text-secondary); font-size: 11.5px; }
 .text-fold pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 270px; padding: 7px; font-size: 11px; background: var(--code-bg); }
 .text-fold.session code { display: block; margin-top: 4px; font-size: 10px; overflow-wrap: anywhere; }
@@ -414,3 +417,9 @@ h1, h2, h3, h4, p { margin: 0; }
 .selection-context strong { flex:none; font-weight:600; }
 .step-retry .field { margin-top:10px; max-width:440px; }
 .step-retry .field textarea { resize:vertical; min-height:42px; }
+.model-decision {overflow-wrap:anywhere;line-height:1.55}
+.model-decision>div {padding:6px 10px}
+.model-decision ul {margin:4px 0;padding-inline-start:18px}
+.goal-conversation {margin:8px 0;padding:12px;border:1px solid var(--line);border-radius:10px;font-size:13px;overflow-wrap:anywhere}
+.goal-conversation p {margin:5px 0;color:var(--text-secondary)}
+.goal-conversation pre {max-height:300px;overflow:auto;background:var(--code-bg);padding:10px;font-size:12px}

@@ -78,7 +78,10 @@ async function verify() {
   const panelText=()=>dom(()=>document.querySelector('[data-testid=environment-panel]')?.innerText || '');
   const usageText=()=>dom(()=>document.querySelector('[data-testid=context-usage]')?.innerText || '');
   await waitFor('工具',async()=>(await snapshot()).tools.filter(tool=>tool.available).length===2);
-  await waitFor('默认环境侧栏',()=>visible('environment-panel'),10000);
+  await waitFor('项目面板入口',()=>visible('toggle-inspector'),10000);
+  assert.equal(await visible('environment-panel'),false);
+  await click('toggle-inspector');
+  await waitFor('打开面板后默认显示环境',()=>visible('environment-panel'),10000);
   await waitFor('本机 Git 分支',async()=>(await panelText()).includes('feature/context-panel'),10000);
   const environment=await dom(()=>window.agentDeck.environment({}));
   assert.equal(environment.directory,project);

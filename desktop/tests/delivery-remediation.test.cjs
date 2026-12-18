@@ -43,6 +43,141 @@ async function settle(f,ids) {
 }
 const direct='@开发工程师 核对并交付项目内回执，禁止二次委派。';
 const criteria={path:'receipt.txt',freshness:'changed'};
+const {normalizeCriteria,assessCriteria}=require('../core/delivery-criteria.cjs');
+const {ProjectVerification}=require('../core/project-verification.cjs');
+const {ProjectCommands}=require('../core/project-commands.cjs');
+const checklist=(...items)=>({version:1,items:items.map(item=>({text:item.id,required:true,...item}))});
+const fileItem={id:'receipt',kind:'file',...criteria,contains:'good'};
+const testItem={id:'suite',kind:'test',scriptId:'node:test'};
+const pageItem={id:'page',kind:'browser',url:'http://127.0.0.1:8123/',steps:[
+  {action:'click',selector:'#search'},{action:'assertText',selector:'#status',value:'空结果'}]};
+
+test('checklist only accepts explicit scoped checks and manager suggestions quote user text',async context=>{
+  for(const items of [[fileItem,fileItem],[{...fileItem,path:'../escape'}],[{...testItem,scriptId:'npm:test && echo'}],
+    [{...pageItem,steps:pageItem.steps.slice(0,1)}],[{...pageItem,url:'https://example.org'}],[{...fileItem,required:false}]])
+    assert.throws(()=>normalizeCriteria(checklist(...items)));
+  const fixture=await workspace(context,async({role,schema})=>{
+    assert.equal(role.access,'read');
+    assert.ok(schema.properties.items);
+    return {text:JSON.stringify({items:['验收空结果','额外授权','验收空结果']})};
+  });
+  assert.deepEqual(await fixture.engine.suggestCriteria({text:'请验收空结果。'}),['验收空结果']);
+  assert.equal(fixture.store.threads.size,0);
+});
+
+test('checklist remediates only failed evidence, serializes confirmations and survives restart',async context=>{
+  const calls=[];
+  const fixture=await workspace(context,async({role,prompt,project})=>{
+    calls.push(role.access);
+    if(calls.length===1) {
+      await fs.utimes(path.join(project,criteria.path),new Date(0),new Date(0));
+      return {text:'original'};
+    }
+    assert.match(prompt,/仅返工这一项/);
+    await fs.writeFile(path.join(project,criteria.path),'good');
+    return {text:'fixed'};
+  });
+  await fs.writeFile(path.join(fixture.project,criteria.path),'old');
+  const {engine}=fixture;
+  const acceptance=checklist(fileItem,{id:'answer',kind:'reply',replyContains:'original'},{id:'human',kind:'manual'});
+  const ids=await engine.send({text:direct,acceptance});
+  const before=await settle(fixture,ids);
+  const first=before.deliveryChecks[0];
+  assert.deepEqual(first.items.map(item=>item.state),['failed','passed','unverified']);
+  assert.equal(first.items[0].freshness,'unchanged');
+  assert.deepEqual(before.deliveryActions.targets.map(target=>target.itemId),['receipt']);
+  const repair={...ids,stepId:before.steps[0].id,expectedCheckAt:first.checkedAt,itemId:'receipt'};
+  await assert.rejects(engine.remediateDelivery({...repair,itemId:'human'}),/失败项/);
+  fixture.store.setRoleEnabled('developer',false);
+  await assert.rejects(engine.remediateDelivery(repair),/原职位/);
+  fixture.store.setRoleEnabled('developer',true);
+  const pending=engine.remediateDelivery(repair);
+  await assert.rejects(engine.remediateDelivery(repair),/忙/);
+  await pending;
+  const fixed=await settle(fixture,ids);
+  assert.equal(fixed.deliveryChecks.length,2,fixed.error);
+  assert.deepEqual(fixed.deliveryChecks[1].items.map(item=>item.state),['passed','passed','unverified']);
+  assert.equal(fixed.deliveryActions.canRemediate,false);
+  const {thread,run}=engine.resolve(ids);
+  const foreign=await assessCriteria(thread,{...run,id:'other-run'});
+  assert.equal(foreign.items[0].state,'unverified');
+  const altered=structuredClone(run);
+  altered.deliveryBaseline.items[0].sha256=hash('unrelated');
+  assert.equal((await assessCriteria(thread,altered)).items[0].state,'unverified');
+  await assert.rejects(engine.recheckDelivery(repair),/更新/);
+  const confirmation={...ids,expectedCheckAt:fixed.deliveryChecks[1].checkedAt,manual:{itemId:'human',state:'passed',note:'已对照原文'}};
+  await fs.writeFile(path.join(fixture.project,'other.txt'),'changed');
+  await assert.rejects(engine.recheckDelivery(confirmation),/变化/);
+  const current=await engine.recheckDelivery({...ids,expectedCheckAt:confirmation.expectedCheckAt});
+  const confirmed=await engine.recheckDelivery({...confirmation,expectedCheckAt:current.checkedAt});
+  assert.equal(confirmed.state,'passed');
+  assert.deepEqual(calls,['write','write']);
+  await fixture.close();await fixture.open();
+  const restored=await settle(fixture,ids);
+  assert.equal(restored.state,'completed',restored.error);
+  assert.deepEqual(restored.acceptance.items.map(item=>item.id),['receipt','answer','human']);
+  assert.equal(restored.deliveryChecks.at(-1).items[2].manualNote,'已对照原文');
+});
+
+test('checklist ties real test and browser evidence to run, exact steps, attempt and workspace',async context=>{
+  const fixture=await workspace(context,async()=>({text:'ok'}));
+  const {engine,project,dir}=fixture;
+  const filename=path.join(project,'demo.test.cjs');
+  await fs.writeFile(filename,'require("node:test")("check",()=>{});');
+  const ids=await engine.send({text:direct,acceptance:checklist(testItem,pageItem)});
+  await settle(fixture,ids);
+  const {thread,run}=engine.resolve(ids);
+  const browser={close(){},async run(record){
+    return {state:'passed',url:record.url,results:record.steps.map(({action,selector})=>({
+      action,selector,state:'passed',startedAt:Date.now(),finishedAt:Date.now()}))};
+  }};
+  const service=new ProjectVerification({engine,commands:new ProjectCommands(),browser,dataDir:dir});
+  context.after(()=>service.close());
+  const latest=()=>run.deliveryChecks.at(-1);
+  const verify=itemId=>service.verifyCriteria({...ids,itemId,expectedCheckAt:latest().checkedAt});
+  const recheck=()=>engine.recheckDelivery({...ids,expectedCheckAt:latest().checkedAt});
+  const result=await verify('suite');
+  assert.equal(result.exitCode,0,result.error);
+  assert.deepEqual(latest().items.map(item=>item.state),['passed','unverified']);
+  const page=await verify('page');
+  assert.equal(latest().state,'passed',JSON.stringify(latest().items));
+  assert.deepEqual(latest().items.map(item=>item.verificationId),[result.id,page.id]);
+  for(const mutate of [copy=>copy.id='foreign',copy=>copy.steps[0].attempt=9,copy=>copy.verifications[1].results.pop(),
+    copy=>copy.acceptance.items[1].steps[1].value='different',copy=>copy.verifications[0].exitCode=1]) {
+    const copy=structuredClone(run);
+    mutate(copy);
+    assert.equal((await assessCriteria(thread,copy)).state,'unverified');
+  }
+  await fs.writeFile(filename,'throw new Error("fail");');
+  await assert.rejects(verify('suite'),/变化/);
+  assert.equal((await recheck()).state,'unverified');
+  await verify('suite');
+  assert.deepEqual(latest().items.map(item=>item.state),['failed','unverified']);
+  await fs.writeFile(filename,'require("node:fs").writeFileSync("during.txt","changed");');
+  await recheck();await verify('suite');
+  assert.equal(latest().state,'unverified');
+  await service.close();
+  await assert.rejects(verify('page'),/关闭/);
+  assert.equal(run.deliveryCheckPending,false);
+});
+
+test('a configured required test satisfies the matching checklist item once and survives reload',async context=>{
+  const fixture=await workspace(context,async()=>({text:'ok'}));
+  const {engine,project,store,dir}=fixture;
+  await fs.writeFile(path.join(project,'demo.test.cjs'),'require("node:test")("check",()=>{});');
+  store.saveProjectTeam(project,{roleIds:store.roles.map(role=>role.id),requiredTest:'node:test'});
+  const service=new ProjectVerification({engine,commands:new ProjectCommands(),browser:{close(){}},dataDir:dir});
+  engine.requiredValidation=(...args)=>service.runRequired(...args);
+  const ids=await engine.send({text:direct,acceptance:checklist(testItem)});
+  const run=await settle(fixture,ids);
+  assert.equal(run.state,'completed',run.error);
+  assert.equal(run.verifications.length,1);
+  assert.equal(run.verifications[0].required,true);
+  assert.equal(run.deliveryChecks[0].items[0].verificationId,run.verifications[0].id);
+  await service.close();await fixture.close();await fixture.open();
+  const check=await fixture.engine.recheckDelivery({...ids,expectedCheckAt:run.deliveryChecks[0].checkedAt});
+  assert.equal(check.state,'passed');
+});
 
 test('hash comparison distinguishes absent, newly created, rewritten with identical bytes, changed and unmeasurable files',async t=>{
   const {project,dir}=await workspace(t);

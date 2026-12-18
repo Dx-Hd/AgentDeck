@@ -1,18 +1,56 @@
 'use strict';
 
-const {randomUUID} = require('node:crypto');
+const {randomUUID,createHash} = require('node:crypto');
+const {isDeepStrictEqual}=require('node:util');
 const path = require('node:path');
 const {directory} = require('./workspace.cjs');
+const {automationGrant,assertAutomationProject,projectChanged,deliveryGrant}=require('./project-directory.cjs');
 const {normalizeAcceptance} = require('./delivery-check.cjs');
+const {normalizeGoal}=require('./workflow-goal.cjs');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
-const {normalizeRecoveryPolicy,overview,preserveUnlinked,queryOverview,automaticReviewStatus,preReviewTestStatus,originalReviewStatus,projectKey} = require('./automation-recovery.cjs');
+const {normalizeRecoveryPolicy,overview,unlinkedSetting,queryOverview,automaticReviewStatus,preReviewTestStatus,originalReviewStatus,projectKey} = require('./automation-recovery.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
 
 const setting = 'automations.v1';
 const minute = 60000;
 const historyLimit = 40;
 const live = state => state === 'queued' || state === 'running' || state === 'dispatching';
+const scheduled = pending => pending?.trigger==='schedule' || pending?.occurrence?.startsWith('schedule:');
+const expiredGoal=(goal,at)=>goal!=null && (!Number.isSafeInteger(goal.deadline) || goal.deadline<=at);
+const expiredMessage='持续目标已到截止时间，未派发。请重新核对目标和截止时间。';
+const futureSlot=(goal,next)=>next!=null && !expiredGoal(goal,next)?next:null;
+function checkGoalWindow(goal,now,nextAt) {
+  if(expiredGoal(goal,now)) throw new Error(expiredMessage);
+  if(nextAt!=null && expiredGoal(goal,nextAt)) throw new Error('下次运行须早于持续目标的截止时间。');
+}
+function editVersion(rule) {
+  // Timer progress does not invalidate an editor. A pause, new commitment
+  // or a different assignment does, including edits in the same millisecond.
+  const {pending,history,updatedAt,nextAt,zone,...configuration}=rule;
+  return createHash('sha256').update(JSON.stringify(configuration)).digest('hex');
+}
+function reviewVersion(rule,grant,purpose='project') {
+  return createHash('sha256').update(JSON.stringify([rule.id,editVersion(rule),purpose,grant])).digest('hex');
+}
+const deliveryChanged=()=>new Error('交付记录保存目录已变化，请关闭编辑器并重新核对保存位置。');
+function deliveryPermission(input,original,directory) {
+  if(!input.deliveryReview) return original.deliveryGrant ?? null;
+  const current=deliveryGrant(directory);
+  if(!current || input.deliveryReview.confirmed!==true || input.editVersion!==editVersion(original) ||
+      input.deliveryReview.version!==reviewVersion(original,current,'delivery'))
+    throw deliveryChanged();
+  return current;
+}
+function assignmentChanged(before,after) {
+  // Names, the next slot and history do not authorize a different job.
+  // A manually requested delivery already owns its original output path.
+  // Changing the rule's default folder must not redirect that delivery.
+  const fields=['project','projectGrant','roleId','text','workflow','command','acceptance','goal','costApproval',
+    'codexReservePercent','recoveryPolicy'];
+  if(scheduled(before.pending)) fields.push('deliveryDirectory','deliveryGrant','schedule');
+  return fields.some(key=>!isDeepStrictEqual(before[key] ?? null,after[key] ?? null));
+}
 const message = error => String(error?.message || error || '自动化执行失败。').slice(0,2000);
 
 function scheduleOf(value) {
@@ -108,12 +146,14 @@ function codexReserveOf(value) {
 }
 
 class Automations {
-  constructor({store,dispatch,resolveCommand,resolveWorkflow,readCodexQuota,getRun,onChange=()=>{},now=Date.now}) {
+  constructor({store,dispatch,resolveCommand,resolveWorkflow,readCodexQuota,approveCost,consumeCost,getRun,onChange=()=>{},now=Date.now}) {
     this.store=store;
     this.dispatch=dispatch;
     this.resolveCommand=resolveCommand;
     this.resolveWorkflow=resolveWorkflow;
     this.readCodexQuota=readCodexQuota;
+    this.approveCost=approveCost;
+    this.consumeCost=consumeCost;
     this.getRun=getRun || ((threadId,runId)=>store.threads?.get(threadId)?.runs.find(run=>run.id===runId));
     this.onChange=onChange;
     this.now=()=>Number(now());
@@ -124,19 +164,42 @@ class Automations {
     this.timer=null;
   }
   get rules() { return this.store.settings.get(setting) || []; }
+  conflict(error) {
+    if(error?.code!=='STALE_AUTOMATIONS') return false;
+    if(!this.stale) {
+      this.stale=error;
+      clearTimeout(this.timer);
+      for(const controller of this.quotaReads.values()) controller.abort();
+      this.onChange();
+    }
+    return true;
+  }
+  assertFresh() {
+    if(this.stale) throw this.stale;
+    try {this.store.assertAutomationsCurrent?.();}
+    catch(error) {this.conflict(error);throw error;}
+  }
   get(id) {
     const rule=this.rules.find(item=>item.id===id);
     if (!rule) throw new Error('自动化规则不存在。');
     return rule;
   }
-  write(rules) {
-    this.store.set(setting,rules);
+  write(rules,archive) {
+    // A later re-enable starts with the next slot. Persist revocation alongside
+    // the pause so a previous, still resolving occurrence cannot be revived.
+    if(this.stale) throw this.stale;
+    try {
+      const updated=rules.map(rule=>!rule.enabled && scheduled(rule.pending) && !rule.pending.revoked
+        ? {...rule,pending:{...rule.pending,revoked:true}}:rule);
+      if(archive) this.store.setMany([archive,[setting,updated]]);
+      else this.store.set(setting,updated);
+    } catch(error) {this.conflict(error);throw error;}
     this.arm();
     this.onChange();
   }
-  put(next) {
+  put(next,archive) {
     const rules=this.rules;
-    this.write(rules.some(rule=>rule.id===next.id)?rules.map(rule=>rule.id===next.id?next:rule):[next,...rules]);
+    this.write(rules.some(rule=>rule.id===next.id)?rules.map(rule=>rule.id===next.id?next:rule):[next,...rules],archive);
   }
   actual(entry,rule) {
     if (!entry.runId) return entry;
@@ -149,28 +212,43 @@ class Automations {
     const linked=rule && source?.kind==='automation' && source.id===rule.id && source.occurrence===entry.occurrence;
     const matched=linked && thread?.project && projectKey(thread.project)===projectKey(rule.project);
     const preReviewTest=linked?preReviewTestStatus(run):undefined;
-    const preview=matched?automationDeliveryPreview(run,delivery):{};
+    const preview=matched?automationDeliveryPreview(run,delivery,thread):{};
     return {...entry,state:run.state,error:run.error || stepError || (entry.state===run.state?entry.error:'') || '',finishedAt:run.finishedAt || null,
       waitingForProject:run.waitingForProject,...delivery,...preview,autoReview:automaticReviewStatus(run),preReviewTest,
       originalReview:matched?originalReviewStatus(run,{...delivery,...preview}):undefined};
   }
   busy(rule) { return Boolean(rule.pending || rule.history.some(entry=>live(this.actual(entry).state))); }
   present(rule) {
-    const {pending,zone,...data}=rule;
+    const {pending,zone,projectGrant,deliveryGrant:grant,...data}=rule;
+    if(!projectGrant) data.projectReviewRequired=true;
     const history=rule.history.map(entry=>this.actual(entry,rule));
+    if(rule.goal) {
+      if(expiredGoal(rule.goal,this.now())) data.goalWindow='expired';
+      else if(rule.enabled && rule.schedule.type!=='manual' && !rule.costClaim && futureSlot(rule.goal,rule.nextAt)==null)
+        data.goalWindow='last';
+      if(data.goalWindow) data.nextAt=null;
+    }
     return {...data,history,busy:Boolean(pending || history.some(entry=>live(entry.state)))};
   }
   snapshot({overviewLimit=120}={}) {
-    const rules=this.rules.map(rule=>this.present(rule));
+    // Only an editor opened from a window snapshot establishes this baseline.
+    // A programmatic save result is still a receipt, not an editable snapshot.
+    const rules=this.rules.map(rule=>({...this.present(rule),editVersion:editVersion(rule)}));
     const report=overview(this.store,rules,this.now());
     const total=report.entries.length;
-    return {rules,overview:{...report,total,truncated:total>overviewLimit,entries:report.entries.slice(0,overviewLimit)}};
+    const stale=this.stale || this.store.automationConflict;
+    return {rules,...(stale?{conflict:stale.message}:{}),
+      overview:{...report,total,truncated:total>overviewLimit,entries:report.entries.slice(0,overviewLimit)}};
   }
   readOverview(query,options) {
     const rules=this.rules.map(rule=>this.present(rule));
     return queryOverview(overview(this.store,rules,this.now()),query,options);
   }
-  hasScheduled() { return this.rules.some(rule=>rule.enabled && rule.schedule.type!=='manual'); }
+  hasScheduled() {
+    if(this.stale || this.store.automationConflict) return false;
+    return this.rules.some(rule=>rule.enabled && rule.schedule.type!=='manual' && (rule.pending ||
+      !rule.costClaim && (!rule.goal || !expiredGoal(rule.goal,this.now()) && futureSlot(rule.goal,rule.nextAt)!=null)));
+  }
   async resolve(rule) {
     if (rule.workflow) {
       if (!this.resolveWorkflow) throw new Error('当前无法读取流程。');
@@ -183,12 +261,39 @@ class Automations {
     const command=await this.resolveCommand({...rule.command,roleId:rule.roleId});
     return {text:checkedText(command?.text),pluginVersion:command.pluginVersion,commandName:command.name,packId:command.packId,packVersion:command.packVersion};
   }
+  reviewProject({id,editVersion:version,purpose}) {
+    this.assertFresh();
+    const rule=this.get(id);
+    if(!version || version!==editVersion(rule)) throw new Error('规则已变化，请重新打开后核对。');
+    if(purpose==='delivery') {
+      const current=deliveryGrant(rule.deliveryDirectory);
+      if(!current) throw new Error('原交付记录保存目录不可用。可选择其他目录，或保留原设置，稍后再核对。');
+      if(current===rule.deliveryGrant) return {needsReview:false};
+      return {needsReview:true,version:reviewVersion(rule,current,'delivery')};
+    }
+    const grant=automationGrant(rule.project);
+    if(rule.projectGrant===grant && !rule.projectReviewRequired) return {needsReview:false};
+    return {needsReview:true,version:reviewVersion(rule,grant)};
+  }
   async save(input) {
+    if(this.stopping) throw new Error('工作台正在退出，未保存规则。');
+    this.assertFresh();
     if (!input || typeof input!=='object') throw new Error('请填写自动化规则。');
     const original=input.id?this.get(input.id):null;
+    if(original && input.editVersion!==undefined && input.editVersion!==editVersion(original))
+      throw new Error('规则已变化，未覆盖新设置。请保留需要的修改，关闭编辑器后重新打开规则核对。');
     const name=typeof input.name==='string'?input.name.trim():'';
     if (!name || name.length>80) throw new Error('请填写 1 至 80 字的规则名称。');
     const workflow=workflowOf(Object.hasOwn(input,'workflow')?input.workflow:original?.workflow);
+    const goalInput=Object.hasOwn(input,'goal')?input.goal:original?.goal;
+    if(goalInput!=null && !workflow) throw new Error('持续目标需要绑定工作流。');
+    const goal=goalInput==null?null:normalizeGoal(goalInput,!input.enabled && original?0:this.now());
+    let costApproval;
+    if(goal?.maxCost!=null) {
+      if(!goal.allowMetered || goal.version!==2 || typeof this.approveCost!=='function' || typeof this.consumeCost!=='function')
+        throw new Error('自动化来源不能确认金额上限，请使用动作预算。');
+      if(original?.costClaim) throw new Error('本次计费授权已经占用，请重新核对目标创建新规则。');
+    }
     const codexReservePercent=codexReserveOf(Object.hasOwn(input,'codexReservePercent')?input.codexReservePercent:original?.codexReservePercent);
     const recoveryPolicy=normalizeRecoveryPolicy(Object.hasOwn(input,'recoveryPolicy')?input.recoveryPolicy:original?.recoveryPolicy,
       id=>this.store.hasProvider(id));
@@ -204,20 +309,46 @@ class Automations {
       deliveryDirectory.includes('\0') || process.platform==='win32' && !/^[a-z]:[\\/]/i.test(deliveryDirectory))) {
       throw new Error('请选择交付记录的本机保存目录。');
     }
-    let project;
-    if (!enabled && original && original.project===input.project) project=original.project;
-    else project=await checkedProject(input.project);
+    const sameOutput=deliveryDirectory && projectKey(original?.deliveryDirectory)===projectKey(deliveryDirectory);
+    const selectedGrant=sameOutput?null:deliveryGrant(deliveryDirectory);
+    // A paused rule can be renamed while its disk is offline. Never rebind
+    // it implicitly by editing a label or resolving a newly redirected path.
+    const keep=!enabled && original && original.project===input.project && !input.projectReview;
+    const project=keep?original.project:await checkedProject(input.project);
+    const projectGrant=keep?original.projectGrant:automationGrant(project);
+    if(!keep && original) {
+      const samePath=projectKey(original.project)===projectKey(project);
+      if(!samePath && projectKey(original.project)===projectKey(input.project)) throw projectChanged();
+      if(samePath && (original.projectGrant!==projectGrant || original.projectReviewRequired)) {
+        if(input.projectReview?.confirmed!==true || input.editVersion!==editVersion(original) ||
+            input.projectReview.version!==reviewVersion(original,projectGrant)) throw projectChanged();
+      }
+    }
+    const outputGrant=sameOutput?deliveryPermission(input,original,deliveryDirectory):selectedGrant;
     let text=workflow?(original?.text || ''):command && !input.text?'':checkedText(input.text);
     let workflowName=original?.workflowName || '';
-    if (enabled || !original) {
+    if (enabled || !original || goal?.maxCost!=null) {
       const prepared=await this.resolve({text,roleId:input.roleId,command,workflow,project});
       text=prepared.text;
       if (prepared.workflow) workflowName=prepared.workflow.name;
+      if(goal?.maxCost!=null) {
+        costApproval=this.approveCost(prepared.workflow,goal);
+        if(typeof costApproval!=='string' || !/^[a-f0-9]{64}$/.test(costApproval) || costApproval!==input.costApproval)
+          throw new Error('无法确认本次计费授权，请重新预览模型、费用与目标。');
+      }
     }
     const prior=original?this.get(original.id):null;
+    if(this.stopping) throw new Error('工作台正在退出，未保存规则。');
+    if(prior?.costClaim || costApproval && prior!==original) throw new Error('计费授权已变化或占用，请重新核对。');
+    if(prior!==original) throw new Error('规则已变化，请刷新后重新核对。');
+    if(!keep) assertAutomationProject(project,projectGrant);
+    if(input.deliveryReview && outputGrant!==deliveryGrant(deliveryDirectory))
+      throw deliveryChanged();
     if (enabled) this.store.assertProjectAvailable?.(project);
     const stamp=this.now();
     const same=prior && prior.enabled===enabled && JSON.stringify(prior.schedule)===JSON.stringify(schedule);
+    const nextAt=enabled?(same && prior.nextAt!=null?prior.nextAt:nextTime(schedule,stamp)):null;
+    if(enabled) checkGoalWindow(goal,stamp,nextAt);
     let history=prior?.history || [];
     if (prior && prior.project!==project) {
       // Freeze the legacy attribution in the same write that changes the rule project.
@@ -227,30 +358,47 @@ class Automations {
         return {...entry,project:pendingProject ?? prior.project};
       });
     }
-    const rule={id:prior?.id || randomUUID(),createdAt:prior?.createdAt || stamp,updatedAt:stamp,name,project,roleId:workflow?'':input.roleId,text,command,acceptance,schedule,enabled,
-      ...(deliveryDirectory?{deliveryDirectory}:{}),
+    const rule={id:prior?.id || randomUUID(),createdAt:prior?.createdAt || stamp,updatedAt:stamp,name,project,projectGrant,roleId:workflow?'':input.roleId,text,command,acceptance,schedule,enabled,
+      ...(keep && original.projectReviewRequired?{projectReviewRequired:true}:{}),
+      ...(deliveryDirectory?{deliveryDirectory,deliveryGrant:outputGrant}:{}),
       ...(workflow?{workflow,workflowName}:{}),
+      ...(goal?{goal}:{}),...(costApproval?{costApproval}:{}),
       ...(recoveryPolicy?{recoveryPolicy}:{}),
       ...(codexReservePercent!==null?{codexReservePercent}:{}),
-      zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt:same?prior.nextAt:enabled?nextTime(schedule,stamp):null,
+      zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt,
       pending:prior?.pending || null,history};
+    if(rule.pending && assignmentChanged(prior,rule)) rule.pending={...rule.pending,superseded:true};
+    if(costApproval && prior?.costApproval!==costApproval) this.consumeCost(costApproval,input.costTicket);
     this.put(rule);
     return this.present(rule);
   }
   toggle(id,enabled) {
+    this.assertFresh();
     if (typeof enabled!=='boolean') throw new Error('请选择启用或暂停。');
     const rule=this.get(id);
     if (enabled===rule.enabled) return this.present(rule);
+    if(enabled && rule.projectReviewRequired) throw projectChanged();
+    if(enabled) assertAutomationProject(rule.project,rule.projectGrant);
     if (enabled && rule.workflow) {
-      return this.resolve(rule).then(() => this.applyToggle(this.get(id), enabled));
+      return this.resolve(rule).then(() => {
+        if(this.get(id)!==rule) throw new Error('规则已变化，请刷新后重新核对。');
+        return this.applyToggle(rule,enabled);
+      });
     }
     if (enabled) checkRole(this.store,rule.roleId);
     return this.applyToggle(rule,enabled);
   }
   applyToggle(rule,enabled) {
-    if (enabled) this.store.assertProjectAvailable?.(rule.project);
+    if(enabled && this.stopping) throw new Error('工作台正在退出，未启用规则。');
+    if(enabled && rule.costClaim) throw new Error('本次计费授权已使用，不能再次启用。');
+    if(enabled) {
+      if(rule.projectReviewRequired) throw projectChanged();
+      assertAutomationProject(rule.project,rule.projectGrant);
+      this.store.assertProjectAvailable?.(rule.project);
+    }
     const stamp=this.now();
     const next={...rule,enabled,updatedAt:stamp,zone:Intl.DateTimeFormat().resolvedOptions().timeZone,nextAt:enabled?nextTime(rule.schedule,stamp):null};
+    if(enabled) checkGoalWindow(rule.goal,stamp,next.nextAt);
     this.put(next);
     return this.present(next);
   }
@@ -272,6 +420,7 @@ class Automations {
     return this.rules.map(rule=>paused.has(rule.id)?{...rule,enabled:false,nextAt:null,updatedAt:stamp}:rule);
   }
   projectRemovalSettings(project) {
+    this.assertFresh();
     const key=projectKey(project);
     const matches=rule=>Boolean(key && projectKey(rule.project)===key);
     if (this.rules.some(rule=>matches(rule) && (this.inFlight.has(rule.id) || this.busy(rule)))) {
@@ -281,32 +430,33 @@ class Automations {
     return rules?[setting,rules]:null;
   }
   remove(id) {
+    this.assertFresh();
     const rule=this.get(id);
     if (this.busy(rule)) throw new Error('此规则正在派活或执行，请完成或停止关联任务后再删除。');
-    preserveUnlinked(this.store,rule,this.now());
-    this.write(this.rules.filter(item=>item.id!==id));
+    this.write(this.rules.filter(item=>item.id!==id),unlinkedSetting(this.store,rule,this.now()));
     return true;
   }
   append(rule,entry) {
     const history=[{...entry,project:rule.project},...rule.history];
     const tail=history.slice(historyLimit);
-    if (tail.length) preserveUnlinked(this.store,rule,this.now(),tail.filter(item=>!live(this.actual(item).state)));
-    return [...history.slice(0,historyLimit),...tail.filter(item=>live(this.actual(item).state))];
+    const retained=history.slice(0,historyLimit),retired=[];
+    for(const item of tail) (live(this.actual(item).state)?retained:retired).push(item);
+    return {history:retained,archive:retired.length?unlinkedSetting(this.store,rule,this.now(),retired):undefined};
   }
   findReceipt(id,occurrence) {
-    for (const thread of this.store.threads?.values() || []) {
+    for (const thread of this.store.threads?.loaded?.() || this.store.threads?.values() || []) {
       const run=thread.runs.find(run=>run.source?.kind==='automation' && run.source.id===id && run.source.occurrence===occurrence);
       if (run) return {threadId:thread.id,runId:run.id};
     }
     return null;
   }
-  recordResult(id,occurrence,ids,result,state=ids?'queued':'failed') {
+  recordResult(id,occurrence,ids,result,state=ids?'queued':'failed',directoryChanged=false) {
     const rule=this.get(id);
     if (rule.pending?.occurrence!==occurrence) return;
     const history=rule.history.map(entry=>entry.occurrence!==occurrence?entry:{...entry,state,
       project:entry.project ?? rule.pending.project ?? rule.project,
       threadId:ids?.threadId || '',runId:ids?.runId || '',error:'',...result});
-    this.put({...rule,pending:null,history});
+    this.put({...rule,pending:null,history,...(directoryChanged?{enabled:false,nextAt:null,projectReviewRequired:true}:{})});
   }
   async quotaSkip(id,reserve) {
     const controller=new AbortController();
@@ -317,9 +467,16 @@ class Automations {
       this.quotaReads.delete(id);
     }
   }
-  dispatchBlock(id,trigger) {
+  dispatchBlock(id,pending) {
+    this.assertFresh();
     if (this.stopping) return '工作台正在退出，本次已跳过，可重试。';
-    if (trigger==='schedule' && !this.get(id).enabled) return '规则已暂停，本次已跳过，可重试。';
+    const rule=this.get(id);
+    if (rule.pending?.occurrence!==pending.occurrence) return '触发记录已变化，未再次派发。';
+    if (rule.pending.superseded) return '规则的计划、项目、任务或授权已变化，本次已跳过。';
+    if(expiredGoal(pending.goal,this.now()) || expiredGoal(rule.goal,this.now())) return expiredMessage;
+    if(pending.goal?.maxCost!=null && (!rule.costApproval || rule.costApproval!==pending.costApproval ||
+        rule.costClaim!==pending.occurrence)) return '本次计费授权不匹配，未派发。';
+    if (scheduled(pending) && (!rule.enabled || rule.pending.revoked)) return '规则已暂停，本次已跳过，可重试。';
     return '';
   }
   deliver(id,pending) {
@@ -329,12 +486,24 @@ class Automations {
       if (this.rules.find(rule=>rule.id===id)?.pending?.occurrence!==pending.occurrence) return ids;
       const reserve=pending.codexReservePercent;
       if (!ids) {
+        const assertDispatch=resolvedProject=>{
+          const blocked=this.dispatchBlock(id,pending);
+          if(blocked) throw new Error(blocked);
+          if(resolvedProject!==undefined && projectKey(resolvedProject)!==projectKey(pending.project)) throw projectChanged();
+          const rule=this.get(id);
+          if(rule.projectReviewRequired || rule.projectGrant!==pending.projectGrant) throw projectChanged();
+          assertAutomationProject(pending.project,pending.projectGrant);
+        };
         try {
+          assertDispatch();
           const project=await checkedProject(pending.project);
+          assertDispatch(project);
           const {text,pluginVersion,commandName,workflow,packId,packVersion}=await this.resolve({...pending,project});
-          const source={kind:'automation',id,name:pending.name,occurrence:pending.occurrence};
+          const source={kind:'automation',id,name:pending.name,occurrence:pending.occurrence,projectGrant:pending.projectGrant};
+          if(pending.costApproval) source.costApproval=pending.costApproval;
           if (reserve!=null) source.codexReservePercent=reserve;
-          if (pending.deliveryDirectory) source.deliveryDirectory=pending.deliveryDirectory;
+          if (pending.deliveryDirectory) Object.assign(source,{
+            deliveryDirectory:pending.deliveryDirectory,deliveryGrant:pending.deliveryGrant ?? null});
           if (pending.trigger) Object.assign(source,{trigger:pending.trigger,at:pending.at});
           if (pending.recoveryPolicy) source.recoveryPolicy=pending.recoveryPolicy;
           if (pending.command) Object.assign(source,{pluginId:pending.command.pluginId,commandId:pending.command.commandId,pluginVersion,commandName});
@@ -342,26 +511,39 @@ class Automations {
           if (packId) Object.assign(source,{packId,packVersion});
           const acceptance=workflow?workflow.acceptance:pending.acceptance;
           if (acceptance) source.acceptance=acceptance;
-          if (reserve!=null) {
+          ids=this.findReceipt(id,pending.occurrence);
+          if (!ids && reserve!=null) {
+            assertDispatch();
+            const quota=await this.quotaSkip(id,reserve);
             ids=this.findReceipt(id,pending.occurrence);
-            if (!ids) {
-              const blocked=this.dispatchBlock(id,pending.trigger);
-              const quota=blocked?null:await this.quotaSkip(id,reserve);
-              ids=this.findReceipt(id,pending.occurrence);
-              if (!ids) {
-                const skip=quota || {error:blocked || this.dispatchBlock(id,pending.trigger)};
-                if (skip.error) {
-                  this.recordResult(id,pending.occurrence,null,skip,'skipped');
-                  return null;
-                }
-              }
+            if (!ids && quota) {
+              // An aborted quota read already has its own precise receipt.
+              // There is no dispatch to authorize during shutdown.
+              if(!this.stopping) assertDispatch();
+              this.recordResult(id,pending.occurrence,null,quota,'skipped');
+              return null;
             }
           }
-          ids ??= await this.dispatch({project,text,roleId:pending.roleId,source,...(workflow?{workflow}:{})});
+          if (!ids) {
+            assertDispatch();
+            // The engine also checks after its asynchronous project lookup,
+            // before recording the new run. This function is never persisted.
+            ids=await this.dispatch({project,text,roleId:pending.roleId,source,assertDispatch,
+              ...(workflow?{workflow}:{}),...(pending.goal?{goal:pending.goal}:{})});
+          }
           if (typeof ids?.threadId!=='string' || !ids.threadId || typeof ids?.runId!=='string' || !ids.runId) throw new Error('调度器没有返回任务记录。');
         } catch (error) {
+          if(this.conflict(error)) throw error;
           ids=this.findReceipt(id,pending.occurrence);
-          if (!ids) { this.recordResult(id,pending.occurrence,null,{error:message(error)}); throw error; }
+          if (!ids) {
+            const blocked=this.dispatchBlock(id,pending);
+            if(blocked) {
+              this.recordResult(id,pending.occurrence,null,{error:blocked},'skipped');
+              return null;
+            }
+            this.recordResult(id,pending.occurrence,null,{error:message(error)},'failed',error.code==='AUTOMATION_PROJECT_CHANGED');
+            throw error;
+          }
         }
       }
       this.recordResult(id,pending.occurrence,ids);
@@ -371,27 +553,50 @@ class Automations {
     return work;
   }
   reserve(rule,trigger,at,occurrence,nextAt=rule.nextAt) {
+    checkGoalWindow(rule.goal,this.now(),at);
+    nextAt=futureSlot(rule.goal,nextAt);
+    if(rule.costClaim || rule.goal?.maxCost!=null && (!rule.costApproval || !rule.goal.allowMetered))
+      throw new Error('目标计费授权已使用或缺失，不能再次运行。');
     const entry={occurrence,at,trigger,state:'dispatching',threadId:'',runId:'',error:''};
-    const pending={occurrence,trigger,at,name:rule.name,project:rule.project,roleId:rule.roleId,text:rule.text,command:rule.command,acceptance:rule.acceptance || null,
-      ...(rule.deliveryDirectory?{deliveryDirectory:rule.deliveryDirectory}:{}),
+    const pending={occurrence,trigger,at,name:rule.name,project:rule.project,projectGrant:rule.projectGrant,roleId:rule.roleId,text:rule.text,command:rule.command,acceptance:rule.acceptance || null,
+      ...(rule.costApproval?{costApproval:rule.costApproval}:{}),
+      ...(rule.deliveryDirectory?{deliveryDirectory:rule.deliveryDirectory,deliveryGrant:rule.deliveryGrant ?? null}:{}),
       ...(rule.codexReservePercent!=null?{codexReservePercent:rule.codexReservePercent}:{}),
-      ...(rule.workflow?{workflow:structuredClone(rule.workflow)}:{}),...(rule.recoveryPolicy?{recoveryPolicy:structuredClone(rule.recoveryPolicy)}:{})};
+      ...(rule.workflow?{workflow:structuredClone(rule.workflow)}:{}),...(rule.goal?{goal:structuredClone(rule.goal)}:{}),
+      ...(rule.recoveryPolicy?{recoveryPolicy:structuredClone(rule.recoveryPolicy)}:{})};
     // Keep the delivery key and its original inputs durable before the engine can create a thread.
-    this.put({...rule,nextAt,pending,history:this.append(rule,entry)});
+    const {history,archive}=this.append(rule,entry);
+    this.put({...rule,nextAt,pending,history,...(rule.costApproval?{costClaim:occurrence,nextAt:null}:{})},archive);
     return this.deliver(rule.id,pending);
   }
   async run(id) {
     if (this.stopping) throw new Error('工作台正在退出。');
+    this.assertFresh();
     const rule=this.get(id);
+    if(rule.projectReviewRequired) throw projectChanged();
     this.store.assertProjectAvailable?.(rule.project);
     if (this.busy(rule) || this.inFlight.has(id)) throw new Error('这条规则的上一次运行还未结束。');
     return this.reserve(rule,'manual',this.now(),'manual:'+randomUUID());
   }
   async tick() {
-    if (this.stopping) return;
+    if (this.stopping || this.stale) return;
+    try {
+      this.assertFresh();
+      await this.pollRules();
+    } catch(error) {
+      if(!this.conflict(error)) throw error;
+    }
+  }
+  async pollRules() {
+    const work=[];
+    // A later reservation can fail synchronously after an earlier one was
+    // scheduled. Still observe and drain every task from this tick.
+    try {this.collectDue(work);}
+    finally {await Promise.allSettled(work);}
+  }
+  collectDue(work) {
     const stamp=this.now();
     const zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const work=[];
     for (const stored of this.rules) {
       let rule=this.get(stored.id);
       if (rule.pending && !this.inFlight.has(rule.id)) {
@@ -401,6 +606,9 @@ class Automations {
           // Reconcile an accepted run before deciding whether it overlaps the new due time.
           this.recordResult(rule.id,occurrence,receipt);
           rule=this.get(rule.id);
+        } else if (expiredGoal(rule.pending.goal,stamp) || expiredGoal(rule.goal,stamp)) {
+          this.recordResult(rule.id,occurrence,null,{error:expiredMessage},'skipped');
+          rule=this.get(rule.id);
         } else if (occurrence.startsWith('schedule:') && rule.enabled && rule.nextAt!=null && rule.nextAt<=stamp) {
           // An old timer was reserved, but never delivered. Only the newest missed slot should run.
           const history=rule.history.map(entry=>entry.occurrence===occurrence?{...entry,
@@ -409,27 +617,48 @@ class Automations {
           this.put(rule);
         }
       }
+      if(expiredGoal(rule.goal,stamp)) {
+        if(rule.enabled) {
+          // Reconcile a durable receipt first. When offline across several
+          // slots, show at most the last eligible missed occurrence. Never
+          // invent an occurrence at or after the user's absolute deadline.
+          let history=rule.history,archive;
+          if(!rule.pending && rule.schedule.type!=='manual' && Number.isSafeInteger(rule.nextAt) &&
+              !expiredGoal(rule.goal,rule.nextAt)) {
+            const at=latestDue(rule.schedule,rule.nextAt,rule.goal.deadline-1);
+            const occurrence='schedule:'+at;
+            if(!history.some(item=>item.occurrence===occurrence))
+              ({history,archive}=this.append(rule,{occurrence,at,trigger:'schedule',state:'skipped',threadId:'',runId:'',error:expiredMessage}));
+          }
+          this.put({...rule,enabled:false,nextAt:null,updatedAt:stamp,history},archive);
+        }
+        continue;
+      }
       if (rule.pending) work.push(this.deliver(rule.id,rule.pending));
-      if (!rule.enabled || rule.schedule.type==='manual') continue;
+      if (!rule.enabled || rule.schedule.type==='manual' || rule.costClaim) continue;
       if (rule.schedule.type!=='interval' && rule.zone && rule.zone!==zone) {
-        rule={...rule,zone,nextAt:nextTime(rule.schedule,stamp)};
+        rule={...rule,zone,nextAt:futureSlot(rule.goal,nextTime(rule.schedule,stamp))};
         this.put(rule);
       }
       if (!Number.isFinite(rule.nextAt) || rule.nextAt>stamp) continue;
       const due=latestDue(rule.schedule,rule.nextAt,stamp);
-      const next=nextTime(rule.schedule,due);
+      const next=futureSlot(rule.goal,nextTime(rule.schedule,due));
       const occurrence='schedule:'+due;
       if (this.busy(rule) || this.inFlight.has(rule.id)) {
         const skipped={occurrence,at:due,trigger:'schedule',state:'skipped',threadId:'',runId:'',error:'上一轮仍在执行，本次已跳过。'};
-        this.put({...rule,nextAt:next,history:this.append(rule,skipped)});
+        const {history,archive}=this.append(rule,skipped);
+        this.put({...rule,nextAt:next,history},archive);
       } else work.push(this.reserve(rule,'schedule',due,occurrence,next));
     }
-    await Promise.allSettled(work);
   }
   arm() {
     clearTimeout(this.timer);
-    if (!this.started || this.stopping) return;
-    const next=this.rules.reduce((min,rule)=>rule.enabled && rule.nextAt?Math.min(min,rule.nextAt):min,Infinity);
+    if (!this.started || this.stopping || this.stale) return;
+    const next=this.rules.reduce((min,rule)=>{
+      if(!rule.enabled) return min;
+      const deadline=rule.goal?(Number.isSafeInteger(rule.goal.deadline)?rule.goal.deadline:this.now()):Infinity;
+      return Math.min(min,rule.nextAt || Infinity,deadline);
+    },Infinity);
     if (!Number.isFinite(next)) return;
     // Periodic recalculation handles a clock adjustment while the app is in the tray.
     this.timer=setTimeout(()=>this.backgroundTick(),Math.max(50,Math.min(minute,next-this.now())));

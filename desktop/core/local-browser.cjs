@@ -46,8 +46,9 @@ function locate(step) {
   const y=Math.floor((Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2);
   const hit=document.elementFromPoint(x,y);
   if(!rect.width || !rect.height || !hit || (hit!==node && !node.contains(hit))) return {wait:'目标元素尚不能点击。'};
-  globalThis.__agentDeckClickReceived=false;
-  window.addEventListener('click',event=>{globalThis.__agentDeckClickReceived=event.isTrusted && event.composedPath().includes(node);},{once:true,capture:true});
+  globalThis.__agentDeckClickReceived=new Promise(resolve=>{
+    window.addEventListener('click',event=>resolve(event.isTrusted && event.composedPath().includes(node)),{once:true,capture:true});
+  });
   return {x,y};
 }
 
@@ -100,6 +101,11 @@ async function loadLocal(win,url,signal) {
   await bounded(win.loadURL(url),15000,'开发服务没有在 15 秒内响应。',signal);
 }
 
+function waitForLayout(contents,timeout,signal) {
+  const code='new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))';
+  return bounded(contents.executeJavaScriptInIsolatedWorld(1013,[{code}]),timeout,'等待页面绘制超时。',signal);
+}
+
 class LocalBrowser {
   constructor(BrowserWindow) {this.BrowserWindow=BrowserWindow;this.windows=new Set();}
   create(href,visible) {
@@ -133,6 +139,7 @@ class LocalBrowser {
           const row={action:step.action,selector:step.selector,...(step.action==='assertCount'?{expectedCount:step.value}:{}),state:'failed',startedAt:Date.now()};
           report.results.push(row);
           const code='('+locate.toString()+')('+JSON.stringify(step)+')';
+          if(step.action==='click') await waitForLayout(wc,4500,signal);
           let found;
           do {
             signal.throwIfAborted();
@@ -140,7 +147,10 @@ class LocalBrowser {
             if(step.action==='assertCount' && Number.isSafeInteger(found.actualCount)) row.actualCount=found.actualCount;
             if(found.error) throw new Error(found.error);
             if(!found.wait) break;
-            if(Date.now()-row.startedAt>=5000) throw new Error(found.wait+(found.detail?' 当前文字为「'+found.detail+'」。':''));
+            if(Date.now()-row.startedAt>=5000) {
+              if(step.action==='assertText' && typeof found.detail==='string') row.textMismatch=true;
+              throw new Error(found.wait+(found.detail?' 当前文字为「'+found.detail+'」。':''));
+            }
             await delay(90,undefined,{signal});
           } while(true);
           if(step.action==='click') {
@@ -151,7 +161,7 @@ class LocalBrowser {
             await send('Input.dispatchMouseEvent',{type:'mouseReleased',...point,button:'left',buttons:0,clickCount:1});
             if(pageBefore===navigation) {
               const received=await bounded(wc.executeJavaScriptInIsolatedWorld(1013,[{code:'globalThis.__agentDeckClickReceived'}]),2500,'页面没有确认点击。',signal).catch(()=>false);
-              if(!received && pageBefore===navigation) throw new Error('指定元素没有收到浏览器点击。');
+              if(received!==true && pageBefore===navigation) throw new Error('指定元素没有收到浏览器点击。');
             }
           } else if(step.action==='fill') {
             if(!found.editable) throw new Error('无法把输入焦点移到这个元素。');
@@ -171,7 +181,7 @@ class LocalBrowser {
         report.url=wc.getURL() || url;
         report.title=wc.getTitle().slice(0,200);
         try {
-          await bounded(wc.executeJavaScriptInIsolatedWorld(1013,[{code:'new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))'}]),600,'等待页面绘制。',signal).catch(()=>{});
+          await waitForLayout(wc,600,signal).catch(()=>{});
           if(!signal.aborted && !win.isDestroyed()) {
             const img=await bounded(wc.capturePage(undefined,{stayHidden:true,stayAwake:true}),3000,'截图超时。',signal);
             if(!signal.aborted && !img.isEmpty()) report.image=img.resize({width:1000}).toJPEG(80);

@@ -80,6 +80,7 @@ test('validateQuickDevelopReview enforces roles, write access, constraints, and 
   assert.match(validateQuickDevelopReview({ text: '@开发工程师 @审查员 修复问题。', roles, tools: offlineTools }).error, /未连接/);
 
   assert.match(validateQuickDevelopReview({ text: '@开发工程师 @审查员 本轮只读，不要修改文件。', roles, tools }).error, /只读/);
+  assert.match(validateQuickDevelopReview({ text: '@开发工程师 @审查员 你觉得当前项目还有哪些地方可以优化', roles, tools }).error, /只读/);
   assert.match(validateQuickDevelopReview({ text: '@开发工程师 @审查员 禁止委派，修复问题。', roles, tools }).error, /禁止协作/);
   assert.match(validateQuickDevelopReview({ text: '@开发工程师 @审查员 请修改 src/app.js，保留 package.json。', roles, tools }).error, /具名文件保护/);
 });

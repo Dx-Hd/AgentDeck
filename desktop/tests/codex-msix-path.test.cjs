@@ -33,21 +33,29 @@ const next = packageAt('26.1202.20.0');
 
 function openRoundModelMenu({tools, catalog, load}) {
   const filename = path.resolve(__dirname, '../ui/ModelChoices.jsx');
-  const {code} = transformSync(fs.readFileSync(filename, 'utf8'), {loader: 'jsx', format: 'cjs'});
   const effects = [];
   const stubs = {
     react: {...require('react'), useState: () => ['model'], useRef: () => ({}), useEffect: effect => effects.push(effect)},
     './components.jsx': {Icon: () => null, providerOptions: value => value, useProviderName: () => id => id},
   };
-  const requireActual = createRequire(filename);
-  const module = {exports: {}};
-  vm.runInNewContext('(function(require, module) {\n' + code + '\n})', {
-    document: {addEventListener() {}, removeEventListener() {}},
-    requestAnimationFrame() {},
-    cancelAnimationFrame() {},
-  }, {filename})(id => stubs[id] ?? requireActual(id), module);
+  const components = path.resolve(path.dirname(filename), 'components.jsx');
+  function loadView(file) {
+    const {code} = transformSync(fs.readFileSync(file, 'utf8'), {loader: 'jsx', format: 'cjs'});
+    const requireActual = createRequire(file);
+    const view = {exports: {}};
+    vm.runInNewContext('(function(require, module) {\n' + code + '\n})', {
+      document: {addEventListener() {}, removeEventListener() {}},
+      requestAnimationFrame() {},
+      cancelAnimationFrame() {},
+    }, {filename:file})(id => {
+      if (!id.endsWith('.jsx')) return stubs[id] ?? requireActual(id);
+      const nested = requireActual.resolve(id);
+      return nested === components ? stubs['./components.jsx'] : loadView(nested);
+    }, view);
+    return view.exports;
+  }
   const role = {id: 'developer', name: 'Developer', provider: 'codex', model: catalog.defaultModel};
-  module.exports.RoundModels({roles: [role], role, overrides: {},
+  loadView(filename).RoundModels({roles: [role], role, overrides: {},
     catalogs: {providers: tools, entries: {codex: {...catalog, status: 'ready'}}, load}});
   for (const effect of effects) effect()?.();
 }

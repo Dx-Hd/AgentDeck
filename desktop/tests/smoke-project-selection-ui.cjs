@@ -1,5 +1,8 @@
 'use strict';
 
+const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'副屏';
+
 const {app,BrowserWindow,dialog,screen}=require('electron');
 const assert=require('node:assert/strict');
 const {once}=require('node:events');
@@ -102,6 +105,17 @@ if(afterRemoval) {
     await directory(folder);
     return value;
   };
+  // The identity check before and after disconnect must inspect the same
+  // real fixture as the folder picker, never a sample path on the user's D:.
+  const locks=require(path.join(desktop,'core/relay-lock.cjs'));
+  const directoryId=locks.directoryId;
+  const ids=new Map([...fixtureDirs].map(([label,folder])=>[label,directoryId(folder)]));
+  assert.equal(new Set(ids.values()).size,fixtureDirs.size);
+  locks.directoryId=value=>{
+    const actual=directoryId(fixtureDirs.get(value) || value);
+    if(ids.has(value)) assert.equal(actual,ids.get(value));
+    return actual;
+  };
   const {Engine}=require(path.join(desktop,'core/engine.cjs'));
   const setProject=Engine.prototype.setProject;
   Engine.prototype.setProject=async function(value,options) {
@@ -123,7 +137,12 @@ providers.createProviders=(...args)=>({...createProviders(...args),async probeTo
   async runStep(){assert.fail('选择项目不应调用模型');},
 });
 let pickedFolder=null,dialogCalls=0;
+let pickedFiles=[];
 dialog.showOpenDialog=async(_window,options)=>{
+  if(options.properties.includes('openFile')) {
+    assert.deepEqual(options.properties,['openFile','multiSelections']);
+    return {canceled:!pickedFiles.length,filePaths:pickedFiles};
+  }
   assert.deepEqual(options.properties,['openDirectory']);
   dialogCalls++;
   return pickedFolder ? {canceled:false,filePaths:[pickedFolder]} : {canceled:true,filePaths:[]};
@@ -538,7 +557,9 @@ async function verify() {
     function assertInactiveDisplay() {
       assert.equal(win.isVisible(),true);
       assert.equal(win.isFocused(),false);
-      assert.equal(screen.getDisplayMatching(win.getBounds()).id,Number(displayId));
+      const display=screen.getDisplayMatching(win.getBounds());
+      assert.equal(display.id,Number(displayId));
+      if(process.env.AGENTDECK_UI_TEST_PRIMARY==='1') assertTestDisplay(display,screen.getPrimaryDisplay(),{fullRight:false});
     }
     if(inactive) assertInactiveDisplay();
 
@@ -598,7 +619,7 @@ async function verify() {
       await clearSearch();
       if(inactive) assertInactiveDisplay();
       console.log('PASS 侧栏搜索：拼音选词期间保留原列表，确认商城后筛选，取消追加选词恢复商城，英文输入、粘贴输入事件和清空即时筛选。'+
-        (inactive ? ` 副屏 ${displayId} 可见且未激活。` : ''));
+        (inactive ? ` ${displayLabel} ${displayId} 可见且未激活。` : ''));
     } finally {
       debuggerSession.detach();
     }
@@ -608,6 +629,15 @@ async function verify() {
     await assertGroups();
     await openLegacyTask();
     await chooseFolder(projectA);
+    pickedFiles=[marker];
+    await click('composer-files');
+    await wait('插入相对路径且不读取正文',()=>dom(()=>document.querySelector('#task-prompt')?.value.trim()==='`keep.txt`'));
+    pickedFiles=[marker,roleFixture];
+    await click('composer-files');
+    await wait('拒绝夹带项目外的文件',()=>dom(()=>document.querySelector('[data-testid="workbench-notice"]')?.textContent.includes('当前项目文件夹')));
+    assert.equal(await dom(()=>document.querySelector('#task-prompt').value.trim()),'`keep.txt`');
+    pickedFiles=[];
+    await click('dismiss-notice');
     await draft('本轮只读。');
     await wait('A 的草稿有只读限制',async()=>await permissionScope()==='round-read-only');
     await chooseFolder(projectB);

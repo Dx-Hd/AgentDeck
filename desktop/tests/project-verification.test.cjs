@@ -709,7 +709,7 @@ test('assertCount validation stays consistent between backend and frontend and r
   assert.throws(()=>checkedBrowser({url:'https://example.com/',steps:[{action:'assertCount',selector:'.card',value:0}]}));
 });
 
-test('LocalBrowser assertCount matches 0/1/multiple elements including hidden nodes, waits on mismatch, fails fast on invalid selector, and preserves old action boundaries',async()=>{
+test('LocalBrowser assertCount matches 0/1/multiple elements including hidden nodes, waits on mismatch, fails fast on invalid selector, and preserves old action boundaries',async context=>{
   const node=(opts={})=>({
     checkVisibility:()=>opts.visible!==false,
     innerText:opts.text ?? '',
@@ -728,12 +728,14 @@ test('LocalBrowser assertCount matches 0/1/multiple elements including hidden no
     getBoundingClientRect:()=>({left:10,top:10,right:90,bottom:40,width:80,height:30}),
     contains:target=>target===this,
   });
-  function createHarness(queryFor,onResult) {
+  function createHarness(queryFor,onResult,interaction) {
     let loadedUrl='about:blank';
     class FakeBrowserWindow {
       constructor() {
         this.destroyed=false;
         this.listeners=new Map();
+        const world={};
+        let clickListener;
         const session={
           webRequest:{onBeforeRequest(){}},
           setPermissionRequestHandler(){},
@@ -749,7 +751,10 @@ test('LocalBrowser assertCount matches 0/1/multiple elements including hidden no
             attached:false,
             attach(){this.attached=true;},
             isAttached(){return this.attached;},
-            async sendCommand(){return {};},
+            async sendCommand(method,params){
+              if(method==='Input.dispatchMouseEvent' && params.type==='mouseReleased') interaction?.release(clickListener);
+              return {};
+            },
           },
           getURL:()=>loadedUrl,
           getTitle:()=>'Test Page',
@@ -760,11 +765,11 @@ test('LocalBrowser assertCount matches 0/1/multiple elements including hidden no
               activeElement:null,
               querySelectorAll:selector=>queryFor(selector),
               querySelector:selector=>queryFor(selector)[0] ?? null,
-              elementFromPoint:()=>null,
+              elementFromPoint:()=>interaction?.target || null,
               execCommand:()=>true,
             };
-            const fakeWin={addEventListener(){}};
-            const result=new Function('document','window','innerWidth','innerHeight','return ('+code+')')(fakeDoc,fakeWin,1100,740);
+            const fakeWin={addEventListener(type,listener){if(type==='click') clickListener=listener;}};
+            const result=new Function('document','window','innerWidth','innerHeight','globalThis','return ('+code+')')(fakeDoc,fakeWin,1100,740,world);
             onResult?.(result);
             return result;
           },
@@ -781,6 +786,24 @@ test('LocalBrowser assertCount matches 0/1/multiple elements including hidden no
     }
     return new LocalBrowser(FakeBrowserWindow);
   }
+
+  await context.test('a delayed click must reach its original target exactly once and be trusted',async()=>{
+    for(const scenario of ['trusted','other-target','synthetic']) {
+      const target=node();
+      let releases=0;
+      const browser=createHarness(()=>[target],undefined,{
+        target,
+        release(listener) {
+          releases++;
+          setImmediate(()=>listener({isTrusted:scenario!=='synthetic',composedPath:()=>[scenario==='other-target'?node():target]}));
+        },
+      });
+      const result=await browser.run({url:'http://localhost:5173/',steps:[{action:'click',selector:'#start'}]},new AbortController().signal);
+      assert.equal(releases,1);
+      assert.equal(result.state,scenario==='trusted'?'passed':'failed',scenario);
+      if(scenario!=='trusted') assert.match(result.error,/没有收到浏览器点击/);
+    }
+  });
 
   // 1. 0, 1 (hidden), and multiple (visible + hidden) matches all pass
   const visibleNode=node({visible:true,text:'hello'});

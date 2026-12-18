@@ -25,7 +25,8 @@ export function ParallelSummary({run,onOpen}) {
   const contracted=(run.steps || []).filter(step=>step.branchAcceptance);
   const delivered=contracted.filter(step=>currentBranchReceipt(step)?.state==='passed').length;
   return <div className="parallel-summary"><button type="button" data-testid={'open-parallel-'+run.id} onClick={()=>onOpen(run.id)}>
-    <Icon name="branch" size={16}/><span><strong>并行改动</strong><small>{record.branches?.length || 0} 个目标 · {states[record.state] || record.state}
+    <Icon name="branch" size={16}/><span><strong>{run.source?.trialRunId?'方案试改':'并行改动'}</strong><small>{record.branches?.length || 0} 个目标 · {states[record.state] || record.state}
+      {record.baseDigest && <span title={record.baseDigest}> · 基线 {record.baseDigest.slice(0,10)}</span>}
       {contracted.length?' · 职位文件验收 '+delivered+'/'+contracted.length:''}
       {conflictCount?' · '+conflictCount+' 个冲突':''}{check?' · 原项目验证'+(checkStates[check.state] || check.state):''}</small></span><Icon name="chevron" size={15}/></button></div>;
 }

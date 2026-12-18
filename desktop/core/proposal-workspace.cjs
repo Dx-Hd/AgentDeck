@@ -543,7 +543,7 @@ async function stagePayloads(loc,tx,load=op=>draftPayload(loc,op)) {
   await writeJSON(journalFor(loc),tx);
 }
 
-async function install(loc,tx) {
+async function install(loc,tx,authorize) {
   const stage=await verifyStage(loc,tx),written=[];
   for (const [i,op] of tx.ops.entries()) {
     await checkRoot(loc);
@@ -555,9 +555,11 @@ async function install(loc,tx) {
         String(current.version)!==String(op.original.version) || current.links!==1n)) throw conflict(op.file);
     if (digest(current)===op.after) continue;
     if (op.skip || digest(current)!==op.before) throw conflict(op.file);
+    authorize?.();
     if (op.after!==null) await ensureParents(loc,tx,op.file);
     if (op.before!==null) {
       const moved=i+'.old';
+      authorize?.();
       await fs.rename(dest,path.join(stage,moved));
       const backup=await readRegular(stage,moved);
       if (digest(backup)!==op.before || (tx.kind==='undo' && backup?.identity!==op.beforeIdentity) ||
@@ -568,6 +570,7 @@ async function install(loc,tx) {
       // link() fails if a third-party editor recreated the destination after
       // we moved the old version. rename(new, dest) would silently overwrite it.
       await inspect(loc.root,op.file);
+      authorize?.();
       try { await fs.link(path.join(stage,i+'.new'),dest); }
       catch (error) { if(error.code==='EEXIST') throw conflict(op.file); throw error; }
     }
@@ -748,9 +751,14 @@ async function planUndo(loc,m,input) {
 }
 
 class ProposalWorkspaces {
-  constructor(dataDir) {
+  constructor(dataDir,relayLock) {
     if (typeof dataDir!=='string' || !path.isAbsolute(dataDir)) throw new Error('草稿数据目录需要绝对路径。');
     this.dataDir=path.resolve(dataDir);
+    this.relayLock=relayLock;
+  }
+
+  hasPendingAdoption(root) {
+    return require('node:fs').existsSync(path.join(this.dataDir,'proposal-workspaces','transactions',projectKey(root)+'.json'));
   }
 
   async locate(id, project, create=true) {
@@ -784,7 +792,7 @@ class ProposalWorkspaces {
   }
 
   create(id,project,file) {return this.createWorkspace(id,project,file,false);}
-  createDevelopment(id,project) {return this.createWorkspace(id,project,'',true);}
+  createDevelopment(id,project,assertProject) {return this.createWorkspace(id,project,'',true,assertProject);}
 
   async createNamed(id,project,request,scriptId) {
     const loc=await this.locate(id,project);
@@ -956,7 +964,8 @@ class ProposalWorkspaces {
     });
   }
 
-  async createWorkspace(id, project, file,development) {
+  async createWorkspace(id, project, file,development,assertProject) {
+    assertProject?.();
     const loc=await this.locate(id,project);
     let rel='';
     if(!development) {
@@ -964,8 +973,10 @@ class ProposalWorkspaces {
       rel=assertTracked(path.isAbsolute(file) ? path.relative(loc.root,file).split(path.sep).join('/') : file.replaceAll('\\','/'));
       if (!/\.html?$/i.test(rel)) throw new Error('请选择 HTML 网页试改。');
     }
+    assertProject?.();
     await this.recoverIfPending(loc);
     return locked(loc.locks,'draft-'+loc.key, async()=>{
+      assertProject?.();
       if (await statAt(loc.folder)) {
         const m=await this.metadata(loc);
         if (m.file!==rel || (m.scope==='development')!==development) throw new Error('该草稿已经属于另一个网页或项目用途。');
@@ -976,9 +987,12 @@ class ProposalWorkspaces {
       try {
         const draft=await checkedFolder(tmp,'project',true);
         const blobs=await checkedFolder(tmp,'base-text',true);
+        assertProject?.();
         const baseline=await inventory(loc.root,draft,blobs,development);
+        assertProject?.();
         if (rel && !baseline.has(rel)) throw new Error(`所选网页不在草稿范围内：${rel}`);
         await writeJSON(path.join(tmp,'manifest.json'),{version:1,id,root:loc.root,identity:loc.identity,file:rel,...(development?{scope:'development'}:{}),draftIdentity:identity(await statAt(draft)),baseline:[...baseline],last:null});
+        assertProject?.();
         await fs.rename(tmp,loc.folder);
       } finally { await fs.rm(tmp,{recursive:true,force:true}); }
       return loc.cwd;
@@ -1064,6 +1078,7 @@ class ProposalWorkspaces {
   async reconcile(loc) {
     const journal=await jsonAt(journalFor(loc));
     if (!journal) return;
+    this.relayLock?.assert(loc.root);
     const owner=loc.id===journal.id ? loc : await this.locate(journal.id,loc.root);
     await locked(owner.locks,'draft-'+owner.key,async()=>{
       const m=await this.metadata(owner);
@@ -1077,18 +1092,21 @@ class ProposalWorkspaces {
     if (await statAt(journalFor(loc))) await locked(loc.locks,'project-'+projectKey(loc.root),()=>this.reconcile(loc));
   }
 
-  async transact(loc,m,tx,{payload,verify,beforeInstall}={}) {
+  async transact(loc,m,tx,{payload,verify,beforeInstall,authorize}={}) {
+    authorize?.();
     await writeJSON(journalFor(loc),tx);
     try {
       let written=[];
       if (tx.ops.some(op=>!op.skip)) {
         await stagePayloads(loc,tx,payload);
         await beforeInstall?.();
-        written=await install(loc,tx);
+        authorize?.();
+        written=await install(loc,tx,authorize);
       }
       if (tx.kind==='undo') tx.at=Date.now();
       else tx.adoption=adoptionReceipt(tx,written);
       if (verify) await verify();
+      authorize?.();
       tx.phase='committed';
       await writeJSON(journalFor(loc),tx);
     } catch (error) {
@@ -1103,7 +1121,8 @@ class ProposalWorkspaces {
     return this.finish(loc,m,tx);
   }
 
-  async accept(id,project,expectedReviewKey,verifyInputs) {
+  async accept(id,project,expectedReviewKey,verifyInputs,trialBase,authorize) {
+    authorize?.();
     const loc=await this.locate(id,project);
     return locked(loc.locks,'project-'+projectKey(loc.root),async()=>{
       await this.reconcile(loc);
@@ -1122,8 +1141,12 @@ class ProposalWorkspaces {
         await checkRoot(loc);
         const ops=await preflight(loc,base,draft,paths,development);
         if(verifyInputs) await verifyInputs();
+        if(trialBase && (!development || delta(trialBase,base).length || ops.some(op=>op.before!==op.ancestor) ||
+            delta(trialBase,await inventory(loc.root,null,null,true)).length)) {
+          throw staleReview('原项目已偏离方案试改基线，未写入。请按当前项目重新试改。');
+        }
         const tx={version:1,uuid:randomUUID(),id,project:loc.identity,reviewKey:reviewed,phase:'preparing',ops,dirs:[]};
-        return this.transact(loc,m,tx,{verify:async()=>{
+        return this.transact(loc,m,tx,{authorize,verify:async()=>{
           const latest=await inventory(loc.cwd,null,null,development);
           if (delta(draft,latest).length) throw staleReview('草稿在采纳期间发生变化，请检查后重新采纳。');
           if(verifyInputs) await verifyInputs();

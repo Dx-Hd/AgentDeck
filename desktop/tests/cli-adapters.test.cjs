@@ -71,6 +71,42 @@ test('the exported offline CLI can be imported, probed, assigned, run, reopened 
   } finally {reopened.close();}
 });
 
+test('停用适配器不唤醒全部旧对话，仍拦截进行中任务和其他连接刚登记的任务',async t=>{
+  const {fixtureThread}=require('./bench-history.cjs');
+  const {folder,db,store,adapters,registry,close}=await fixture(t);
+  const def=JSON.parse(await fs.readFile(await exportProviderExample(folder,examples),'utf8'));
+  await adapters.installProvider(def);
+  for(let n=0;n<10;n++) {
+    const thread=fixtureThread(n);
+    thread.runs[0].steps[0].provider=def.id;
+    store.save(thread);
+  }
+  await close();
+  const current=new Store(db),api=registry(current);
+  try {
+    assert.equal(current.threads.cold.size,10);
+    const live=fixtureThread(15),run=live.runs.at(-1);
+    run.state='running';run.steps[0].provider=def.id;
+    current.save(live);
+    assert.throws(()=>api.removeProvider(def.id),/正在|进行中/);
+    assert.equal(current.threads.cold.size,10);
+    run.state='completed';
+    current.save(live);
+    api.removeProvider(def.id);
+    assert.equal(current.threads.cold.size,10);
+    await api.installProvider(def);
+    const concurrent=new Store(db);
+    try {
+      const added=fixtureThread(16);
+      added.runs[0].state='queued';
+      added.runs[0].steps[0].provider=def.id;
+      concurrent.save(added);
+      assert.throws(()=>api.removeProvider(def.id),/更新|变更/);
+      assert.equal(api.hasProvider(def.id),true);
+    } finally {concurrent.close();}
+  } finally {current.close();}
+});
+
 test('manifest validation and a failed replacement handshake preserve the previous registration',async t=>{
   const {folder,store,adapters}=await fixture(t);
   const file=await exportProviderExample(folder,examples);
@@ -179,10 +215,59 @@ test('reinstalling the same provider and executable invalidates models and old c
   finally {await fresh.stop();reopened.close();}
 });
 
+test('无金额授权的直调在发送正文前复核本次握手，不能沿用登记时的非计费状态',async t=>{
+  const {folder,project,adapters,engine,store}=await fixture(t);
+  const script=path.join(folder,'price-state.cjs'),state=path.join(folder,'price-state.json');
+  const log=path.join(folder,'sent.jsonl');
+  const def={schemaVersion:1,protocol:bridge.protocol,id:'price-state',name:'独立计费变更反例',
+    executable:process.execPath,args:[script,state,log],access:['read']};
+  await fs.writeFile(script,[
+    "const fs=require('node:fs');",
+    "const {method,params,protocol}=JSON.parse(fs.readFileSync(0,'utf8'));",
+    "const [state,log]=process.argv.slice(2);",
+    "const config=JSON.parse(fs.readFileSync(state,'utf8'));",
+    "if(method==='describe' && Object.keys(params).length) throw Error('目录请求不能携带正文');",
+    "const result=method==='describe'?{id:'price-state',access:['read'],defaultModel:'local',models:[{id:'local'}],...config}:",
+    "  {access:'read',model:'local',text:'模拟本机答复'};",
+    "fs.appendFileSync(log,JSON.stringify({method,project:process.cwd()===params.project})+'\\n');",
+    "console.log(JSON.stringify({protocol,ok:true,result}));",
+  ].join('\n'),{flag:'wx'});
+  const trace=async()=> (await fs.readFile(log,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const change=options=>fs.writeFile(state,JSON.stringify(options));
+  const cap={version:1,enforcement:'hard',currency:'USD',maxPerRequest:0.2};
+  await change({});
+  await adapters.installProvider(def);
+  assert.equal(store.settings.get('cliAdaptersV1')[0].costControl,undefined);
+  const role=store.createRole({name:'目录复核员',provider:def.id,model:'local',access:'read',prompt:'只读核对。'});
+  let accepted=0;
+  const call=()=>adapters.runStep({role,project,prompt:'仅供本机试验',beforePrompt:()=>accepted++});
+  await change({costControl:cap});
+  await assert.rejects(call(),/计费|费用/);
+  const {threadId}=await engine.send({text:'@目录复核员 请只读核对，禁止二次委派。'});
+  const denied=await finished(engine,threadId);
+  assert.equal(denied.state,'failed');
+  assert.match(denied.steps[0].error,/费用|计费/);
+  await change({costControl:{...cap,maxPerRequest:0}});
+  await assert.rejects(call(),/计费|费用/);
+  await change({costControl:{...cap,enforcement:'estimate'}});
+  await assert.rejects(call(),/上限|计费/);
+  assert.equal(accepted,0);
+  assert.ok((await trace()).every(row=>row.method==='describe' && !row.project));
+  await change({});
+  assert.equal((await call()).text,'模拟本机答复');
+  assert.equal(accepted,1);
+  assert.deepEqual((await trace()).filter(row=>row.method==='run'),[{method:'run',project:true}]);
+});
+
 test('bridge failures and cancellation terminate the native process without accepting partial output',async t=>{
   const {folder,project}=await fixture(t);
   const script=path.join(folder,'paused.cjs'),started=path.join(folder,'started');
-  await fs.writeFile(script,"const fs=require('node:fs');fs.readFileSync(0,'utf8');fs.writeFileSync(process.argv[2],'1');setInterval(()=>{},1000);");
+  await fs.writeFile(script,[
+    "const fs=require('node:fs'),{protocol,method}=JSON.parse(fs.readFileSync(0,'utf8'));",
+    "if(method==='describe') console.log(JSON.stringify({protocol,ok:true,result:{id:'sleep-fixture',access:['read'],defaultModel:'m',models:[{id:'m'}]}}));",
+    "else if(method==='run'){fs.writeFileSync(process.argv[2],'1');setInterval(()=>{},1000);}",
+    "else process.exit(1);",
+  ].join('\n'));
   const def=bridge.manifest({schemaVersion:1,protocol:bridge.protocol,id:'sleep-fixture',name:'等待测试',executable:process.execPath,args:[script,started],access:['read']});
   const controller=new AbortController();
   const run=bridge.run(def,{role:{id:'r',name:'读者',access:'read'},project,prompt:'wait',signal:controller.signal});

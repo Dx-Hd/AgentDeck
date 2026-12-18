@@ -2,6 +2,8 @@
 
 const {randomUUID}=require('node:crypto');
 const {StreamDetail}=require('./stream-detail.cjs');
+const {ActivityIndex,activityLog}=require('./team-activity.cjs');
+const {EfficiencyIndex}=require('./efficiency.cjs');
 const {automaticReviewStatus,preReviewTestStatus,originalReviewStatus,runningProgress}=require('./automation-recovery.cjs');
 const {automationDeliveryStatus}=require('./delivery-record.cjs');
 const {automationDeliveryPreview}=require('./automation-delivery-preview.cjs');
@@ -21,7 +23,7 @@ function automationStatus(thread) {
     const step=run.steps.find(item=>item.error) || run.steps.at(-1);
     const test=preReviewTestStatus(run);
     const delivery=automationDeliveryStatus(thread,run);
-    const preview=automationDeliveryPreview(run,delivery);
+    const preview=automationDeliveryPreview(run,delivery,thread);
     const originalReview=originalReviewStatus(run,{...delivery,...preview});
     rows.push([run.id,run.state,run.error || '',run.finishedAt,step?.roleId,step?.roleName,step?.error || '',
       runningProgress(run,test,originalReview),run.waitingForProject,run.recovery,run.deliveryRecord,automaticReviewStatus(run),test,originalReview,
@@ -38,12 +40,30 @@ class WorkspaceFeed {
     this.automations=automations;
     this.revision=0;
     this.activity=new Map();
+    this.team=new ActivityIndex(engine.store);
+    this.efficiency=new EfficiencyIndex(engine.store);
+    this.boardRevision=engine.store.threads.revision;
     this.automationStatus=new Map();
     this.selection=null;
   }
   state() {
     return {revision:this.revision,...this.globals(),threads:this.engine.threadIndex()};
   }
+  syncBoard(threadId) {
+    const revision=this.engine.store.threads.revision;
+    if(revision===this.boardRevision) return;
+    // An engine notification identifies exactly one changed thread. Direct
+    // saves (import/recovery) can bypass it and keep the same updatedAt.
+    const last=this.engine.history?.lastSaved;
+    if(!threadId || last?.id!==threadId || last.revision!==revision || revision!==this.boardRevision+1) {
+      this.team.invalidate();
+      this.efficiency.invalidate();
+    }
+    this.boardRevision=revision;
+  }
+  teamActivity(query) {this.syncBoard();return this.team.query(query);}
+  activityLog(request) {return activityLog(this.engine.store,request);}
+  efficiencyReport(query) {this.syncBoard();return this.efficiency.query(query);}
   detail({threadId}={}) {
     requireThreadId(threadId);
     return {revision:this.revision,thread:this.engine.threadDetail(threadId)};
@@ -70,13 +90,17 @@ class WorkspaceFeed {
   }
   change(threadId,refreshProject,streams) {
     if(typeof threadId!=='string') return this.globalChange(this.globals());
+    this.syncBoard(threadId);
     const thread=this.engine.threadSummary(threadId),revision=++this.revision;
     if(!thread) {
       if(this.selection?.thread.id===threadId) this.selection=null;
       this.activity.delete(threadId);this.automationStatus.delete(threadId);
+      this.team.notices.delete(threadId);
       return {revision,removedThreadId:threadId};
     }
     const event={revision,thread};
+    const original=this.engine.store.threads.get(threadId);
+    this.team.invalidate(original);
     const previous=this.activity.get(threadId) || false;
     if(refreshProject || previous!==thread.active) event.refreshProject=refreshProject || thread.project;
     this.activity.set(threadId,thread.active);
@@ -88,6 +112,11 @@ class WorkspaceFeed {
       else if(selection.thread.id===threadId && (!streaming || !selection.mark(streams))) this.selection=null;
     }
     if(!streaming) {
+      this.efficiency.invalidate(original);
+      if(previous && !thread.active) {
+        const notice=this.team.notice(original);
+        if(notice) event.boardNotice=notice;
+      }
       const signature=automationStatus(this.engine.store.threads.get(threadId));
       if(signature!==(this.automationStatus.get(threadId) || '')) {
         this.automationStatus.set(threadId,signature);

@@ -191,6 +191,9 @@ async function verify() {
         } finally {await history.close();}
       }
     } finally { await old.close(); }
+    const profile=path.join(root,'profile'),backup=path.join(root,'before-upgrade');
+    await fs.cp(profile,backup,{recursive:true,errorOnExist:true,force:false});
+    const checkDatabase=store=>assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
     const next = open(newBundle, root);
     try {
       await next.engine.recoverDeliveries();
@@ -262,6 +265,28 @@ async function verify() {
         assert.equal(await fs.readFile(path.join(root,'writers.jsonl'),'utf8'),ledger);
         verified.push('升级前未采纳的手工合并保留原文、编码、其他文件选择，升级后验证并原样采纳');
       }
+      if (migrated.projectReviewRequired) {
+        // The old rule has a path but no grant bound to this directory.
+        const count = next.store.threads.size;
+        await assert.rejects(next.automations.run(rule.id), { code: 'AUTOMATION_PROJECT_CHANGED' });
+        assert.equal(next.store.threads.size, count);
+        const pending = next.automations.snapshot().rules.find(r => r.id === rule.id);
+        assert.equal(pending.project, project);
+        assert.equal(pending.projectReviewRequired, true);
+        const proof = next.automations.reviewProject(pending);
+        assert.equal(proof.needsReview, true);
+        await assert.rejects(next.automations.save({ ...pending,
+          projectReview: { version: proof.version, confirmed: false } }), { code: 'AUTOMATION_PROJECT_CHANGED' });
+        const restored = await next.automations.save({ ...pending,
+          projectReview: { version: proof.version, confirmed: true } });
+        assert.ok(!restored.projectReviewRequired);
+        assert.equal(restored.id, rule.id);
+        assert.equal(restored.roleId, roleId);
+        assert.deepEqual(restored.schedule, rule.schedule);
+        assert.deepEqual(restored.acceptance, acceptance);
+        assert.ok(restored.history.some(entry => entry.runId === first.runId));
+        verified.push('旧授权不能直接派发，明确核对原目录后保留规则和历史');
+      }
       await next.automations.run(rule.id);
       const second = await finished(next, rule.id);
       assert.equal(second.state, 'completed', second.error);
@@ -285,10 +310,31 @@ async function verify() {
           }
         } finally {await history.close();}
       }
-      console.log(JSON.stringify({ from: require(path.join(oldBundle, 'package.json')).version,
-        to: require(path.join(newBundle, 'package.json')).version, passed: true,
-        checked:verified }));
+      checkDatabase(next.store);
     } finally { await next.close(); }
+    // Never let the older build open a migrated database. Keep the project
+    // identity unchanged and check that recovery does not launch a writer.
+    await fs.rename(profile,path.join(root,'after-upgrade'));
+    await fs.cp(backup,profile,{recursive:true,errorOnExist:true,force:false});
+    const ledger=path.join(root,'writers.jsonl');
+    const writes=existsSync(ledger)?await fs.readFile(ledger):null;
+    const restored=open(oldBundle,root);
+    try {
+      await restored.engine.recoverDeliveries();
+      checkDatabase(restored.store);
+      const previous=restored.automations.snapshot().rules.find(r=>r.id===rule.id);
+      assert.deepEqual(previous.history.map(item=>item.runId),[first.runId]);
+      assert.equal(previous.nextAt,rule.nextAt);
+      assert.equal(restored.store.findRole(roleId).access,'read');
+      assert.equal(restored.engine.active.size,0);
+      const run=restored.engine.resolve(first).run;
+      assert.equal(run.steps.at(-1).output,originalOutput);
+      assert.deepEqual(run.deliveryChecks.at(-1),originalCheck);
+    } finally {await restored.close();}
+    assert.deepEqual(existsSync(ledger)?await fs.readFile(ledger):null,writes);
+    verified.push('升级库完整，旧版从关闭时的独立备份恢复，权限、历史和交付一致，无新增并行写入');
+    console.log(JSON.stringify({from:require(path.join(oldBundle,'package.json')).version,
+      to:require(path.join(newBundle,'package.json')).version,passed:true,checked:verified}));
   } finally {
     const real = await fs.realpath(root);
     if (path.dirname(real) === parent && real===root && /^(?:agentdeck-upgrade-[\w-]+|agentdeck-par-15-[a-f\d]{32})$/.test(path.basename(real))) {

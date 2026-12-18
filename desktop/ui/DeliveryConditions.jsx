@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Icon} from './components.jsx';
 import './delivery.css';
+import {ChecklistEditor,readChecklist} from './ChecklistEditor.jsx';
 
 export function editConditions(spec) {
   return {path:spec?.path || '',contains:spec?.contains || '',replyContains:spec?.replyContains || '',freshness:spec?.freshness==='changed'?'changed':'any'};
@@ -23,6 +24,7 @@ export function readConditions(draft) {
 
 export function conditionLines(spec) {
   if (!spec) return [];
+  if (spec.version===1) return spec.items.map(item=>(item.required?'必需':'选填')+' · '+item.text);
   const lines=[];
   if (spec.path) {
     const requirements=[spec.freshness==='changed'?'本轮新建或内容有变':'文件存在'];
@@ -51,8 +53,10 @@ export function ConditionFields({draft,onChange,prefix}) {
   </div>;
 }
 
-function ConditionDialog({acceptance,onApply,onClose}) {
+function ConditionDialog({acceptance,text,project,onApply,onClose}) {
   const el=useRef(null);
+  const [checklist,setChecklist]=useState(acceptance?.version===1);
+  const [items,setItems]=useState(()=>checklist?acceptance.items:[]);
   const [draft,setDraft]=useState(()=>editConditions(acceptance));
   const [error,setError]=useState('');
   useEffect(()=>{
@@ -62,17 +66,23 @@ function ConditionDialog({acceptance,onApply,onClose}) {
   },[]);
   function submit(event) {
     event.preventDefault();
-    try {onApply(readConditions(draft));}
+    try {onApply(checklist?readChecklist(items,readConditions):readConditions(draft));}
     catch (err) {setError(err.message);}
   }
-  return <dialog className="editor-dialog chat-conditions-dialog" ref={el} aria-labelledby="chat-conditions-title" data-testid="composer-verification-dialog"
+  return <dialog className={'editor-dialog chat-conditions-dialog'+(checklist?' checklist-dialog':'')} ref={el} aria-labelledby="chat-conditions-title" data-testid="composer-verification-dialog"
     onCancel={event=>{event.preventDefault();onClose();}}>
     <form onSubmit={submit}>
       <div className="dialog-head"><h2 id="chat-conditions-title">本轮交付验收</h2><button type="button" className="icon-btn" title="关闭" aria-label="关闭验收设置" onClick={onClose}><Icon name="close"/></button></div>
-      <div className="dialog-body">
-        <ConditionFields draft={draft} onChange={setDraft} prefix="composer-verification"/>
-        {error && <p className="inline-error" role="alert">{error}</p>}
+      <div className="dialog-body" onChange={()=>setError('')}>
+        <label className="field">验收方式（仅应用当前方式）
+          <select data-testid="composer-verification-mode" value={checklist?'checklist':'single'} onChange={event=>setChecklist(event.target.value==='checklist')}>
+            <option value="single">单组条件</option><option value="checklist">逐项验收清单</option>
+          </select>
+        </label>
+        {checklist?<ChecklistEditor key={JSON.stringify([project,text])} text={text} project={project} items={items} onChange={next=>{setItems(next);setError('');}}/>
+          :<ConditionFields draft={draft} onChange={setDraft} prefix="composer-verification"/>}
       </div>
+      {error && <p className="inline-error" role="alert">{error}</p>}
       <div className="dialog-actions">{acceptance && <button type="button" className="clear-chat-conditions" onClick={()=>onApply(null)} data-testid="composer-verification-clear">清除条件</button>}
         <button type="button" className="subtle" onClick={onClose}>取消</button>
         <button className="primary" type="submit" data-testid="composer-verification-save">应用到本轮</button>
@@ -81,7 +91,7 @@ function ConditionDialog({acceptance,onApply,onClose}) {
   </dialog>;
 }
 
-export function ChatConditions({acceptance,onChange,pending}) {
+export function ChatConditions({acceptance,onChange,pending,text='',project}) {
   const [open,setOpen]=useState(false);
   const trigger=useRef(null);
   function close() {
@@ -94,6 +104,6 @@ export function ChatConditions({acceptance,onChange,pending}) {
       disabled={pending} title={acceptance?conditionLines(acceptance).join('\n'):label} data-testid="composer-verification" onClick={()=>setOpen(true)}>
       <Icon name="verify" size={15}/><span>{acceptance?'已设验收':'验收'}</span>
     </button>
-    {open && createPortal(<ConditionDialog acceptance={acceptance} onClose={close} onApply={value=>{onChange(value);close();}}/>,document.body)}
+    {open && createPortal(<ConditionDialog acceptance={acceptance} text={text} project={project} onClose={close} onApply={value=>{onChange(value);close();}}/>,document.body)}
   </>;
 }

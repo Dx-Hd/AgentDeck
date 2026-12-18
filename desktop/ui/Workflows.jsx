@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './components.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
 import {conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
+import {GoalEditor,GoalSummary,readGoal} from './GoalEditor.jsx';
 import './workflows.css';
 
 const errorText=error=>String(error?.message || error || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
@@ -16,7 +17,7 @@ function stepDependency(step,steps) {
   return positions.length?'等待第 '+positions.join('、')+' 步':'';
 }
 
-export function WorkflowValues({parameters=[],values={},onChange,prefix='workflow-value'}) {
+export function WorkflowValues({parameters=[],values={},onChange,prefix='workflow-value',disabled=false}) {
   const fields=parameters.filter(parameter=>parameter.id!=='project');
   if(!fields.length) return null;
   return <div className="workflow-values">{fields.map(parameter=>{
@@ -24,17 +25,17 @@ export function WorkflowValues({parameters=[],values={},onChange,prefix='workflo
     const automatic=id==='date';
     return <label className="field" key={id}><span>{parameterLabels[id] || parameter.label || id}{automatic?' · 运行时填入':''}</span>
       {automatic?<output data-testid={prefix+'-'+id}>{localDate()}</output>
-        :<input data-testid={prefix+'-'+id} value={values[id] || ''} maxLength={255} required={parameter.required!==false}
+        :<input data-testid={prefix+'-'+id} value={values[id] || ''} maxLength={255} required={parameter.required!==false} disabled={disabled}
           placeholder={id==='filename'?'例如，weekly.md':''} onChange={event=>onChange({...values,[id]:event.target.value})}/>}
     </label>;
   })}</div>;
 }
 
-export function WorkflowPlan({workflow,prefix='workflow-plan'}) {
+export function WorkflowPlan({workflow,prefix='workflow-plan',goal=false}) {
   return <div className="workflow-plan" data-testid={prefix}>
     <p className="workflow-prompt">{workflow.text}</p>
     <ol>{workflow.steps.map((step,index)=><li key={step.id}>
-      <span className="workflow-position">{index+1}</span><div><strong>{step.roleName}</strong><small>{[step.access==='write'?'可写入文件':'只读',stepDependency(step,workflow.steps)].filter(Boolean).join(' · ')}</small>
+      <span className="workflow-position">{index+1}</span><div><strong>{step.roleName}</strong><small>{[step.access==='write'?(goal?'只读提出草稿改动':'可写入文件'):'只读',stepDependency(step,workflow.steps)].filter(Boolean).join(' · ')}</small>
         {step.goal && <p>{step.goal}</p>}</div>
     </li>)}</ol>
     {workflow.acceptance && <div className="workflow-conditions"><strong><Icon name="verify" size={14}/>交付验收</strong>
@@ -124,28 +125,43 @@ export function WorkflowCapture({preview,onPreview,onClose,onSave}) {
   </dialog>;
 }
 
-function WorkflowDetail({workflow,startProject,api,automations,onAutomate,onOpenThread,onOpenPack}) {
+function WorkflowDetail({workflow,startProject,api,automations,onAutomate,onOpenThread,onOpenPack,trial}) {
   const [project,setProject]=useState(startProject || ''),[values,setValues]=useState({});
   const [busy,setBusy]=useState(''),[error,setError]=useState(''),[remove,setRemove]=useState(false);
   const [resolved,setResolved]=useState(null);
+  const [goalDraft,setGoalDraft]=useState(null);
+  function changeContext(save,value) {
+    setResolved(null);
+    setError('');
+    setGoalDraft(previous=>previous?.allowMetered?{...previous,allowMetered:false}:previous);
+    save(value);
+  }
+  const goal=goalDraft?.enabled?goalDraft:null;
   const lock=useRef(false);
   const visible=useRef(false);
   useEffect(()=>{visible.current=true;return ()=>{visible.current=false;};},[]);
   const parameters=workflow.parameters || [];
   const blocked=Boolean(workflow.packIssues?.length);
   const ready=!blocked && Boolean(project.trim()) && parameters.every(p=>p.automatic || p.id==='project' || p.id==='date' || p.required===false || Boolean(values[p.id]?.trim()));
-  const previewKey=JSON.stringify([project,values,workflow.packVersion,blocked]);
+  const previewKey=JSON.stringify([project,values,workflow.packVersion,blocked,goal]);
   const view=resolved?.key===previewKey?resolved:null;
+  const awaitingGoal=Boolean(goal && !view?.plan?.goal);
+  const costLimited=view?.input?.goal?.maxCost!=null && !view?.plan?.goal?.billing;
   const activeRules=(automations?.rules || []).filter(rule=>rule.enabled && rule.workflow?.id===workflow.id).length;
   useEffect(()=>{
     if(!ready || !api.resolveWorkflow) return;
     let cancelled=false;
     const timer=setTimeout(async()=>{
-      try {const plan=await api.resolveWorkflow({id:workflow.id,values,project});if(!cancelled)setResolved({key:previewKey,plan});}
+      try {
+        const input={id:workflow.id,values,project,...(goal?{goal:readGoal(goal)}:{})};
+        const plan=await api.resolveWorkflow(input);
+        if(goal && !plan.goal) throw new Error('当前工作台未能核对持续目标，无法启动。');
+        if(!cancelled) setResolved({key:previewKey,plan,input});
+      }
       catch(problem){if(!cancelled)setResolved({key:previewKey,error:errorText(problem)});}
     },180);
     return ()=>{cancelled=true;clearTimeout(timer);};
-  },[ready,api,workflow.id,values,project,previewKey]);
+  },[ready,api,workflow.id,values,project,previewKey,goal]);
   async function act(action,perform) {
     if(lock.current) return;
     lock.current=true;setBusy(action);setError('');
@@ -153,20 +169,41 @@ function WorkflowDetail({workflow,startProject,api,automations,onAutomate,onOpen
     catch(problem) {setError(errorText(problem));}
     finally {lock.current=false;setBusy('');}
   }
-  function run() {return act('run',async()=>{const next=await api.runWorkflow({id:workflow.id,values,project});if(visible.current)await onOpenThread(next.threadId,next.runId);});}
+  function start(automate) {
+    return act(automate?'automate':'run',async()=>{
+      if(goal && (!view?.input?.goal || view.input.goal.deadline<=Date.now())) throw new Error('请重新核对目标和截止时间。');
+      const approval=view?.plan?.goal?.billing?.version;
+      const grant=approval?{costApproval:approval,costTicket:view.plan.goal.billing.ticket}:{};
+      const input=goal?{...view.input,...grant}:{id:workflow.id,values,project};
+      if(automate) return onAutomate({name:workflow.name,project,workflow:{id:workflow.id,values},...(goal?{goal:input.goal,...grant}:{})});
+      const next=await api.runWorkflow(input);
+      if(visible.current) await onOpenThread(next.threadId,next.runId);
+    });
+  }
   return <article className="automation-detail workflow-detail">
     <div className="automation-detail-head"><h3>{workflow.name}</h3>
       {workflow.packId?<PackOrigin item={workflow} onOpen={onOpenPack} testId="workflow-pack-origin"/>:
         workflow.source && <button type="button" className="workflow-origin" data-testid="workflow-origin" title="打开保存流程时的原对话" onClick={()=>onOpenThread(workflow.source.threadId,workflow.source.runId)}><Icon name="messages" size={14}/>来源对话</button>}</div>
     <PackIssues issues={workflow.packIssues} testId="workflow-pack-issues"/>
     <div className="workflow-run-fields"><div className="field" data-testid={parameters.some(p=>p.id==='project')?'workflow-value-project':undefined}><label htmlFor="workflow-project-path">本次运行的项目</label><div className="automation-project-field">
-      <input id="workflow-project-path" data-testid="workflow-project" value={project} onChange={event=>setProject(event.target.value)} placeholder="选择或粘贴项目的绝对路径"/>
-      <button className="subtle" type="button" data-testid="workflow-choose-project" disabled={Boolean(busy)} onClick={()=>act('project',async()=>{const chosen=await api.chooseDirectory();if(chosen)setProject(chosen);})}><Icon name="folder" size={14}/>选择</button>
-    </div></div><WorkflowValues parameters={parameters} values={values} onChange={setValues}/></div>
-    <div className="workflow-actions"><button className="primary" type="button" data-testid="workflow-run" disabled={Boolean(busy) || !ready || Boolean(view?.error)} onClick={run}><Icon name="arrow" size={14}/>{busy==='run'?'正在派发…':'立即运行'}</button>
-      <button className="subtle" type="button" data-testid="workflow-automate" disabled={Boolean(busy) || blocked} onClick={()=>onAutomate({name:workflow.name,project,workflow:{id:workflow.id,values}})}><Icon name="clock" size={15}/>创建自动化</button></div>
+      <input id="workflow-project-path" data-testid="workflow-project" value={project} disabled={Boolean(busy)}
+        onChange={event=>changeContext(setProject,event.target.value)} placeholder="选择或粘贴项目的绝对路径"/>
+      <button className="subtle" type="button" data-testid="workflow-choose-project" disabled={Boolean(busy)}
+        onClick={()=>act('project',async()=>{
+          const chosen=await api.chooseDirectory();
+          if(chosen && chosen!==project) changeContext(setProject,chosen);
+        })}><Icon name="folder" size={14}/>选择</button>
+    </div></div><WorkflowValues parameters={parameters} values={values} disabled={Boolean(busy)}
+      onChange={next=>changeContext(setValues,next)}/></div>
+    <GoalEditor draft={goalDraft} onChange={next=>{setGoalDraft(next);setResolved(null);setError('');}} workflow={workflow} busy={Boolean(busy)} trial={trial}/>
+    {goal && view?.plan?.goal && <GoalSummary goal={view.plan.goal} testId="goal-preview"/>}
+    {awaitingGoal && !view?.error && <p className="goal-muted" role="status">{!ready?'请先选择项目并填写流程参数。':api.resolveWorkflow?'正在核对持续目标…':'当前工作台不支持持续目标。'}</p>}
+    <div className="workflow-actions"><button className="primary" type="button" data-testid="workflow-run" disabled={Boolean(busy) || !ready || awaitingGoal || Boolean(view?.error)} onClick={()=>start(false)}><Icon name="arrow" size={14}/>{busy==='run'?'正在派发…':goal?'启动目标':'立即运行'}</button>
+      <button className="subtle" type="button" data-testid="workflow-automate" disabled={Boolean(busy) || blocked || awaitingGoal || costLimited} onClick={()=>start(true)}><Icon name="clock" size={15}/>创建自动化</button></div>
+    {costLimited && <p className="goal-muted">自动化无法确认费用上限，带金额限制的目标仅可在计量可用时手动启动。</p>}
+    {view?.plan?.goal?.billing && <p className="goal-muted">带金额上限的自动化只允许触发一个目标，首次触发即占用授权，计划不会重复扣费。</p>}
     {(error || view?.error) && <p className="inline-error" role="alert" data-testid="workflow-error">{error || view.error}</p>}
-    <section className="workflow-preview"><h4>{view?.plan?'本次执行内容':'流程模板'}</h4><WorkflowPlan workflow={view?.plan || workflow}/></section>
+    <section className="workflow-preview"><h4>{view?.plan?'本次执行内容':'流程模板'}</h4><WorkflowPlan workflow={view?.plan || workflow} goal={Boolean(goal)}/></section>
     {!workflow.packId && (!remove?<button type="button" className="automation-link automation-remove workflow-remove" disabled={Boolean(busy)} data-testid="workflow-remove" onClick={()=>setRemove(true)}>删除流程</button>
       :<div className="automation-confirm"><p>删除「{workflow.name}」？{activeRules?'绑定它的 '+activeRules+' 条已启用规则将暂停。':''}</p><div>
         <button type="button" className="subtle" disabled={Boolean(busy)} onClick={()=>setRemove(false)}>取消</button>
@@ -174,7 +211,7 @@ function WorkflowDetail({workflow,startProject,api,automations,onAutomate,onOpen
   </article>;
 }
 
-export default function Workflows({workflows=[],project,automations,focusId,api,onAutomate,onOpenThread,onOpenPack}) {
+export default function Workflows({workflows=[],project,automations,focusId,api,onAutomate,onOpenThread,onOpenPack,trial=false}) {
   const [selected,setSelected]=useState(focusId || '');
   useEffect(()=>{if(focusId) setSelected(focusId);},[focusId]);
   const current=workflows.find(flow=>flow.id===selected) || workflows[0];
@@ -183,6 +220,6 @@ export default function Workflows({workflows=[],project,automations,focusId,api,
     {!current?<div className="workflow-empty"><Icon name="route" size={25}/><h3>还没有保存的流程</h3><p>打开一轮已完成的任务，在执行详情旁点「保存为流程」。</p></div>:
       <div className="automation-split"><nav className="automation-rule-list" aria-label="已保存的流程">{workflows.map(item=><button type="button" key={item.id} data-testid={'workflow-item-'+item.id}
         aria-current={item.id===current.id?'true':undefined} onClick={()=>setSelected(item.id)}><span className="automation-list-icon"><Icon name="route" size={15}/></span><span><strong>{item.name}</strong><small>{item.steps.length} 个步骤{item.packId?' · '+(item.packIssues?.length?'缺少依赖':item.packName || item.packId):''}</small></span></button>)}</nav>
-        <WorkflowDetail key={current.id} workflow={current} startProject={project} automations={automations} api={api} onAutomate={onAutomate} onOpenThread={onOpenThread} onOpenPack={onOpenPack}/></div>}
+        <WorkflowDetail key={JSON.stringify([current.id,current.packVersion])} trial={trial} workflow={current} startProject={project} automations={automations} api={api} onAutomate={onAutomate} onOpenThread={onOpenThread} onOpenPack={onOpenPack}/></div>}
   </div></section>;
 }

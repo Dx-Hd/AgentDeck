@@ -65,8 +65,8 @@ function mentionAt(text,caret) {
   return {start:at, query};
 }
 
-export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false}) {
+export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false}) {
   const providerName=useProviderName();
   const permissionPreview=useMemo(()=>project && !activeRun?
     draftPermissions(text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft):null,
@@ -221,6 +221,16 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     const space=from>0 && /[a-z0-9_.+-]/i.test(text.charAt(from-1))?' ':'';
     replace(from,field.selectionEnd,space+'@');
   }
+  async function insertFiles() {
+    const field=input.current;
+    const position=field.selectionEnd;
+    const result=await onFiles();
+    if(!result?.ok || !result.value.length || input.current!==field ||
+        field.dataset.draft!==resetKey || field.value!==text) return;
+    const prefix=position && !/\s/.test(text[position-1])?' ':'';
+    const paths=result.value.map(file=>'`'+file+'`').join(' ');
+    replace(position,position,prefix+paths+' ');
+  }
   function applyReuseQuick() {
     if(!reuseQuick?.available || pending) return;
     const {text:nextText,caret:nextCaret}=buildReuseQuickDraftText(text,reuseQuick.devRole,reuseQuick.revRole,mentionRoles || roles);
@@ -263,7 +273,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
           </button>;
         })}
       </div>}
-      <textarea ref={input} id="task-prompt" data-testid="prompt" rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={permissionPreview?'task-permissions':undefined}
+      <textarea ref={input} id="task-prompt" data-testid="prompt" data-draft={resetKey} rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={permissionPreview?'task-permissions':undefined}
         onChange={e=>{setText(e.target.value);setCaret(e.target.selectionStart);setDismissed('');}}
         onSelect={e=>setCaret(e.currentTarget.selectionStart)} onFocus={()=>setFocused(true)} onBlur={()=>setFocused(false)}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;compositionEnded.current=performance.now();}} onKeyDown={keyDown}/>
@@ -286,17 +296,18 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       </div>}
       <div className={'composer-tools'+(supplementing?' composer-tools-supplement':'')}>
         {supplementing ? <>
-          <span className="compose-supplement-hint">接下来的步骤会收到</span>
+          <span className="compose-supplement-hint">Enter 发给本轮后续步骤</span>
           {target && steerSteps.length>1 && <select className="supplement-target" aria-label="选择当前执行步骤" value={target.id} onChange={e=>setSteerTarget(e.target.value)}>{steerSteps.map(item=><option value={item.id} key={item.id}>{item.roleName}</option>)}</select>}
-          {target && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="steer-supplement" disabled={disabled} onClick={()=>onSteer(target.id)}>发给当前步骤</Button>}
-          {onQueue && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="queue-supplement" disabled={disabled} onClick={onQueue}>排到下一轮</Button>}
-          <Button className="compose-supplement" size="sm" data-testid="send-supplement" disabled={disabled} onClick={()=>onSupplement()}>补充要求</Button>
+          {target && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="steer-supplement" title={`即时发给${target.roleName}的第 ${target.attempt || 1} 次执行，等待工具确认`} disabled={disabled} onClick={()=>onSteer(target.id,target.attempt)}>发给当前步骤</Button>}
+          {onAskAside && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="ask-aside" title="让项目经理在新对话中只读回答，不补充给主任务。同项目忙时排队。" disabled={disabled} onClick={onAskAside}>单独提问</Button>}
+          {onQueue && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="queue-supplement" title="本轮成功完成后合并发送，重新判断权限" disabled={disabled} onClick={onQueue}>排到下一轮</Button>}
+          <Button className="compose-supplement" size="sm" data-testid="send-supplement" title="本轮随后启动的步骤会收到，不打断当前步骤" disabled={disabled} onClick={()=>onSupplement()}>补充给后续步骤</Button>
         </> : <><div className="composer-left">
           <button className="compose-mention" type="button" aria-label="插入职位" title="插入职位" data-testid="insert-mention" onMouseDown={e=>e.preventDefault()} onClick={insertMention}>@</button>
           {modelRole && <span className="divider-v"/>}
           <RoundModels key={resetKey} roles={roles} role={modelRole} overrides={overrides} onRole={onModelRole} onProfile={onProfile} catalogs={catalogs}/>
         </div>
-        <ChatConditions key={resetKey} acceptance={acceptance} onChange={onAcceptance} pending={pending}/></>}
+        <ChatConditions key={resetKey} text={text} project={project} acceptance={acceptance} onChange={onAcceptance} pending={pending}/></>}
         {activeRun ? <Button className="send cancel" size="sm" variant="destructive" disabled={pending} aria-label="停止任务" title="停止任务"
           data-testid="stop" onClick={onCancel} icon={<Icon name="stop" size={17}/>}/>
           : <Button className="send" size="sm" disabled={disabled} aria-label="发送任务" title={!project?'先选择项目文件夹':'发送任务'}
@@ -308,8 +319,12 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       <button className="composer-parallel" type="button" data-testid="composer-parallel" disabled={Boolean(activeRun) || pending} onClick={()=>{
         if(!parallelDraft) onParallelDraft(newParallelDraft(roles));setParallelOpen(true);
       }}><Icon name="branch" size={13}/>并行试改</button>
+      {onFiles && <button className="studio-files" type="button" data-testid="composer-files" disabled={!project || pending}
+        title={project?'在输入框插入项目文件相对路径，不上传文件':'请先选择项目'}
+        onMouseDown={e=>e.preventDefault()} onClick={insertFiles}><Icon name="attach" size={15}/>引用文件</button>}
       <div className="composer-hint"><span>{supplementing?'Enter 补充':activeRun?'任务正在执行':'Enter 发送'}</span><i/>Shift + Enter 换行</div>
     </div>
+    {project && <div className="studio-directory" title={project}>工作目录　{project}</div>}
     {parallelOpen && parallelDraft && <ParallelStart key={resetKey} value={parallelDraft} onChange={onParallelDraft} roles={roles} tools={tools} project={project} catalogs={catalogs} onProject={onProject} onStart={onParallelStart} onClose={()=>setParallelOpen(false)}/>}
   </div>;
 }

@@ -1,4 +1,5 @@
 'use strict';
+const {mergeModelLimits}=require('./model-limits.cjs');
 
 const path = require('node:path');
 const { openRpc, deferred, printable, LocalReplyTimeout } = require('./rpc.cjs');
@@ -212,42 +213,76 @@ function contextUsageOf(tokenUsage) {
   return { used, capacity: Number.isSafeInteger(capacity) && capacity > 0 ? capacity : null };
 }
 
+const modelKey = value => typeof value === 'string' ? value.normalize('NFKC').trim().toLowerCase() : '';
+const sessionLimits=value=>mergeModelLimits(value,value?.limits,value?.thread,value?.thread?.limits);
+
+function effortOptions(model) {
+  const all=model.supportedReasoningEfforts ?? [];
+  if(!Array.isArray(all) || all.length>128) return {efforts:[],available:false};
+  const allowed=new Set(),limits=new Map();
+  for(const entry of all) {
+    const id=typeof entry==='string'?entry:entry?.reasoningEffort;
+    if(typeof id!=='string' || !/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(id)) return {efforts:[],available:false};
+    allowed.add(id);
+    const limit=mergeModelLimits(limits.get(id),entry,entry?.limits,entry?.hidden?{available:false}:null);
+    if(Object.keys(limit).length) limits.set(id,limit);
+  }
+  return {efforts:[...allowed],...(limits.size?{effortLimits:Object.fromEntries(limits)}:{})};
+}
+
 async function listCodexModels({ binary, project, signal, profile }) {
   const rpc = openCodex(binary, project, signal);
   try {
     await initializeCodex(rpc);
-    const models = new Map(), cursors = new Set();
-    let cursor, recommended;
+    const rows = [], aliases = new Map(), cursors = new Set();
+    let cursor, limits={};
     do {
       const page = await rpc.request('model/list', { limit: 100, ...(cursor ? { cursor } : {}) });
       if (!Array.isArray(page.data)) throw new Error('Codex 未返回有效的模型目录。');
+      limits=mergeModelLimits(limits,page,page.limits);
       for (const option of page.data) {
-        const id = option.model || option.id;
-        if (!id || option.hidden) continue;
-        const efforts = (option.supportedReasoningEfforts || []).map(item => typeof item === 'string' ? item : item.reasoningEffort).filter(Boolean);
-        const entry = { id, label: option.displayName || id, efforts: [...new Set(efforts)] };
-        if (option.defaultReasoningEffort) entry.defaultEffort = option.defaultReasoningEffort;
-        models.set(id, entry);
-        if (option.isDefault) recommended = entry;
+        const id = option?.model || option?.id;
+        const names = new Set([modelKey(id), modelKey(option?.id)].filter(Boolean));
+        if (!names.size) continue;
+        // Register hidden aliases too. Neither a later page nor the default
+        // returned by thread/start may strip a name's original restrictions.
+        const row = { id, option, excluded: Boolean(option.hidden) || !modelKey(id) || id.length > 120 ||
+          id !== id.trim() || /[\x00-\x1f\x7f]/.test(id) };
+        rows.push(row);
+        for (const key of names) {
+          const other = aliases.get(key);
+          if (other) { other.excluded = true; row.excluded = true; }
+          else aliases.set(key, row);
+        }
       }
       cursor = page.nextCursor;
       if (cursor && cursors.has(cursor)) throw new Error('Codex 模型目录返回了重复的分页标记。');
       if (cursor) cursors.add(cursor);
     } while (cursor);
+    const visible = rows.filter(row => !row.excluded);
+    if (!visible.length) throw new Error('Codex 当前账户未返回可确认的可选模型。');
     // An ephemeral thread resolves the effective project defaults without
     // exposing the user's global config or sending a turn to a model.
     const options = { cwd: project, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true };
     const thread = await rpc.request('thread/start', options);
-    const defaultModel = thread.model || recommended?.id || '';
-    const defaultEffort = thread.reasoningEffort || models.get(defaultModel)?.defaultEffort || '';
-    if (defaultModel && !models.has(defaultModel)) models.set(defaultModel, { id: defaultModel, label: defaultModel, efforts: defaultEffort ? [defaultEffort] : [], ...(defaultEffort ? { defaultEffort } : {}) });
-    if (!models.size) throw new Error('Codex 当前账户未返回可选模型。');
-    const catalog = { provider: 'codex', defaultModel, defaultEffort, models: [...models.values()] };
+    const recommended = visible.filter(row => row.option.isDefault === true);
+    const resolved = thread.model ? aliases.get(modelKey(thread.model)) : recommended.length === 1 ? recommended[0] : null;
+    const selected = resolved && !resolved.excluded ? resolved : null;
+    const defaultModel = selected?.id || '';
+    const defaultEffort = selected ? thread.reasoningEffort || selected.option.defaultReasoningEffort || '' : '';
+    const models = visible.map(row => {
+      const {id, option} = row;
+      const entry = { id, label: option.displayName || id,
+        ...mergeModelLimits(option,option.limits,row===selected?sessionLimits(thread):null),...effortOptions(option) };
+      if (option.defaultReasoningEffort) entry.defaultEffort = option.defaultReasoningEffort;
+      return entry;
+    });
+    const catalog = { provider: 'codex', defaultModel, defaultEffort, models, ...limits };
     if (profile) {
-      const selected = profile.model || profile.effort
+      const probed = profile.model || profile.effort
         ? await rpc.request('thread/start', { ...sessionOptions({ ...profile, access: 'read' }, project), ephemeral: true })
         : thread;
-      catalog.resolvedProfile = { model: selected.model, effort: selected.reasoningEffort };
+      catalog.resolvedProfile = { model: probed.model, effort: probed.reasoningEffort,...sessionLimits(probed) };
     }
     return catalog;
   } finally { await rpc.close(); }
@@ -295,7 +330,20 @@ function reportedSandboxFailure(text) {
   return '';
 }
 
-async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, quotaHandoff, namedScope }) {
+const turnNotifications = new Set(['turn/started', 'turn/completed', 'error', 'model/rerouted', 'thread/tokenUsage/updated',
+  'turn/diff/updated', 'item/started', 'item/completed', 'item/agentMessage/delta', 'item/commandExecution/outputDelta']);
+
+// Check an entire receipt before publishing even its first item. A matching
+// envelope does not make a nested result from a different turn trustworthy.
+function inconsistentTurn(params, threadId, turnId) {
+  const different = value => value != null && (value.threadId != null && value.threadId !== threadId ||
+    value.thread?.id != null && value.thread.id !== threadId || value.turnId != null && value.turnId !== turnId);
+  const {turn, item} = params;
+  return different(params) || different(turn) || different(item) || turn?.id != null && turn.id !== turnId ||
+    turn?.items != null && (!Array.isArray(turn.items) || turn.items.some(different));
+}
+
+async function runCodex({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, namedScope }) {
   const writable = role.access === 'write';
   const turnSandbox = writable
     ? { type: 'workspaceWrite', writableRoots: [project], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
@@ -306,13 +354,27 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   const seenTools = new Set();
   const deniedApprovalTurns = new Set();
   const runtimeErrorsByItem = new Map();
+  // thread/resume may replay an older turn on this same connection before
+  // turn/start returns. Buffer only until that request names our own turn.
+  const early = [];
+  let earlySize = 0, overflow = false, otherCompletion = false;
+  const unverifiedTurn = () => Object.assign(new Error('Codex 回执的任务编号无法核对，本轮未验证。请核对原任务后继续。'),
+    {unverifiedTurn:true});
   let sandboxFailure = '', successfulTool = false;
   let threadId, turnId, model, effort, confirmedModel = '', confirmedEffort = '', contextUsage, diff = '', lastError = '', awaitingTurn = false;
   let turnFinished=false, sawReplyText=false, sawTurnError=false;
+  // If the connection fails before turn/start is acknowledged, a same-thread
+  // denial cannot safely be ruled out as belonging to this request.
+  const approvalDenied = () => deniedApprovalTurns.has(undefined) ||
+    (turnId ? deniedApprovalTurns.has(turnId) : deniedApprovalTurns.size > 0);
 
-  function recordMessage(id, text, phase) {
-    sawReplyText ||= Boolean(text.trim());
-    messages.set(id, { text, phase });
+  function recordMessage(id, text, phase, delta) {
+    // Empty terminal placeholders must not erase an earlier partial answer.
+    // Use only the terminal text when judging a *successful* delivery.
+    const prior = messages.get(id)?.partial;
+    const partial = (delta ?? text).trim() || delta != null && prior ? text : prior;
+    sawReplyText ||= Boolean(partial);
+    messages.set(id, { text, phase, partial });
   }
 
   function recordItem(item) {
@@ -341,10 +403,29 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
   }
 
   function onNotify(method, params) {
-    if (!awaitingTurn || params.threadId !== threadId) return;
-    const eventTurn = params.turnId || params.turn?.id;
-    if (turnId && eventTurn && eventTurn !== turnId) return;
-    if (method === 'turn/started') { turnId = params.turn?.id; return; }
+    if (!awaitingTurn || turnFinished || params.threadId !== threadId || !turnNotifications.has(method)) return;
+    if (!turnId) {
+      if (overflow) return;
+      earlySize += JSON.stringify(params).length;
+      if (early.length >= 4096 || earlySize > 32 * 1024 * 1024) { overflow = true; return; }
+      early.push([method, params]);
+      return;
+    }
+    const explicit = params.turnId, nested = params.turn?.id;
+    const eventTurn = explicit ?? nested;
+    if (eventTurn && eventTurn !== turnId && nested !== turnId) {
+      if (method === 'turn/completed') otherCompletion = true;
+      return;
+    }
+    const conflict = inconsistentTurn(params, threadId, turnId);
+    if (!eventTurn || conflict) {
+      if (conflict || method === 'turn/completed' || method === 'model/rerouted' || method === 'item/agentMessage/delta' ||
+          params.item?.type === 'agentMessage') {
+        turnFinished = true;
+        completed.reject(unverifiedTurn());
+      }
+      return;
+    }
     if (method === 'thread/tokenUsage/updated') {
       // Resuming a thread replays usage from the previous turn, sometimes
       // after turn/start has been requested but before its turn actually starts.
@@ -365,10 +446,11 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
       const part = messages.get(params.itemId) || { text: '' };
       const text = part.text + params.delta;
-      recordMessage(params.itemId, text, part.phase);
+      recordMessage(params.itemId, text, part.phase, params.delta);
       onUpdate({ text });
     } else if (method === 'item/started' && params.item?.type === 'agentMessage') {
-      recordMessage(params.item.id, typeof params.item.text === 'string' ? params.item.text : '', params.item.phase);
+      if (typeof params.item.text === 'string' && params.item.text.trim()) recordItem(params.item);
+      else if (!messages.has(params.item.id)) recordMessage(params.item.id, '', params.item.phase);
     } else if (method === 'item/started' && params.item?.type === 'commandExecution') {
       onUpdate({ detail: 'Codex 正在项目沙箱中运行命令。' });
     } else if (method === 'item/commandExecution/outputDelta' && windowsRuntimeError.test(params.delta || '')) {
@@ -386,15 +468,19 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     } else if (method === 'turn/completed') {
       turnFinished=true;
       const current = params.turn;
+      if (Array.isArray(current?.items)) for (const item of current.items) {
+        // A failed terminal snapshot can contain an empty placeholder for an
+        // answer that had already started streaming. Keep the available text.
+        if (current.status !== 'completed' && item?.type === 'agentMessage' &&
+            (typeof item.text !== 'string' || !item.text.trim())) continue;
+        recordItem(item);
+      }
       if (current?.status !== 'completed') {
         const error = new Error(printable(current?.error?.message) || lastError || `Codex 任务${current?.status === 'interrupted' ? '被中止' : '执行失败'}。`);
-        const hasReply = sawReplyText || Array.isArray(current?.items) &&
-          current.items.some(item=>item?.type==='agentMessage' && typeof item.text==='string' && item.text.trim());
-        completed.reject(current?.status==='failed' && !hasReply && workspaceRoutingError(error)
+        completed.reject(current?.status==='failed' && !sawReplyText && !approvalDenied() && workspaceRoutingError(error)
           ? new CodexWorkspaceRoutingError(error.message) : error);
         return;
       }
-      for (const item of current.items || []) recordItem(item);
       const ordered = [...messages.values()].filter(entry => entry.text.trim());
       const answer = ordered.filter(entry => entry.phase === 'final_answer').at(-1) || ordered.filter(entry => !entry.phase).at(-1);
       const executionIssue = !successfulTool && !files.size ? sandboxFailure : '';
@@ -483,13 +569,18 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       quotaHandoff.assertCurrent();
       signal?.throwIfAborted();
     }
+    const limits=sessionLimits(thread);
+    beforePrompt?.({sessionId:threadId,model,effort,...(limits.paid ? {paid:true} : {}),...(Object.keys(limits).length?{limits}:{})});
     awaitingTurn = true;
     const turn = await rpc.request('turn/start', {
       threadId, input: [{ type: 'text', text: prompt }], cwd: project, sandboxPolicy: turnSandbox, approvalPolicy: 'never',
       ...(role.model ? { model: role.model } : {}), ...(role.effort ? { effort: role.effort } : {}), ...(schema ? { outputSchema: schema } : {}),
     }, 90_000);
-    if (!turn.turn?.id || (turnId && turnId !== turn.turn.id)) throw new Error('Codex 返回了不匹配的任务编号。');
+    if (overflow || typeof turn?.turn?.id !== 'string' || !turn.turn.id.trim() ||
+        inconsistentTurn(turn, threadId, turn.turn.id)) throw unverifiedTurn();
     turnId = turn.turn.id;
+    for (const [method, params] of early) onNotify(method, params);
+    early.length = 0;
     if(!turnFinished && !signal?.aborted) onSteerReady?.(async text=>{
       if(turnFinished || signal?.aborted) throw new Error('当前 Codex 回合已结束。');
       const expectedTurnId=turnId;
@@ -503,17 +594,32 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     });
     deadline = setTimeout(() => {
       const message = '等待 Codex 完成超过 30 分钟。';
-      const approvalDenied = deniedApprovalTurns.has(turnId) || deniedApprovalTurns.has(undefined);
-      completed.reject(!signal?.aborted && !sawReplyText && !sawTurnError && !sandboxFailure && !approvalDenied
+      if (otherCompletion) return completed.reject(unverifiedTurn());
+      completed.reject(!signal?.aborted && !sawReplyText && !sawTurnError && !sandboxFailure && !approvalDenied()
         ? new LocalReplyTimeout(message) : new Error(message));
     }, 30 * 60_000);
     return await Promise.race([completed.promise, rpc.stopped]);
   } catch (error) {
-    if (!signal?.aborted && !sawReplyText && !turnId && !turnFinished && workspaceRoutingError(error)) {
+    if (approvalDenied()) error.observedPermissionDenial = true;
+    if (!turnId && (overflow || early.some(([method]) => method !== 'thread/tokenUsage/updated')) ||
+        !turnFinished && otherCompletion) error.unverifiedTurn = true;
+    if (sawReplyText) {
+      let partial = '';
+      for (const {partial:text} of messages.values()) {
+        if (!text) continue;
+        const separator = partial ? '\n' : '';
+        partial += separator + text.slice(0,160000 - partial.length - separator.length);
+        if (partial.length === 160000) break;
+      }
+      error.sawReplyText = true;
+      error.providerOutput = partial;
+    }
+    if (!signal?.aborted && !approvalDenied() && !error.unverifiedTurn && !sawReplyText && !turnId && !turnFinished && workspaceRoutingError(error)) {
       throw new CodexWorkspaceRoutingError(error.message);
     }
     throw error;
   } finally {
+    awaitingTurn = false;
     onSteerReady?.(null);
     clearTimeout(deadline);
     if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => {});
@@ -604,6 +710,7 @@ async function compactCodex(options) {
     if (turnId) client.request('turn/interrupt', { threadId: sessionId, turnId }, 3000).catch(() => {});
   }
   return withExistingSession(options, { onNotify, onCancel, timeoutMs: 180_000 }, async rpc => {
+    options.beforeCompact?.();
     listening = true;
     await rpc.request('thread/compact/start', { threadId: sessionId });
     await Promise.race([completed.promise, rpc.stopped]);

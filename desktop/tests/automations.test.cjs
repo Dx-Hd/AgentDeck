@@ -264,6 +264,8 @@ test('stopping or pausing a reserved scheduled occurrence prevents dispatch with
     assert.equal(resumed.rules.get(rule.id).history.length,1);
     assert.equal(resumed.rules.get(rule.id).history[0].state,'skipped');
     assert.equal(resumed.rules.get(rule.id).enabled,stop);
+    if(stop) assert.match(resumed.rules.get(rule.id).history[0].error,/额度读取已取消.*可重试/);
+    else assert.match(resumed.rules.get(rule.id).history[0].error,/规则已暂停/);
   }
 });
 

@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Icon, providerOptions, useProviderName} from './components.jsx';
+import ModelIcon from './studio/ModelIcon.jsx';
 import {effortDefaults as strength} from './model-defaults.mjs';
 import {extractRoleMentions} from '../core/mention-text.cjs';
 
@@ -116,7 +117,10 @@ export function RoundModels({roles,role,overrides,onRole,onProfile,catalogs}) {
   const profile=role?roleProfile(role,overrides):null;
   const provider=profile?.provider;
   const entry=catalogs.entries[provider] || idle;
-  useVisibleCatalogs(catalogs,[provider]);
+  // Startup fallback labels don't establish that a CLI is available. Keep
+  // the tray idle, and retain explicit menu lookup even after a failed probe.
+  const ready=catalogs.providers?.some(tool=>tool.id===provider && tool.available===true);
+  useVisibleCatalogs(catalogs,open || catalogs.windowVisible!==false && ready?[provider]:[]);
   const {load}=catalogs;
   useEffect(()=>{
     // Model lookup can recover a Codex path after the last tool probe failed.
@@ -147,7 +151,7 @@ export function RoundModels({roles,role,overrides,onRole,onProfile,catalogs}) {
   const caption=role.name+' · '+providerName(provider)+' · '+label;
   return <div className="round-controls" ref={group}>
     <button type="button" ref={modelButton} className={'round-trigger'+(open==='model'?' active':'')} title={caption+'，选择本轮模型'} aria-label={caption+'，选择本轮模型'} aria-expanded={Boolean(open)} aria-haspopup="dialog" data-testid="composer-model" onClick={()=>setOpen(open==='model'?'':'model')}>
-      <span className="target-name">{role.name}</span><span className="model-sep">·</span><span className="target-provider">{providerName(provider)}</span><span className="model-sep">·</span><strong>{label}</strong><Icon name="down" size={12}/>
+      <ModelIcon provider={provider} model={profile.model || entry.defaultModel} size={16}/><span className="target-name">{role.name}</span><span className="model-sep">·</span><span className="target-provider">{providerName(provider)}</span><span className="model-sep">·</span><strong>{label}</strong><Icon name="down" size={12}/>
     </button>
     {efforts.length>0 && <button type="button" ref={effortButton} className={'round-trigger effort-trigger'+(open==='effort'?' active':'')} title={'思考强度 · '+chosenEffort} aria-label={'思考强度 · '+chosenEffort} aria-expanded={open==='effort'} aria-haspopup="dialog" data-testid="composer-effort" onClick={()=>setOpen(open==='effort'?'':'effort')}>{chosenEffort}<Icon name="down" size={12}/></button>}
     {open && <div className="round-panel" role="dialog" aria-label="本轮模型设置" data-testid="round-model-panel" onBlur={e=>{if(e.relatedTarget && !group.current?.contains(e.relatedTarget)) setOpen('');}}>

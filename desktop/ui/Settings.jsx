@@ -89,7 +89,7 @@ function RoleEditor({editing,roles,pending,onSave,onClose,catalogs}) {
   </dialog>;
 }
 
-export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,teamSources,fetchTeamDraft,onProjectTeam,fetchVerification}) {
+export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,project,team,teamSources,fetchTeamDraft,onProjectTeam,fetchVerification,onExperience}) {
   const providerName=useProviderName();
   const [editing,setEditing]=useState(null);
   const [teamOpen,setTeamOpen]=useState(false);
@@ -118,6 +118,8 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
         <div className="role-card-foot"><span><Icon name="terminal" size={14}/>{providerName(role.provider)}</span><span>{role.access==='write'?'可修改文件':'只读'}</span></div>
         <div className="role-model">{role.model?modelName(catalog,role.model):'CLI 默认'+(catalog?.defaultModel?' · '+modelName(catalog,''):'')}{role.effort?' · '+effortName(role.effort):''}</div>
         <div className="role-card-actions">
+          {onExperience && project && <button type="button" data-testid={'experience-role-'+role.id}
+            disabled={pending} onClick={()=>onExperience(project,undefined,role.id)}>职位经验</button>}
           <button type="button" disabled={pending} aria-label={'复制'+role.name} data-testid={'duplicate-role-'+role.id} onClick={()=>copy(role)}>复制职位</button>
           <button type="button" disabled={pending || manager} title={manager?'该职位负责调度，始终启用':undefined} data-testid={'toggle-role-'+role.id} onClick={()=>toggle(role)}>{manager?'调度入口 · 始终启用':enabled?'停用':'重新启用'}</button>
         </div>
@@ -125,12 +127,13 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
     })}</div>
     {editing && <RoleEditor editing={editing} roles={roles} onSave={editing.mode==='edit'?onSave:onCreate} onClose={()=>setEditing(null)} pending={pending} catalogs={catalogs}/>}
     {teamOpen && project && <ProjectTeam key={project} project={project} roles={roles} team={team} catalogs={catalogs}
+      onExperience={onExperience}
       teamSources={teamSources} fetchTeamDraft={fetchTeamDraft} onSave={onProjectTeam}
       fetchVerification={fetchVerification} onClose={()=>setTeamOpen(false)}/>}
   </div></div>;
 }
 
-export function Tools({version,userDataDir,executablePath,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,pending,active,api=window.agentDeck}) {
+export function Tools({version,userDataDir,executablePath,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,onReading,pending,active,api=window.agentDeck}) {
   const providerName=useProviderName();
   useVisibleCatalogs(catalogs,tools.filter(tool=>tool.available).map(tool=>tool.id));
   return <div className="settings-scroll"><div className="settings-content tools-content">
@@ -144,7 +147,7 @@ export function Tools({version,userDataDir,executablePath,tools,roles,checks,com
         {tool?.detail && <p className="tool-detail">{tool.detail}</p>}
         {tool?.path && <div className="tool-path" title={tool.path}>{tool.path}</div>}
         <div className="tool-actions">{tool.external?<RemoveProvider id={id} api={api}/>:<><button className="subtle small-button" type="button" disabled={pending} onClick={()=>onBinary(id)} data-testid={'binary-'+id}><Icon name="folder" size={14}/>选择 CLI 文件</button><button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button></>}</div>
-        {id==='codex' && active && <CodexRateLimits key={tool.path || ''} path={tool.path} pending={pending} api={api}/>}
+        {id==='codex' && active && <CodexRateLimits key={tool.path || ''} path={tool.path} pending={pending} api={api} onReading={onReading}/>}
         {id==='antigravity' && active && <AntigravityQuotaStatus api={api} catalogs={catalogs} check={checks?.antigravity} active={active}/>}
         <ConnectionCheck provider={id} tool={tool} roles={roles} check={checks?.[id]} catalogs={catalogs} onCheck={onCheck} onCancel={onCancelCheck} pending={pending}/>
         <CompatibilityCheck provider={id} tool={tool} roles={roles} result={compatibility[id]} catalogs={catalogs} api={api}/>

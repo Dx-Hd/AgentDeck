@@ -7,7 +7,8 @@ const { randomUUID } = require('node:crypto');
 const { openRpc, deferred, LocalReplyTimeout, LocalSessionResumeTimeout } = require('./rpc.cjs');
 const { antigravityEmpty, AntigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
-const { catalogue, selectModel, stateOf, confirmedStateOf } = require('./acp-models.cjs');
+const { catalogue, selectModel, stateOf, confirmedStateOf, selectedLimits } = require('./acp-models.cjs');
+const { mergeModelLimits } = require('./model-limits.cjs');
 const fileCommit = require('./antigravity-file-commit.cjs');
 const { version } = require('../../package.json');
 
@@ -168,7 +169,7 @@ function setModeTarget(writable) {
 async function setRoleMode(rpc, session, sessionId, writable) {
   const wanted = setModeTarget(writable);
   if (!session.modes?.availableModes?.some(mode => mode.id === wanted)) throw new Error('Antigravity 未提供职位需要的权限模式。');
-  if (session.modes.currentModeId !== wanted) await rpc.request('session/set_mode', { sessionId, modeId: wanted });
+  if (session.modes.currentModeId !== wanted) return rpc.request('session/set_mode', { sessionId, modeId: wanted });
 }
 
 // ACP configOptions in session responses, set_config_option responses, and
@@ -182,6 +183,7 @@ function createConfigObserver(expectedSessionId) {
   let latestConfigOptions;
   let hasConfig = false;
   let latestFromNotification = false;
+  let limits={};
   const early = new Map();
 
   function observeNotification(sessionId, update) {
@@ -190,11 +192,12 @@ function createConfigObserver(expectedSessionId) {
     const seq = ++seqCounter;
     if (!activeSessionId) {
       if ((!expectedSessionId || sessionId === expectedSessionId) && (early.has(sessionId) || early.size < 8)) {
-        early.set(sessionId, { seq, configOptions: update.configOptions });
+        early.set(sessionId, {seq,configOptions:update.configOptions,limits:mergeModelLimits(early.get(sessionId)?.limits,update)});
       }
       return false;
     }
     if (sessionId !== activeSessionId) return false;
+    limits=mergeModelLimits(limits,update);
     latestSeq = seq;
     latestConfigOptions = update.configOptions;
     hasConfig = true;
@@ -211,6 +214,7 @@ function createConfigObserver(expectedSessionId) {
     const effectiveResponseSeq = responseSeq || ++seqCounter;
     sessionResponseSeq = effectiveResponseSeq;
     const earlyEntry = early.get(sessionId);
+    if(earlyEntry) limits=mergeModelLimits(limits,earlyEntry.limits);
     early.clear();
     const hasResponseConfig = Array.isArray(responseConfigOptions);
     if (earlyEntry && (!hasResponseConfig || earlyEntry.seq > effectiveResponseSeq)) {
@@ -246,7 +250,7 @@ function createConfigObserver(expectedSessionId) {
 
   function applyToSession(session) {
     if (!hasConfig) return session;
-    const next = { ...session, configOptions: latestConfigOptions };
+    const next = { ...session, ...mergeModelLimits(session,limits),configOptions: latestConfigOptions };
     if (latestFromNotification && latestSeq > sessionResponseSeq && next.models) delete next.models;
     return next;
   }
@@ -281,7 +285,7 @@ async function waitForMetadata(promise, rpc) {
   } finally { clearTimeout(timer); }
 }
 
-async function existingContext({ binary, role, project, sessionId, signal, onUpdate }, compact) {
+async function existingContext({ binary, role, project, sessionId, signal, onUpdate, beforeCompact }, compact) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('请先选择已有的 Antigravity 会话。');
   const writable = role.access === 'write';
   const profile = await installProfile(writable);
@@ -327,6 +331,7 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
       if (observer.values.canCompact === false) onUpdate?.({ canCompact: false });
       throw new Error('这个 Antigravity 会话没有提供原生压缩命令。');
     }
+    beforeCompact?.();
     commandActive = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: '/compact' }] }, 120_000);
     commandActive = false;
@@ -373,7 +378,7 @@ async function listAntigravityModels({ binary, project, signal }) {
     if (!session.sessionId) throw new Error('Antigravity 未建立模型列表查询会话。');
     configObserver.acceptSessionResponse(session.sessionId, session.configOptions, sessionResponseSeq);
     session = configObserver.applyToSession(session);
-    return await catalogue(rpc, session);
+    return await catalogue(rpc, session,configObserver);
   } finally {
     if (canClose && session?.sessionId && !signal?.aborted) await rpc.request('session/close', { sessionId: session.sessionId }, 1500).catch(() => {});
     await rpc.close();
@@ -648,12 +653,14 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     if (!activeSession || (sessionId && activeSession !== sessionId)) throw new Error('Antigravity 未返回所请求的会话。');
     Object.assign(context, earlyContext.get(activeSession));
     earlyContext.clear();
+    const opened=session;
     configObserver.acceptSessionResponse(activeSession, session.configOptions, sessionResponseSeq);
     session = configObserver.applyToSession({ ...session, sessionId: activeSession });
     ({ model, effort } = stateOf(session));
     ({ model: confirmedModel, effort: confirmedEffort } = confirmedStateOf(session));
-    await setRoleMode(rpc, session, activeSession, writable);
-    session = configObserver.applyToSession(session);
+    const mode=await setRoleMode(rpc, session, activeSession, writable);
+    session = configObserver.applyToSession({...session,...mergeModelLimits(session,mode)});
+    const configured=session;
 
     const seqBeforeSelect = configObserver.latestSeq;
     session = await selectModel(rpc, session, role.model, role.effort, () => {
@@ -671,7 +678,13 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     }
     onUpdate({ sessionId: activeSession, model, effort, confirmedModel: confirmedModel || null,
       confirmedEffort: confirmedEffort || null, detail: 'Antigravity 已连接。', ...context });
-    beforePrompt?.({sessionId:activeSession,model,effort});
+    // An ACP option, its parent or a late matching-session notification may
+    // narrow the catalogue preview before the first token is ever submitted.
+    const latest=configObserver.latestSeq===seqBeforeSelect?session:configObserver.applyToSession(session);
+    const limits=mergeModelLimits(selectedLimits(opened,model,effort),selectedLimits(configured,model,effort),
+      selectedLimits(session,model,effort),selectedLimits(latest,model,effort));
+    beforePrompt?.({sessionId:activeSession,model,effort,...(limits.paid?{paid:true}:{}),
+      ...(Object.keys(limits).length?{limits}:{})});
     signal?.throwIfAborted();
     promptStarted = streaming = true;
     const requestText = schema ? `${prompt}\n\n请只返回符合以下 JSON Schema 的 JSON 对象。\n${JSON.stringify(schema)}` : prompt;

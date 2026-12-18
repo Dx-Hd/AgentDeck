@@ -5,11 +5,12 @@ const path=require('node:path');
 const {createHash}=require('node:crypto');
 const {execFile}=require('node:child_process');
 const {promisify}=require('node:util');
-const {within}=require('./workspace.cjs');
+const {within,readVersionedFile}=require('./workspace.cjs');
 
 const git=promisify(execFile);
 const cacheDirectories=new Set(['.git','node_modules','node-compile-cache']);
 const maxEntries=6000,maxBytes=128n*1024n*1024n;
+const batchSize=8;
 
 async function reviewFiles(root,signal) {
   const metadata=await fs.lstat(path.join(root,'.git')).catch(error=>{
@@ -46,36 +47,41 @@ function fileVersion(stat) {
 
 async function savedReviewWorkspaceKey(root,signal) {
   try {
+    signal?.throwIfAborted();
     if(path.relative(root,await fs.realpath(root))) return null;
     const files=(await reviewFiles(root,signal)).sort();
     if(files.length>maxEntries) return null;
     const digest=createHash('sha256'),checked=[];
     let remaining=maxBytes;
-    for(const file of files) {
+    async function inspect(file) {
       signal?.throwIfAborted();
       const absolute=path.resolve(root,file);
       if(!within(root,absolute) || file.endsWith('/') || path.relative(absolute,await fs.realpath(absolute))) return null;
       const stat=await fs.lstat(absolute,{bigint:true});
       if(!stat.isFile() || stat.size>remaining) return null;
-      const version=fileVersion(stat),handle=await fs.open(absolute,'r');
-      try {
-        if(fileVersion(await handle.stat({bigint:true}))!==version) return null;
-        const hash=createHash('sha256');
-        for await(const chunk of handle.createReadStream({autoClose:false,signal})) {
-          remaining-=BigInt(chunk.length);
-          if(remaining<0n) return null;
-          hash.update(chunk);
-        }
-        if(fileVersion(await handle.stat({bigint:true}))!==version) return null;
-        digest.update(JSON.stringify([file,version,hash.digest('hex')]));
+      remaining-=stat.size;
+      const {hash}=await readVersionedFile(absolute,stat,{signal});
+      return {absolute,file,version:fileVersion(stat),hash};
+    }
+    for(let start=0;start<files.length;start+=batchSize) {
+      // Drain every open handle before returning an error or cancellation.
+      // Hash in the original sorted order to keep saved receipts compatible.
+      const batch=await Promise.allSettled(files.slice(start,start+batchSize).map(inspect));
+      for(const result of batch) {
+        if(result.status==='rejected' || !result.value) return null;
+        const {absolute,file,version,hash}=result.value;
+        digest.update(JSON.stringify([file,version,hash]));
         checked.push([absolute,version]);
-      } finally {await handle.close();}
+      }
     }
     if(JSON.stringify((await reviewFiles(root,signal)).sort())!==JSON.stringify(files)) return null;
-    for(const [absolute,version] of checked) {
+    for(let start=0;start<checked.length;start+=batchSize) {
       signal?.throwIfAborted();
-      if(fileVersion(await fs.lstat(absolute,{bigint:true}))!==version) return null;
+      const batch=await Promise.allSettled(checked.slice(start,start+batchSize).map(async ([absolute,version])=>
+        fileVersion(await fs.lstat(absolute,{bigint:true}))===version));
+      if(batch.some(result=>result.status==='rejected' || !result.value)) return null;
     }
+    signal?.throwIfAborted();
     return digest.digest('hex');
   } catch {return null;}
 }

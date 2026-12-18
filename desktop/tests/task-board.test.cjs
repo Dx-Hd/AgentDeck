@@ -118,6 +118,43 @@ test('unresolved and stale previews need review, while only the latest valid ver
   for(const id of ['old-visual','accepted','empty','missing','done','abandoned']) assert.equal(byRun(rows,id),undefined);
 });
 
+test('named drafts remain actionable across rounds until adopted, without exposing draft contents',()=>{
+  const named=(id,state,extra={})=>run(id,'completed',{
+    finishedAt:180,steps:[{id:'dev',access:'write',state:'completed'}],
+    namedDraft:{state,get diff(){throw new Error('board must not read draft content');},...extra},
+  });
+  const drafts=thread('drafts',[
+    named('ready','ready'),named('conflict','conflict',{error:'原文件已变化'}),
+    named('adopted','adopted',{acceptedAt:420}),named('fallback','read-only'),
+    run('later','completed',{finishedAt:320}),
+  ]);
+  const active=getTaskBoard([drafts]);
+  assert.equal(active.length,2);
+  assert.equal(byRun(active,'ready').status,'adopt');
+  assert.equal(byRun(active,'ready').panel,'named-draft');
+  assert.equal(byRun(active,'conflict').status,'attention');
+  assert.equal(byRun(active,'conflict').panel,'named-draft');
+  assert.match(byRun(active,'conflict').detail,/冲突/);
+  const completed=getTaskBoard([drafts],{view:'completed'});
+  assert.deepEqual(completed.map(row=>row.runId),['adopted','later','fallback']);
+  assert.equal(completed[0].updatedAt,420);
+  assert.match(completed[0].detail,/已采纳/);
+});
+
+test('named draft adoption never masks a running or unresolved verification',()=>{
+  const record={id:'current',kind:'test',scriptId:'test',state:'running',startedAt:200};
+  const item=run('draft','completed',{namedDraft:{state:'ready'},verifications:[record]});
+  const draftThread=thread('shop',[item]);
+  for(const [state,status] of [['running','running'],['failed','review']]) {
+    record.state=state;
+    const [row]=getTaskBoard([draftThread]);
+    assert.equal(row.status,status);
+    assert.equal(row.panel,'verification');
+    assert.equal(row.recordId,record.id);
+    assert.deepEqual(getTaskBoard([draftThread],{view:'completed'}),[]);
+  }
+});
+
 test('current validation failures can be reopened and stale closed runs leave the review queue',()=>{
   const failed=run('bad-delivery','failed',{deliveryChecks:[{state:'failed',checkedAt:222}]});
   const branch=run('bad-branch','failed',{parallel:{state:'failed'},steps:[{id:'fix',state:'failed',failure:{kind:'delivery'}}]});

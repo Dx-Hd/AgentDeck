@@ -1,18 +1,26 @@
 'use strict';
 
-const {app,BrowserWindow}=require('electron');
+const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'右侧副屏';
+
+const {app,BrowserWindow,screen}=require('electron');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
+const {exerciseRunContext}=require('./fixtures/run-context-ui.cjs');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
+const relayPhase=app.commandLine.getSwitchValue('relay-source');
+const reopenRelay=['restore','offer-again','confirm-refusal'].includes(relayPhase);
+const database=path.join(profile,'workspace.sqlite');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-composer-order-[a-f\d]{32}$/.test(path.basename(root)) ||
-    path.basename(profile)!=='profile' || fs.existsSync(path.join(profile,'workspace.sqlite')) ||
-    [root,profile].some(dir=>fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink())) {
+    !['','offer','restore','offer-again','confirm-refusal'].includes(relayPhase) || path.basename(profile)!==(relayPhase?'relay-profile':'profile') ||
+    relayPhase && process.env.AGENTDECK_DATA_DIR!==profile || fs.existsSync(database)!==reopenRelay ||
+    [root,profile,database].some(file=>fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink())) {
   console.error('Composer 分工回归需要新的隔离测试目录。');app.exit(1);return;
 }
 
 const desktop=path.join(process.env.AGENTDECK_SMOKE_APP || path.join(__dirname,'../..'),'desktop');
-const project=path.join(fs.realpathSync(root),'project');
+const project=path.join(fs.realpathSync(root),relayPhase?'relay-source':'project');
 const delivery=path.join(project,'delivery.txt');
 const {Store}=require(path.join(desktop,'core/store.cjs'));
 const {EVIDENCE_BLOCK_START,EVIDENCE_BLOCK_END}=require(path.join(desktop,'core/evidence-block.cjs'));
@@ -20,32 +28,46 @@ const team={roleIds:['manager','developer','reviewer'],profiles:{
   developer:{provider:'codex',model:'project-developer'},
   reviewer:{provider:'antigravity',model:'project-reviewer'},
 },reviewFallback:{provider:'codex',model:'project-fallback'}};
-fs.mkdirSync(project);
-fs.mkdirSync(profile,{recursive:true});
-const seed=new Store(path.join(profile,'workspace.sqlite'));
-try {
-  seed.set('project',project);
-  seed.setRoleEnabled('reviewer',false);
-} finally {seed.close();}
+if(!relayPhase) fs.mkdirSync(project);
+if(!reopenRelay) {
+  fs.mkdirSync(profile,{recursive:true});
+  const seed=new Store(database);
+  try {
+    seed.set('project',project);
+    seed.setRoleEnabled('reviewer',false);
+  } finally {seed.close();}
+}
 
 let reviewConnected=true, useFallback=false;
 let preReviewMarker='', activeReviewRoleId='reviewer';
 const plans=[], calls=[], reviewPrompts=[];
+let contextProvider,paidCatalog=false;
 const providers=require(path.join(desktop,'core/providers.cjs'));
 const createProviders=providers.createProviders;
-providers.createProviders=(...args)=>({...createProviders(...args),
-  findBinary:id=>path.join(root,id+'.exe'),
+let offline,isolatedStore;
+function offlineProvider(store) {
+  isolatedStore=store;
+  offline=createProviders(store,{probeBuiltins:async()=>[]});
+  return offline;
+}
+providers.createProviders=store=>({...offlineProvider(store),
+  findBinary:id=>id==='ui-offline-cost'?offline.findBinary(id):path.join(root,id+'.exe'),
+  readCodexRateLimits:async()=>({status:'unknown'}),
   async probeTools() {
     return [
       {id:'codex',available:true,path:path.join(root,'codex.exe'),access:['read','write']},
       {id:'antigravity',available:reviewConnected,path:path.join(root,'antigravity.exe'),access:['read']},
+      ...await offline.probeTools(),
     ];
   },
   async listModels({provider}) {
+    if(provider==='ui-offline-cost') return offline.listModels({provider});
     const models=provider==='codex'?['project-developer','project-fallback','round-developer']:['project-reviewer'];
-    return {defaultModel:models[0],models:models.map(id=>({id}))};
+    return {defaultModel:models[0],models:models.map(id=>paidCatalog?{id,paid:true}:{id})};
   },
-  async runStep({role,schema,project:cwd,prompt}) {
+  async runStep(input) {
+    const {role,schema,project:cwd,prompt}=input;
+    if(contextProvider) return contextProvider(input);
     assert.equal(cwd,project);
     if(schema?.properties.tasks) {
       plans.push(prompt);
@@ -71,6 +93,7 @@ providers.createProviders=(...args)=>({...createProviders(...args),
     return {text:'已完成'};
   },
 });
+process.env.AGENTDECK_RELAY_TRIAL='1';
 require(path.join(desktop,'main.cjs'));
 
 async function wait(label,read) {
@@ -134,6 +157,17 @@ async function verify() {
   const assertFocus=()=>dom(()=>document.activeElement?.id).then(value=>assert.equal(value,'task-prompt'));
   const saveTeam=value=>dom((project,team)=>window.agentDeck.saveProjectTeam({project,team}),project,value);
   await wait('草稿载入',()=>read('prompt','tagName'));
+  const relayOptions={root:fs.realpathSync(root),script:__filename,wait,read,mouse,click,draft,setField,snapshot,dom,
+    useProvider:provider=>{contextProvider=provider;}};
+  const {exerciseRelay}=require('./fixtures/relay-ui.cjs');
+  if(relayPhase) {
+    await exerciseRelay(relayOptions,relayPhase);
+    return app.quit();
+  }
+  await draft('@开发工程师 你觉得当前项目还有哪些地方可以优化');
+  await expectScope('round-read-only','点名开发咨询时预览整轮只读');
+  await draft('@开发工程师 请按方案修改代码。');
+  await expectScope(undefined,'明确要求实施时清除只读咨询提示');
   await draft(task);
   await expectScope('round-read-only','当前项目无可用审查职位时整轮只读');
   await draft('@');
@@ -558,7 +592,7 @@ async function verify() {
   assert.ok(reviewPrompts.some(item=>item.prompt.includes(preReviewMarker)));
   console.log('PASS 窗口操作开发后审查快捷项与“只读提示”改文案衔接，先开发 write、后工作台测试并由审查员 read 核对。');
 
-  // 6. 右侧副屏验证：无点名目标文案含协作限制措辞（“不要委派”）不误触发单人项目经理 read，正常规划与开发派发
+  // 6. 指定屏幕验证：无点名目标文案含协作限制措辞（“不要委派”）不误触发单人项目经理 read，正常规划与开发派发
   preReviewMarker='';
   calls.splice(0);
   await click('new-thread');
@@ -579,11 +613,16 @@ async function verify() {
   const plannedReviewer=delegationCopyRun.steps.find(step=>step.roleId==='reviewer');
   assert.ok(plannedReviewer.preReviewVerificationId);
   assert.deepEqual(calls.map(call=>[call[0],call[1]]),[['developer','write'],['reviewer','read']]);
-  await wait('右侧副屏呈现开发与审查步骤',async()=>await dom(()=>{
+  if(process.env.AGENTDECK_UI_TEST_PRIMARY==='1') {
+    const display=screen.getDisplayMatching(win.getBounds());
+    assert.equal(display.id,Number(process.env.AGENTDECK_UI_TEST_DISPLAY_ID));
+    assertTestDisplay(display,screen.getPrimaryDisplay(),{fullRight:false});
+  }
+  await wait(displayLabel+'呈现开发与审查步骤',async()=>await dom(()=>{
     const text=document.body.innerText || '';
     return text.includes('开发工程师') && text.includes('审查员');
   }));
-  console.log('PASS 右侧副屏无点名含“不要委派”目标文案正常规划并派发开发(write)与审查(read)。');
+  console.log('PASS '+displayLabel+'无点名含“不要委派”目标文案正常规划并派发开发(write)与审查(read)。');
 
   // 7. 「快速开发后审查」快捷项：未配置审查前测试文案、真实按钮、状态显示与恢复普通入口、编辑移除授权清除、新路径无经理 plan、原路径仍有 plan、审查只读且收到测试回执
   const quickCombo='mention-quick-develop-review';
@@ -715,6 +754,23 @@ async function verify() {
   await wait('恢复职位后沿用入口恢复可用',async()=>await read('reuse-quick-develop-review','disabled')===false);
   console.log('PASS 沿用上轮分工入口、保留输入、角色改名、停用、文本权限及草稿点名限制回归通过。');
 
+  await saveTeam(team);
+  await exerciseRunContext({project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,draft,text,snapshot});
+  const {exerciseDeliveryCriteria}=require('./fixtures/delivery-criteria-ui.cjs');
+  await exerciseDeliveryCriteria({project,useProvider:provider=>{contextProvider=provider;},setPaid:value=>{paidCatalog=value;},wait,read,click,mouse,setField,draft,text,snapshot});
+  const {exerciseProjectExperience}=require('./fixtures/project-experience-ui.cjs');
+  await exerciseProjectExperience({project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,draft,text,snapshot,dom,win});
+  const {exerciseGoal}=require('./fixtures/goal-ui.cjs');
+  await exerciseGoal({desktop,project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,draft,text,snapshot,dom});
+  const {exerciseDevice}=require('./fixtures/device-ui.cjs');
+  await exerciseDevice({project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,draft,setField,snapshot,dom,win});
+  const {exerciseLongGoal}=require('./fixtures/goal-long-ui.cjs');
+  await exerciseLongGoal({project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,snapshot,dom});
+  const {exerciseMeteredGoal}=require('./fixtures/goal-metered-ui.cjs');
+  await exerciseMeteredGoal({project,offline,isolatedStore,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,snapshot,dom});
+  const {exerciseGoalPages}=require('./fixtures/goal-pages-ui.cjs');
+  await exerciseGoalPages({project,isolatedStore,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,snapshot,dom});
+  await exerciseRelay(relayOptions);
   app.quit();
 }
 

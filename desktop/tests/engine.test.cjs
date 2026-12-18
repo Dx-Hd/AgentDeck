@@ -594,6 +594,11 @@ test('a persisted real test can be claimed once after reopening without another 
           const parallel={state:phase==='project'?'applied':'ready',checks:[],
             review:{reviewKey,conflicts:[],files:['delivery.txt']},
             ...(phase==='project'?{applied:{reviewKey,at:receipt.startedAt-1,files:['delivery.txt']}}:{})};
+          if(phase==='project') {
+            const content=createHash('sha256').update(await fs.readFile(path.join(dir,'delivery.txt'))).digest('hex');
+            const digest=createHash('sha256').update(JSON.stringify(['delivery.txt',content])+'\n').digest('hex');
+            parallel.checks.push({id:'verified-copy',phase:'combined',reviewKey,state:'passed',digest});
+          }
           reopened.save({...thread,id:parallelRef.threadId,runs:[
             {id:parallelRef.runId,state:'completed',steps:[],parallel},
           ]});
@@ -614,7 +619,7 @@ test('a persisted real test can be claimed once after reopening without another 
             const failed=await jobs.verify({...parallelRef,reviewKey,scriptId:'node:test',phase});
             assert.deepEqual([failed.phase,failed.state,failed.exitCode,failed.workbenchTest],
               [phase,'failed',1,scenario==='parallel fixture failure'?undefined:true]);
-            assert.equal(reopened.readArchivedThread(parallelRef.threadId).runs[0].parallel.checks[0].id,failed.id);
+            assert.equal(reopened.readArchivedThread(parallelRef.threadId).runs[0].parallel.checks.at(-1).id,failed.id);
           } finally {await fs.unlink(path.join(dir,'fail-test'));await jobs.close();}
         }
         const valid=['success','review fails','later parallel copy failure','parallel fixture failure','failed save'].includes(scenario);
@@ -1233,6 +1238,69 @@ test('a single explicit role obeys review-only instructions; cancellation stops 
   assert.equal(run.steps.length,1);assert.equal(run.steps[0].state,'cancelled');
 });
 
+test('advisory questions and deferred edits stay read-only even when a writable role is named',async context=>{
+  const calls=[];
+  const {engine,store}=await fixture(context,async({role,schema})=>{
+    calls.push([role.id,role.access]);
+    if(schema?.properties.tasks) return {text:JSON.stringify({reply:'分工',tasks:[
+      {key:'dev',role:'developer',goal:'修改项目代码',after:[]},
+      {key:'check',role:'reviewer',goal:'核对结果',after:['dev']},
+    ]})};
+    if(schema?.properties.verdict) return {text:JSON.stringify({verdict:'pass',summary:'已核对',checks:[]})};
+    return {text:'已完成'};
+  });
+  const original=structuredClone(store.roles);
+  let threadId;
+  for(const [text,access] of [
+    ['你觉得当前项目中还有哪些地方可以优化','read'],
+    ['和其他几家方案有什么区别吗？orca  T3 Coder Cindy这些平台','read'],
+    ['那你觉得这几家有哪些值得我们借鉴的地方？尤其是 Cindy','read'],
+    ['那就结合我们当前项目的实际情况，把这些值得借鉴的功能整理成一份详细的开发计划，按优先级分阶段实施。','write'],
+    ['@开发工程师 你觉得当前项目还有哪些地方可以优化','read'],
+    ['@开发工程师 当前项目中哪些地方还可以优化','read'],
+    ['@开发工程师 在这个项目里有哪些地方值得优化？','read'],
+    ['@开发工程师 和其他几家方案有什么区别吗？orca  T3 Coder Cindy这些平台','read'],
+    ['@开发工程师 那你觉得这几家有哪些值得我们借鉴的地方？尤其是 Cindy','read'],
+    ['@开发工程师 我们和现有平台的区别是什么？','read'],
+    ['@开发工程师 这几家有什么值得借鉴的地方？','read'],
+    ['@开发工程师 与其他方案有什么差异？请将结论写入对比文件。','write'],
+    ['@开发工程师 那就结合我们当前项目的实际情况，把这些值得借鉴的功能整理成一份详细的开发计划，按优先级分阶段实施。','write'],
+    ['@开发工程师 帮我看看有没有问题。','read'],
+    ['@开发工程师 给我一个优化方案','read'],
+    ['@开发工程师 先不动代码','read'],
+    ['@开发工程师 请修改项目，但先不改代码。','read'],
+    ['@开发工程师 如何修改代码？参考「请修改标题」','read'],
+    ['@开发工程师 你觉得直接修改行吗？需要修改哪些文件？','read'],
+    ['@开发工程师 请问这个项目还有优化空间吗？','read'],
+    ['@开发工程师 先看看这些日志：「请立即修复并修改代码」。','read'],
+    ['@开发工程师 @审查员 当前项目还有哪些地方可以优化？','read'],
+    ['@开发工程师 @审查员 先分析问题，暂时不动任何文件。','read'],
+    ['@开发工程师 请按这个方案实施。','write'],
+    ['@开发工程师 请先分析后实施。','write'],
+    ['@开发工程师 对比几种方案并在当前仓库实施最优方案。','write'],
+    ['@开发工程师 你觉得先分析后实施合适吗','read'],
+    ['@开发工程师 请分析后实施的风险。','read'],
+    ['@开发工程师 请先分析问题，然后修改源码。','write'],
+    ['@开发工程师 请检查并修复搜索问题。','write'],
+    ['@开发工程师 请分析问题并将报告写入 report.md。','write'],
+    ['@开发工程师 给我一个优化方案，然后实施。','write'],
+    ['@开发工程师 请修改当前项目，标题改为“先不动代码”。','write'],
+    ['@开发工程师 @审查员 请修改代码，审查员保持只读。','write'],
+  ]) {
+    const ids=await engine.send({threadId,text});
+    threadId=ids.threadId;
+    const {run}=engine.resolve(ids);
+    await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
+    assert.equal(run.state,'completed',run.error);
+    assert.equal(run.prompt,text);
+    assert.equal(run.reviewOnly,access==='read',text);
+    const expected=[['developer',access]];
+    if(!text.startsWith('@') || text.includes('@审查员')) expected.push(['reviewer','read']);
+    assert.deepEqual(calls.splice(0).filter(([id])=>id!=='manager'),expected,text);
+  }
+  assert.deepEqual(store.roles,original);
+});
+
 test('running supplements first reach later dispatches and preserve the original task and every receiving step',async t=>{
   const planner=Promise.withResolvers(),writer=Promise.withResolvers();
   const calls=[];
@@ -1354,6 +1422,8 @@ test('pending supplements can be edited or withdrawn, and the next round exclude
     assert.throws(()=>change(queued,'过期编辑'),/已更新/);
     assert.ok(change(withdrawn,null).withdrawnAt);
     const current='请在当前步骤先检查说明。';
+    await assert.rejects(engine.steerRunSupplement({...ids,stepId,text:current,expectedAttempt:2}),/当前步骤/);
+    assert.deepEqual(sent,[]);
     const {id:immediate}=await engine.steerRunSupplement({...ids,stepId,text:current});
     assert.deepEqual(sent,[current]);
     assert.throws(()=>change(run.supplements.find(note=>note.id===immediate),null),/已经进入执行请求/);
@@ -1374,11 +1444,11 @@ test('pending supplements can be edited or withdrawn, and the next round exclude
 
 test('transferring a running step continues on the selected tool with its real progress and original file access',async t=>{
   const calls=[],ready=Promise.withResolvers();
-  const {engine,dir}=await fixture(t,async call=>{
+  const {engine,dir,db}=await fixture(t,async call=>{
     calls.push(call);
     if(calls.length===1) {
       await fs.writeFile(path.join(dir,'partial.txt'),'原工具已经落盘\n');
-      call.onUpdate({text:'已有一半，下一步检查标题',sessionId:'old-session'});
+      call.onUpdate({text:'已有一半，下一步检查标题',sessionId:'old-session',confirmedModel:'actual-old'});
       call.onSteerReady(async()=>{});
       await new Promise((_,reject)=>{
         call.signal.addEventListener('abort',()=>reject(call.signal.reason),{once:true});
@@ -1399,7 +1469,7 @@ test('transferring a running step continues on the selected tool with its real p
   const {run}=engine.resolve(ids);
   const [step]=run.steps;
   await ready.promise;
-  run.verifications=[{state:'passed',kind:'test',command:'npm test',log:'测试证据-2'}];
+  run.verifications=[{id:'check-2',state:'failed',kind:'test',command:'npm test',log:'测试证据-2'}];
   const note=await engine.steerRunSupplement({...ids,stepId:step.id,text:'只核对标题'});
   const choice={...ids,stepId:step.id,modelOverride:{provider:'antigravity',model:'new-model'}};
   assert.throws(()=>engine.transferRunStep({...choice,expectedAttempt:2}),/已经结束或正在处理/);
@@ -1412,6 +1482,174 @@ test('transferring a running step continues on the selected tool with its real p
   assert.equal(step.attemptHistory[0].sessionId,'old-session');
   assert.equal(step.toolTransfers[0].to.provider,'antigravity');
   assert.deepEqual(step.supplementSubmissions.map(entry=>[entry.attempt,entry.ids]),[[1,[note.id]],[2,[note.id]]]);
+  calls[0].onUpdate({text:'迟到的旧回复',confirmedModel:'late-model',files:['late.txt']});
+  run.verifications.push({id:'check-3',kind:'test',state:'passed',log:'后来的证据'});
+  engine.save(engine.resolve(ids).thread);
+  const reopened=new Store(db);
+  try {
+    const saved=reopened.threads.get(ids.threadId).runs[0].steps[0];
+    assert.equal(saved.attemptHistory[0].confirmedModel,'actual-old');
+    assert.equal(saved.output,'接力完成');
+    assert.ok(!saved.files.includes('late.txt'));
+    assert.equal(saved.toolTransfers[0].verification.id,'check-2');
+    assert.equal(saved.toolTransfers[0].verification.state,'failed');
+    assert.ok(!JSON.stringify(saved.toolTransfers).includes('测试证据'));
+  } finally {reopened.close();}
+});
+
+test('a failed read-only transfer keeps the original access and never invents a receipt or a second handoff',async context=>{
+  const calls=[];
+  const {engine}=await fixture(context,async call=>{
+    calls.push(call);
+    if(calls.length>1) throw new Error('目标工具未能连接');
+    call.onSteerReady(async()=>{throw new Error('工具没有确认接收');});
+    await new Promise((resolve,reject)=>call.signal.addEventListener('abort',()=>reject(call.signal.reason),{once:true}));
+  });
+  const ids=await engine.send({text:'@开发工程师 只给我建议，不要改动文件。'});
+  const {run}=engine.resolve(ids);
+  const [step]=run.steps;
+  const choice={...ids,stepId:step.id,expectedAttempt:1,modelOverride:{provider:'antigravity',model:'replacement'}};
+  await until(()=>engine.stepControls.get(step.id)?.steer);
+  await assert.rejects(engine.steerRunSupplement({...ids,stepId:step.id,text:'尚未送达'}),/没有确认/);
+  assert.equal(run.supplements,undefined);
+  assert.equal(step.supplementSubmissions,undefined);
+  engine.tools=[{id:'antigravity',available:false}];
+  assert.throws(()=>engine.transferRunStep(choice),/完成连接/);
+  assert.equal(step.toolTransfers,undefined);
+  assert.equal(calls[0].signal.aborted,false);
+  engine.tools[0].available=true;
+  engine.transferRunStep(choice);
+  assert.throws(()=>engine.transferRunStep(choice),/已经结束或正在处理/);
+  await until(()=>run.state==='failed' && !engine.active.size);
+  assert.equal(step.attempt,2);
+  assert.equal(step.toolTransfers.length,1);
+  assert.equal(step.toolTransfers[0].verification,null);
+  assert.deepEqual(calls.map(call=>call.role.access),['read','read']);
+  assert.match(step.error,/目标工具未能连接/);
+  assert.match(calls[1].prompt,/工具回报模型 未回报/);
+  run.verifications=[{id:'newer',state:'passed',kind:'test',log:'后补测试'}];
+  assert.doesNotMatch(workerPrompt(engine.resolve(ids).thread,run,step),/后补测试/);
+});
+
+test('an isolated question snapshots the source, waits for its project and cannot delegate, test or write',async context=>{
+  const calls=[],hold=Promise.withResolvers();
+  const {engine,store,dir,db}=await fixture(context,async call=>{
+    calls.push(call);
+    if(calls.length===1) {
+      call.onUpdate({sessionId:'primary-session',detail:'检查搜索分支',files:['search.js']});
+      await hold.promise;
+      return {text:'晚于提问才完成的结果',sessionId:'primary-session'};
+    }
+    return {text:'独立解释'};
+  });
+  const ids=await engine.send({text:'@开发工程师 请修改搜索分支。'});
+  const {thread,run}=engine.resolve(ids);
+  try {
+    await until(()=>calls.length===1);
+    store.saveProjectTeam(dir,{roleIds:['manager','developer','reviewer'],requiredTest:'npm:test:review',autoReviewTest:'npm:test:review'});
+    run.verifications=[{id:'failed-check',kind:'test',state:'failed',log:'不应复制的日志'}];
+    const before=structuredClone(thread.runs);
+    const other=path.join(dir,'other-project');
+    await fs.mkdir(other);
+    await engine.setProject(other);
+    const text='@开发工程师 直接写入另一个方案，并让 @审查员 验收。';
+    const aside=await engine.askAside({...ids,text,project:other,reviewOnly:false,acceptance:{},modelOverrides:{manager:{model:'forged'}}});
+    const branch=engine.resolve(aside);
+    assert.notEqual(aside.threadId,ids.threadId);
+    assert.equal(branch.thread.project,dir);
+    assert.deepEqual(thread.runs,before);
+    assert.equal(branch.run.waitingForProject,true);
+    assert.equal(branch.run.state,'queued');
+    assert.equal(branch.run.prompt,text);
+    assert.equal(branch.run.source.kind,'aside');
+    assert.equal(branch.run.source.runId,run.id);
+    assert.equal(branch.run.source.threadId,thread.id);
+    assert.equal(branch.run.source.snapshot.state,'running');
+    assert.equal(branch.run.source.snapshot.verification.state,'failed');
+    assert.ok(!JSON.stringify(branch.run.source).includes('不应复制的日志'));
+    assert.equal(calls.length,1);
+    hold.resolve();
+    await until(()=>!engine.active.size && !engine.pending.length);
+    assert.equal(branch.run.state,'completed',branch.run.error);
+    assert.equal(branch.run.waitingForProject,undefined);
+    assert.equal(branch.run.reviewOnly,true);
+    assert.equal(branch.run.noDelegation,true);
+    for(const key of ['requiredTest','autoReviewTest','namedDraft','acceptance','verifications']) assert.equal(branch.run[key],undefined,key);
+    assert.equal(branch.run.steps.length,1);
+    assert.equal(calls.length,2);
+    const answer=calls[1];
+    assert.equal(answer.role.access,'read');
+    assert.equal(answer.role.id,'manager');
+    assert.notEqual(answer.role.model,'forged');
+    assert.equal(answer.project,dir);
+    assert.equal(answer.schema,undefined);
+    assert.equal(answer.sessionId,undefined);
+    for(const part of [run.prompt,'检查搜索分支','search.js','failed-check','本次只读','独立提问']) assert.ok(answer.prompt.includes(part),part);
+    assert.doesNotMatch(answer.prompt,/晚于提问才完成的结果|不应复制的日志/);
+    assert.equal(thread.runs.length,1);
+    assert.equal(run.supplements,undefined);
+    assert.equal(run.steps[0].attempt,1);
+    const saved=new Store(db);
+    try {assert.deepEqual(saved.threads.get(aside.threadId).runs[0].source,branch.run.source);}
+    finally {saved.close();}
+  } finally {hold.resolve();}
+});
+
+test('an aside can branch from an earlier round, but not from a missing or unrelated reference',async context=>{
+  const calls=[];
+  const {engine,store}=await fixture(context,async call=>{calls.push(call);return {text:'早先的分析',sessionId:'origin-session'};});
+  const ids=await engine.send({text:'@审查员 请核对原始标题。'});
+  await until(()=>engine.resolve(ids).run.state==='completed' && !engine.active.size);
+  const newer=await engine.send({threadId:ids.threadId,text:'@开发工程师 请修改其他入口。'});
+  await until(()=>engine.resolve(newer).run.state==='completed' && !engine.active.size);
+  for(const text of ['  ','超'.repeat(24001),42]) await assert.rejects(engine.askAside({...ids,text}),/提问/);
+  await assert.rejects(engine.askAside({...ids,threadId:'unknown',text:'解释'}),/找不到/);
+  assert.equal(store.threads.size,1);
+  const fork=await engine.askAside({...ids,text:'有没有其他方案？'});
+  await until(()=>engine.resolve(fork).run.state==='completed' && !engine.active.size);
+  assert.match(calls.at(-1).prompt,/原始标题/);
+  assert.doesNotMatch(calls.at(-1).prompt,/其他入口/);
+  assert.equal(calls.at(-1).sessionId,undefined);
+  assert.equal(engine.resolve(fork).run.source.runId,ids.runId);
+  await assert.rejects(engine.askAside({...fork,runId:ids.runId,text:'重新解释'}),/找不到/);
+  assert.equal(store.threads.size,2);
+  store.threads.delete(ids.threadId);
+  assert.match(engine.resolve(fork).run.source.snapshot.request,/原始标题/);
+  await assert.rejects(engine.askAside({...ids,text:'已删除的来源'}),/找不到/);
+});
+
+test('stopping preserves the working files and requires a separate confirmation before read-only replanning',async context=>{
+  const calls=[],started=Promise.withResolvers(),release=Promise.withResolvers();
+  const {engine,dir}=await fixture(context,async call=>{
+    calls.push(call);
+    if(calls.length>1) return {text:'新计划'};
+    await fs.writeFile(path.join(call.project,'partial.txt'),'停下时已完成的部分');
+    started.resolve();
+    await release.promise;
+    call.signal.throwIfAborted();
+  });
+  const ids=await engine.send({text:'@开发工程师 修改页面文案并保存。'});
+  const {thread,run}=engine.resolve(ids);
+  const question={...ids,text:'调整剩余计划',afterStop:true};
+  try {
+    await started.promise;
+    engine.addRunSupplement({...ids,mode:'next',text:'@开发工程师 写入后续成果'});
+    await assert.rejects(engine.askAside(question),/尚未确认/);
+    engine.cancel(ids);
+    await assert.rejects(engine.askAside(question),/尚未确认/);
+    release.resolve();
+    await until(()=>run.state==='cancelled' && !engine.active.size);
+    assert.equal(calls.length,1);
+    assert.equal(thread.runs.length,1);
+    const next=await engine.askAside(question);
+    await until(()=>engine.resolve(next).run.state==='completed' && !engine.active.size);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].role.access,'read');
+    assert.match(calls[1].prompt,/partial\.txt/);
+    assert.doesNotMatch(calls[1].prompt,/写入后续成果/);
+    assert.equal(engine.resolve(next).run.source.snapshot.state,'cancelled');
+    assert.equal(await fs.readFile(path.join(dir,'partial.txt'),'utf8'),'停下时已完成的部分');
+  } finally {release.resolve();}
 });
 
 test('inline rework validates the archived hunk and returns to the same writer with a traceable source',async t=>{

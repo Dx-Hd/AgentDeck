@@ -6,7 +6,9 @@ const path=require('node:path');
 const {checkedBrowser,checkedBrowserSteps}=require('./local-browser.cjs');
 const {ProjectPreview}=require('./preview.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
+const {isChecklist,verificationTarget,verificationBinding,verificationSeal,matches}=require('./delivery-criteria.cjs');
 const {isRequiredTestId,projectTeamKey}=require('./project-team.cjs');
+const {projectThreads}=require('./project-threads.cjs');
 const {isReviewRole}=require('./permission-policy.cjs');
 const {isTestProcessResult}=require('./project-commands.cjs');
 const {isReviewCombination,isPreReviewCombination,validSuiteProgress,validSuiteBreakdown,reviewInterruptionReason}=require('./verification-results.cjs');
@@ -129,9 +131,7 @@ function newerTestFailure(run,record) {
 }
 
 function savedReviewFreshnessError(engine,thread,run,record) {
-  const project=projectTeamKey(thread.project);
-  for(const other of engine.store.threads.values()) {
-    if(projectTeamKey(other.project)!==project) continue;
+  for(const other of projectThreads(engine.store,thread.project)) {
     if(latestProjectWrite(other)>record.startedAt || other.runs.some(item=>item!==run &&
         item.state==='queued' && !item.parallel && !item.proposalId && item.steps.some(step=>step.access==='write')))
       return '项目已有后续写入或排队的写入步骤。';
@@ -230,7 +230,7 @@ function requiredTestError(run) {
 function settleRequiredTest(run) {
   const receipt=run.deliveryChecks?.at(-1);
   const deliveryError=acceptanceFor(run) && receipt?.state!=='passed'
-    ? receipt?'交付验收未通过。'+(receipt.detail || ''):'交付验收仍待核对。'
+    ? receipt?(receipt.state==='unverified'?'交付验收未验证。':'交付验收未通过。')+(receipt.detail || ''):'交付验收仍待核对。'
     : '';
   run.error=deliveryError || requiredTestError(run);
   run.state=run.error?'failed':'completed';
@@ -260,7 +260,7 @@ class ProjectVerification {
     this.closing=false;
   }
   recover() {
-    for(const thread of this.engine.store.threads.values()) {
+    for(const thread of this.engine.store.threads.loaded?.() || this.engine.store.threads.values()) {
       let changed=false;
       for(const run of thread.runs) {
         for(const record of run.verifications || []) {
@@ -439,8 +439,33 @@ class ProjectVerification {
       if(record.draftVersion) invalidateNamedBrowserReview(run,browserReviewUpdate(record),correction);
     });
   }
+  verifyCriteria(input) {
+    const {thread,run}=this.engine.resolve(input);
+    const item=run.acceptance?.items?.find(entry=>entry.id===input.itemId);
+    if(!item || !isChecklist(run.acceptance)) throw new Error('请选择本轮的验收项。');
+    const target=verificationTarget(item);
+    return this.engine.withCriteriaLock(thread,run,input.expectedCheckAt,async check=>{
+      if(check.workspace && check.workspace!==await savedReviewWorkspaceKey(thread.project))
+        throw new Error('原项目已变化，请先重新核验清单。');
+      if(item.kind==='test') await this.validateRequiredTest(thread.project,item.scriptId,'清单测试');
+      return this.runCriteriaCheck(thread,run,target);
+    });
+  }
+  async runCriteriaCheck(thread,run,target) {
+    if(target.kind==='test' && target.scriptId===run.requiredTest) target.required=true;
+    run.deliveryCheckPending=true;
+    try {
+      const record=await this.begin(thread,run,target);
+      await this.engine.recordDelivery(thread,run);
+      return record;
+    } finally {
+      run.deliveryCheckPending=false;
+      this.engine.save(thread);
+    }
+  }
   run(input) {
     const {thread,run}=this.engine.resolve(input);
+    if(run.goal) throw new Error('持续目标只能在其隔离草稿中按原验收要求验证。');
     if(input.correctBrowserId!==undefined || input.browserRerunId!==undefined) return this.runLinkedBrowser(input,{thread,run});
     if(run.namedDraft) {
       if(input.reviewContinuation || !run.namedDraft.directory || ['queued','running'].includes(run.state) ||
@@ -464,6 +489,11 @@ class ProjectVerification {
     else if(kind==='test' && isRequiredTestId(input.scriptId)) spec={scriptId:input.scriptId};
     else throw new Error('请选择项目已有的测试或浏览器操作。');
     const selected=input.reviewContinuation;
+    if(selected===undefined && isChecklist(run.acceptance) && run.acceptance.items.some(item=>matches(item,{kind,...spec})) &&
+        run.steps.every(step=>step.state==='completed')) {
+      return this.engine.withCriteriaLock(thread,run,run.deliveryChecks?.at(-1)?.checkedAt,
+        ()=>this.runCriteriaCheck(thread,run,{kind,...spec}));
+    }
     if(selected===undefined) return this.begin(thread,run,{kind,...spec});
     const {stepId,expectedAttempt}=selected || {};
     if(typeof stepId!=='string' || !stepId || !Number.isSafeInteger(expectedAttempt) || expectedAttempt<1)
@@ -514,10 +544,9 @@ class ProjectVerification {
     },inFlight);
   }
   latestWrite(thread) {
-    const project=projectTeamKey(thread.project);
     let at=latestProjectWrite(thread);
-    for(const other of this.engine.store.threads.values()) {
-      if(other!==thread && projectTeamKey(other.project)===project) at=Math.max(at,latestProjectWrite(other));
+    for(const other of projectThreads(this.engine.store,thread.project)) {
+      if(other!==thread) at=Math.max(at,latestProjectWrite(other));
     }
     return at;
   }
@@ -680,6 +709,8 @@ class ProjectVerification {
       throw new Error('找不到本轮的必跑测试记录。');
     }
     if(this.closing || this.engine.closing || this.engine.busyProjects.has(thread.project.toLowerCase())) throw new Error('项目正在执行，请稍后复测。');
+    if(isChecklist(run.acceptance)) return this.engine.withCriteriaLock(thread,run,run.deliveryChecks?.at(-1)?.checkedAt,
+      ()=>this.runCriteriaCheck(thread,run,{kind:'test',scriptId:run.requiredTest}));
     this.engine.setProjectBusy(thread,true);
     try {
       const manualRecheck=run.state!=='completed' && run.source?.kind==='automation' &&
@@ -694,6 +725,7 @@ class ProjectVerification {
   begin(thread,run,{browserLink,...spec},signal,onComplete,inFlight) {
     if(this.closing) throw new Error('工作台正在关闭。');
     this.engine.store?.assertProjectAvailable?.(thread.project);
+    this.engine.assertAutomationEvidence?.(thread,run);
     if(!inFlight && [...this.active.values()].some(job=>job.runId===run.id)) throw new Error('这轮任务正在验证。');
     const record={id:randomUUID(),state:'running',startedAt:Date.now(),...spec};
     const step=!spec.reReview && spec.reviewContinuation && run.steps.find(item=>item.id===spec.reviewContinuation.stepId);
@@ -722,6 +754,12 @@ class ProjectVerification {
     const checkFiles=binding?.step.role?.provider==='antigravity' &&
       this.engine.store.projectTeam(thread.project)?.antigravityQuotaFallback;
     const checkPreReviewFiles=Boolean(record.preReview && !record.namedDraft && record.kind==='test' && isRequiredTestId(record.scriptId));
+    const reviewScope=()=>JSON.stringify([thread.id,thread.project,run.id,record.id,record.kind,record.scriptId,
+      record.preReview?.writeVersion,record.preReview?.lastWriteAt,reviewWriteVersion(run)]);
+    const initialScope=checkPreReviewFiles?reviewScope():null;
+    const criteriaCheck=isChecklist(run.acceptance) && run.acceptance.items.some(item=>matches(item,record));
+    let initialBinding;
+    const initialTime=record.startedAt;
     let workspaceBefore, namedProtection, testProtection, draftPreview;
     const isLive=()=>!this.closing && !this.engine.closing && !signal.aborted &&
       record.state==='running' && this.active.has(record.id);
@@ -769,9 +807,13 @@ class ProjectVerification {
       if(signal.aborted) noteInterruption();
       else signal.addEventListener('abort',noteInterruption,{once:true});
     }
+    const assertProject=()=>this.engine.assertAutomationEvidence?.(thread,run);
     try {
       if(inFlight?.length) await Promise.all(inFlight.map(job=>awaitExisting(job.job,signal)));
-      if(checkFiles || checkPreReviewFiles) workspaceBefore=await savedReviewWorkspaceKey(thread.project,signal);
+      assertProject();
+      if(checkFiles || checkPreReviewFiles || criteriaCheck) workspaceBefore=await savedReviewWorkspaceKey(thread.project,signal);
+      if(criteriaCheck) initialBinding=verificationBinding(thread,run,record,workspaceBefore);
+      assertProject();
       if(!record.namedDraft || record.kind!=='browser') signal.throwIfAborted();
       let result, verifyTestInputs;
       if(record.namedDraft) {
@@ -805,8 +847,9 @@ class ProjectVerification {
         } else result=await this.commands.runNamedTest(copy.cwd,record.scriptId,copy.tests,{signal:effective,onLog});
         verifyTestInputs=copy.verify;
       } else result=record.kind==='test'
-        ?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog,onReviewStage})
+        ?await this.commands.runTest(thread.project,record.scriptId,{signal,onLog,onReviewStage,assertProject})
         :await this.browser.run(record,signal);
+      assertProject();
       const {image,url,stderrExcerpt,timedOut,workbenchTest:_test,savedReviewProof:_proof,reviewContinuation:_continuation,reReview:_reReview,...outcome}=result;
       if(url) record.finalUrl=url;
       if(image?.length) {
@@ -838,19 +881,32 @@ class ProjectVerification {
     const interruptionReason=reviewInterruptionReason(record);
     if(interruptionReason) record.error=interruptionReason;
     record.finishedAt=record.finishedAt || Date.now();
-    if(!signal.aborted && checkPreReviewFiles && record.workbenchTest && record.state==='passed' && record.exitCode===0) {
-      const workspaceAfter=workspaceBefore?await savedReviewWorkspaceKey(thread.project,signal):null;
-      if(!signal.aborted && workspaceBefore && workspaceAfter && workspaceBefore===workspaceAfter) {
-        record.preReview.workspace=workspaceBefore;
-        record.preReview.fileScope=savedReviewFileScope;
-      }
+    const criteriaCurrent=()=>criteriaCheck && initialBinding && !signal.aborted && isChecklist(run.acceptance) &&
+      record.startedAt>=initialTime &&
+      initialBinding===verificationBinding(thread,run,{...record,startedAt:initialTime},workspaceBefore);
+    const passed=()=>!signal.aborted && record.workbenchTest && record.state==='passed' && record.exitCode===0;
+    const reviewCurrent=()=>binding && passed() && record.startedAt>=binding.step.finishedAt &&
+      record.finishedAt>binding.step.finishedAt && binding.key===reviewProofKey(thread,binding.run,binding.step,record);
+    // All three consumers refer to one completed process and one point in
+    // time. Re-check each binding after I/O, then attach synchronously.
+    const preReviewCurrent=()=>checkPreReviewFiles && passed() && record.preReview && initialScope===reviewScope();
+    const bindCriteria=criteriaCurrent(),bindPreReview=preReviewCurrent(),bindReview=reviewCurrent();
+    const workspaceAfter=workspaceBefore && (bindCriteria || bindPreReview || bindReview)
+      ?await savedReviewWorkspaceKey(thread.project,signal):null;
+    if(record.state==='passed') {
+      try {assertProject();}
+      catch(error) {Object.assign(record,{state:'failed',error:error.message});}
     }
-    if(!signal.aborted && binding && record.workbenchTest && record.state==='passed' && record.exitCode===0 &&
-        record.startedAt>=binding.step.finishedAt && record.finishedAt>binding.step.finishedAt &&
-        binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
-      const workspace=workspaceBefore && workspaceBefore===await savedReviewWorkspaceKey(thread.project,signal)
-        ?workspaceBefore:null;
-      if(!signal.aborted && binding.key===reviewProofKey(thread,binding.run,binding.step,record)) {
+    const workspace=workspaceBefore && workspaceBefore===workspaceAfter?workspaceBefore:null;
+    if(bindCriteria && workspace && criteriaCurrent()) {
+      record.criteriaBinding=verificationSeal(verificationBinding(thread,run,record,workspaceBefore),record);
+    }
+    if(bindPreReview && workspace && preReviewCurrent()) {
+      record.preReview.workspace=workspace;
+      record.preReview.fileScope=savedReviewFileScope;
+    }
+    if(bindReview) {
+      if(reviewCurrent()) {
         record.savedReviewProof={key:passedTestKey(binding.key,record,workspace),
           ...(checkFiles?{fileScope:savedReviewFileScope}:{}),...(workspace?{workspace}:{})};
       }

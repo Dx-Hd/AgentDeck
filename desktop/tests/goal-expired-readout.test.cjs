@@ -1,0 +1,172 @@
+'use strict';
+
+const assert=require('node:assert/strict');
+const test=require('node:test');
+const {workspace,acceptance,file,manual}=require('./fixtures/long-goal.cjs');
+const {goalReport,goalMarkdown}=require('../core/workflow-goal.cjs');
+const {ActivityIndex}=require('../core/team-activity.cjs');
+const {getTaskBoard}=require('../core/task-board.cjs');
+const {assertCanAppend}=require('../core/goal-execution.cjs');
+
+function checkExpired(f,initial) {
+  const report=f.report();
+  assert.equal(report.state,'paused');
+  assert.equal(report.canResume,false);
+  assert.equal(report.canConfirm,false);
+  assert.equal(report.canAdopt,false);
+  assert.match(report.phase,/已截止/);
+  assert.match(report.todo[0],/已截止/);
+  assert.match(report.next,/取消/);
+  assert.match(report.next,/新建/);
+  assert.doesNotMatch(report.next,/后继续验证|补齐缺失证据/);
+  assert.deepEqual(report.items,initial.items);
+  assert.deepEqual(report.rounds,initial.rounds);
+  assert.equal(report.reason,initial.reason);
+  assert.equal(report.version,initial.version);
+  assert.equal(report.elapsedMs,initial.elapsedMs);
+  const pending=f.engine.goalOverview({project:f.project,state:'pending'});
+  assert.deepEqual(pending.rows,[report]);
+  const markdown=goalMarkdown(f.thread(),f.run());
+  assert.ok(markdown.includes(report.todo[0]) && markdown.includes(report.next));
+  assert.ok(markdown.includes(manual.text));
+  assert.doesNotMatch(markdown,/下一步 · 补齐缺失证据后继续验证/);
+}
+
+test('the paused report expires at its effective limit and reopens with the original proof',async t=>{
+  const f=await workspace(t);
+  await f.start({durationMinutes:1,acceptance:acceptance(file,manual)});
+  await f.settle();
+  const initial=f.report(),stored=()=>f.store.readArchivedThread(f.ids.threadId).runs[0];
+  const original=stored();
+  assert.equal(initial.endsAt,f.run().createdAt+60000);
+  assert.ok(initial.endsAt<initial.config.deadline);
+  assert.ok(initial.canResume && initial.canConfirm);
+  t.mock.timers.enable({apis:['Date'],now:initial.endsAt-1});
+  assert.deepEqual(f.report(),initial);
+  const index=new ActivityIndex(f.store),entry=()=>index.entry(f.thread());
+  const board=()=>getTaskBoard([f.thread()]).find(row=>row.runId===f.ids.runId);
+  assert.equal(board().status,'review');
+  assert.doesNotMatch(entry().rows[0].blocker,/已截止/);
+  assert.throws(()=>assertCanAppend(f.thread()),/恢复或取消/);
+  t.mock.timers.tick(1);
+  checkExpired(f,initial);
+  assert.equal(board().status,'review');
+  assert.match(board().detail,/已截止/);
+  assert.match(entry().rows[0].phase,/已截止/);
+  assert.equal(entry().rows[0].blocker,board().detail);
+  assert.match(index.notice(f.thread()).reason,/已截止/);
+  assert.throws(()=>assertCanAppend(f.thread()),error=>/已截止/.test(error.message) && !error.message.includes('恢复'));
+  t.mock.timers.tick(12*3600000);
+  await f.reopen();
+  checkExpired(f,initial);
+  await assert.rejects(f.change('resume'),/截止/);
+  await assert.rejects(f.change('confirm',{manual:{itemId:manual.id,state:'passed',note:'已过期'}}),/截止/);
+  assert.deepEqual(stored(),original);
+  await f.change('cancel');
+  const cancelled=f.report();
+  assert.equal(cancelled.state,'cancelled');
+  assert.doesNotMatch(cancelled.phase+cancelled.next,/已截止/);
+  assert.deepEqual(cancelled.todo,[]);
+  assert.deepEqual(f.calls,['write']);
+  assert.equal(await f.read(),f.initial);
+});
+
+test('the absolute deadline also applies to legacy paused goals with a later turn',async t=>{
+  const f=await workspace(t),deadline=Date.now()+120000;
+  const goal={allowedPaths:[file.path],deadline,maxActions:6,maxRounds:2,maxReworks:1,acceptance:acceptance(file,manual)};
+  f.ids=await f.engine.dispatchWorkflow({project:f.project,workflow:f.workflow,goal});
+  await f.settle();
+  const initial=f.report();
+  assert.equal(initial.config.version,undefined);
+  assert.equal(initial.endsAt,deadline);
+  assert.ok(initial.canConfirm);
+  t.mock.timers.enable({apis:['Date'],now:deadline});
+  checkExpired(f,initial);
+  const thread=f.store.readArchivedThread(f.ids.threadId);
+  thread.runs.push({id:'later',state:'completed',createdAt:deadline,finishedAt:deadline,steps:[],prompt:'后续对话'});
+  await f.reopen(thread);
+  const old=f.report();
+  assert.match(old.phase,/已截止/);
+  assert.match(old.next,/后续轮次/);
+  assert.match(old.todo[0],/旧轮次/);
+  assert.ok(!old.canResume && !old.canConfirm && !old.canAdopt);
+  await f.change('cancel');
+  assert.deepEqual(f.calls,['write']);
+});
+
+test('passing the execution deadline preserves adoption, retention and warnings about broken evidence',async t=>{
+  const f=await workspace(t);
+  const deadline=Date.now()+90000;
+  await f.start({deadline});
+  await f.settle();
+  const first=f.report();
+  assert.equal(first.endsAt,deadline);
+  t.mock.timers.enable({apis:['Date'],now:deadline+3600000});
+  const pending=f.report();
+  assert.deepEqual(pending,first);
+  assert.ok(pending.canAdopt && pending.canRetain);
+  const copy=f.store.readArchivedThread(f.ids.threadId);
+  copy.runs[0].goal.binding='changed';
+  const problem=goalReport(copy,copy.runs[0]);
+  assert.equal(problem.state,'unverified');
+  assert.ok(!problem.canAdopt && !problem.canRetain);
+  assert.match(problem.next,/授权|核对/);
+  assert.doesNotMatch(problem.phase,/已截止/);
+  await f.change('retain',{confirmed:true});
+  assert.ok(f.report().retainedAt);
+  assert.equal(f.report().canAdopt,false);
+  assert.doesNotMatch(f.report().phase+f.report().next,/已截止/);
+  assert.equal(await f.read(),f.initial);
+});
+
+test('the open report refreshes once at the deadline or after wake, and detaches when leaving the page',t=>{
+  const {getEventListeners}=require('node:events');
+  const {join}=require('node:path');
+  const {buildSync}=require('esbuild');
+  const bundle=buildSync({
+    stdin:{contents:"export {observeGoalDeadline} from './GoalReports.jsx';",resolveDir:join(__dirname,'../ui')},
+    platform:'node',bundle:true,write:false,packages:'external',loader:{'.css':'empty'},
+  });
+  const page={},win=new EventTarget(),doc=new EventTarget();
+  new Function('module','require','window','document',bundle.outputFiles[0].text)(page,require,win,doc);
+  const {observeGoalDeadline}=page.exports;
+  const idle=()=>{
+    assert.equal(getEventListeners(win,'focus').length,0);
+    assert.equal(getEventListeners(win,'pageshow').length,0);
+    assert.equal(getEventListeners(doc,'visibilitychange').length,0);
+  };
+  const start=Date.parse('2026-12-14T23:59:00+08:00'),calls=[];
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:start});
+  const watch=at=>observeGoalDeadline(at,()=>calls.push(Date.now()));
+  watch(Infinity);
+  idle();
+  const first=watch(start+90000);
+  t.mock.timers.tick(60000);
+  win.dispatchEvent(new Event('focus'));
+  t.mock.timers.tick(29999);
+  assert.deepEqual(calls,[]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls,[start+90000]);
+  idle();
+  first();
+  const morning=Date.parse('2026-12-15T07:00:00+08:00');
+  watch(morning);
+  t.mock.timers.setTime(Date.parse('2026-12-14T15:04:00-08:00'));
+  win.dispatchEvent(new Event('pageshow'));
+  doc.dispatchEvent(new Event('visibilitychange'));
+  win.dispatchEvent(new Event('focus'));
+  assert.deepEqual(calls,[start+90000,morning+240000]);
+  idle();
+  const leave=watch(Date.now()+1000);
+  leave();
+  idle();
+  t.mock.timers.tick(60000);
+  assert.equal(calls.length,2);
+  const beforeAdjustment=Date.now();
+  watch(beforeAdjustment+90000);
+  t.mock.timers.setTime(beforeAdjustment-20000);
+  win.dispatchEvent(new Event('focus'));
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(calls,[start+90000,morning+240000,beforeAdjustment-20000]);
+  idle();
+});

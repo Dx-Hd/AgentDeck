@@ -16,6 +16,9 @@ const repository = path.dirname(desktop);
 const displayPreload = path.join(desktop, 'tests', 'fixtures', 'windows-ui-display.cjs');
 
 export function buildDisplayTestEnv(baseEnv, preloadPath = displayPreload) {
+  if (windowsUiDisplay.parseDisplayConfig(baseEnv).primaryOnly) {
+    baseEnv = { ...baseEnv, AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1' };
+  }
   const hasDisplay = typeof baseEnv.AGENTDECK_UI_TEST_DISPLAY_ID === 'string' && baseEnv.AGENTDECK_UI_TEST_DISPLAY_ID.trim() !== '';
   const preserveFocus = baseEnv.AGENTDECK_UI_TEST_PRESERVE_FOCUS === '1' && baseEnv.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
   if (!hasDisplay && !preserveFocus) return { ...baseEnv };
@@ -66,6 +69,7 @@ export const PARALLEL_FOUR_GROUP_LANES = [
 ];
 
 export function shouldParallelizeHiddenSuites(env = process.env, platform = process.platform) {
+  if (env?.AGENTDECK_UI_TEST_PRIMARY === '1') return false;
   const hasDisplay = typeof env?.AGENTDECK_UI_TEST_DISPLAY_ID === 'string' && env.AGENTDECK_UI_TEST_DISPLAY_ID.trim() !== '';
   const inactive = env?.AGENTDECK_UI_TEST_PRESERVE_FOCUS === '1' && env?.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
   return platform === 'win32' && hasDisplay && inactive;
@@ -374,9 +378,10 @@ function spawnAsync(command, args, options) {
   });
 }
 
-async function resolveDisplayTestEnv(electron, scratch, baseEnv, options) {
-  const { displayId, preserveFocus } = windowsUiDisplay.parseDisplayConfig(baseEnv);
-  if (displayId === null || !preserveFocus) return buildDisplayTestEnv(baseEnv);
+async function resolveDisplayTestEnv(electron, scratch, baseEnv, options, workbenchReview) {
+  const { displayId, preserveFocus, primaryOnly } = windowsUiDisplay.parseDisplayConfig(baseEnv);
+  const workbenchInactive = workbenchReview && baseEnv.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
+  if (!workbenchInactive && (displayId === null || !preserveFocus)) return buildDisplayTestEnv(baseEnv);
   const env = { ...baseEnv };
   delete env.ELECTRON_RUN_AS_NODE;
   const probe = path.join(desktop, 'tests', 'fixtures', 'windows-ui-display-probe.cjs');
@@ -389,11 +394,15 @@ async function resolveDisplayTestEnv(electron, scratch, baseEnv, options) {
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error('无法读取 Electron 当前显示器布局。');
   const layout = JSON.parse(await readFile(report, 'utf8'));
-  const resolvedId = windowsUiDisplay.resolveInactiveDisplayId(layout, displayId);
-  if (resolvedId !== displayId) {
+  const resolvedId = windowsUiDisplay.resolveInactiveDisplayId(layout, displayId, primaryOnly);
+  if (displayId === null) {
+    console.log(`[Windows UI] 自动选用唯一的右侧副屏 ${resolvedId}。`);
+  } else if (resolvedId !== displayId) {
     console.log(`[Windows UI] 配置的显示器 ${displayId} 已不可用，使用当前唯一的右侧副屏 ${resolvedId}。`);
   }
-  return buildDisplayTestEnv({ ...baseEnv, AGENTDECK_UI_TEST_DISPLAY_ID: String(resolvedId) });
+  return buildDisplayTestEnv({
+    ...baseEnv, AGENTDECK_UI_TEST_DISPLAY_ID: String(resolvedId), AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1',
+  });
 }
 
 async function sourceFiles(relative) {
@@ -468,7 +477,7 @@ async function runSmoke(suite, execute) {
   }
 }
 
-async function main() {
+async function main(suites) {
   if (process.platform !== 'win32') throw new Error('Windows 界面回归仅支持 Windows。');
   const { reviewStageTokenEnv, reviewStageLine } = reviewStageProgress;
   const token = process.env[reviewStageTokenEnv];
@@ -496,10 +505,11 @@ async function main() {
     const saveOverviewEvidence = baseEnv.AGENTDECK_SAVE_OVERVIEW_TEST_EVIDENCE === '1';
     delete baseEnv.AGENTDECK_SAVE_OVERVIEW_TEST_EVIDENCE;
     delete baseEnv[reviewStageTokenEnv];
-    const env = await resolveDisplayTestEnv(electron, scratch, baseEnv, options);
+    const env = await resolveDisplayTestEnv(electron, scratch, baseEnv, options, Boolean(token));
     const inactive = env.AGENTDECK_UI_TEST_PRESERVE_FOCUS === '1' && env.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
     if (env.AGENTDECK_UI_TEST_DISPLAY_ID || inactive) {
       console.log('[Windows UI] ' + (env.AGENTDECK_UI_TEST_DISPLAY_ID ? '测试显示器 ' + env.AGENTDECK_UI_TEST_DISPLAY_ID : '默认显示器') +
+        (env.AGENTDECK_UI_TEST_PRIMARY === '1' ? ' · 主屏' : '') +
         (inactive ? ' · 不激活模式（不验证系统前台焦点）' : ' · 原生焦点模式'));
     }
     const bundle = path.join(scratch, 'app');
@@ -511,6 +521,7 @@ async function main() {
       const electronEnv = {
         ...env,
         AGENTDECK_SMOKE_APP: bundle,
+        AGENTDECK_SMOKE_NODE: process.execPath,
         AGENTDECK_DATA_DIR: profile,
         AGENTDECK_SAMPLE_ROOT: path.join(root, 'samples'),
       };
@@ -598,11 +609,11 @@ export function formatWindowsUiFailure(error) {
   return `Error: Build failed with ${count} error${count === 1 ? '' : 's'}: ${detail}`;
 }
 
-async function run() {
+async function run(suites) {
   let fingerprint, finalFingerprint;
   try {
     fingerprint = await sourceFingerprint();
-    await main();
+    await main(suites);
   } catch (error) {
     const formatted = formatWindowsUiFailure(error);
     if (formatted) {
@@ -639,5 +650,15 @@ async function run() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   if (process.argv[2] === '--fingerprint') console.log(await sourceFingerprint());
-  else await run();
+  else if (process.argv[2] === '--suite') {
+    // This two-launch theme check is supplemental. Keep it outside the
+    // standard review receipt and use the same isolated build and profile.
+    const appearance = { file: 'smoke-appearance.cjs', prefix: 'agentdeck-appearance-smoke-',
+      reopenSwitches: ['--verify-restart'], state: '未执行' };
+    const target = [...suites, appearance].find(suite => suite.file === process.argv[3]);
+    if (!target || process.argv.length !== 4 || process.env[reviewStageProgress.reviewStageTokenEnv])
+      throw new Error('单套窗口测试仅供独立运行，请指定已登记的套件文件名。');
+    console.log('[Windows UI] 独立定向测试', target.file);
+    await run([target]);
+  } else await run(suites);
 }

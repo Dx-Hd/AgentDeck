@@ -4,7 +4,7 @@ module.exports = [
   ['smoke-delivery-record-ui.cjs', 'agentdeck-delivery-ui-'],
   ['smoke-readonly-result-ui.cjs', 'agentdeck-readonly-result-'],
   ['smoke-automation-delivery-record-ui.cjs', 'agentdeck-automation-delivery-ui-'],
-  ['smoke-tray-overview.cjs', 'ad-tray-'],
+  ['smoke-tray-overview.cjs', 'ad-tray-', '--agentdeck-check-store-close-error', '--agentdeck-check-engine-begin-error'],
   ['smoke-background-startup.cjs', 'ad-bg-startup-', '--agentdeck-background-probe-failure'],
   ['smoke-tray-active-work.cjs', 'ad-active-tray-', '--agentdeck-check-explicit-exit'],
   ['smoke-recovery-pages.cjs', 'agentdeck-recovery-pages-', '--agentdeck-overview-reopened', '--agentdeck-rules-reopened'],

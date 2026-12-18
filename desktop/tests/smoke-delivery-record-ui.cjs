@@ -1,11 +1,14 @@
 'use strict';
 
+const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'右侧副屏';
+
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
-const {app,BrowserWindow,clipboard,dialog,screen}=require('electron');
+const {app,BrowserWindow,clipboard,dialog,ipcMain,screen}=require('electron');
 
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
 if(path.dirname(root)!==path.resolve(os.tmpdir()) || !/^agentdeck-delivery-ui-[a-f\d]{32}$/.test(path.basename(root)) ||
@@ -48,6 +51,7 @@ const singleVerificationFailure=(id,source)=>round(id,'单职位验证失败',''
 });
 try {
   store.set('project',project);
+  store.set('tools',{codex:path.join(root,'unused-codex.exe'),antigravity:path.join(root,'unused-agy.exe')});
   store.set('cliAdaptersV1',[{schemaVersion:1,protocol:'agentdeck-cli-v1',id:'copy-delivery-test',name:'交付回执 CLI',
     executable:process.execPath,args:[adapter],access:['read','write']}]);
   for(const id of ['manager','developer','reviewer']) store.updateRole({id,provider:'copy-delivery-test',model:'copy-local'});
@@ -88,6 +92,12 @@ clipboard.writeText=text=>{
   if(rejectClipboard) throw new Error('Isolated clipboard write failure');
   clipboardWrites.push(text);
 };
+const {installBoardInsights}=require('./fixtures/board-insights-ui.cjs');
+const exerciseBoardInsights=installBoardInsights({bundle,ipcMain});
+// Keep discovery and execution of the local copy-delivery adapter intact.
+const providers=require(path.join(bundle,'desktop/core/providers.cjs'));
+const createProviders=providers.createProviders;
+providers.createProviders=(store,options)=>createProviders(store,{...options,probeBuiltins:async()=>[]});
 require(path.join(bundle,'desktop/main.cjs'));
 
 async function wait(label,read) {
@@ -109,7 +119,7 @@ function checkWindow(win) {
   if(displayId) {
     const display=screen.getDisplayMatching(win.getBounds());
     assert.equal(display.id,Number(displayId));
-    if(inactive) assert.ok(display.bounds.x>screen.getPrimaryDisplay().bounds.x,'Git 交付专项窗口应位于右侧副屏');
+    if(inactive) assertTestDisplay(display,screen.getPrimaryDisplay(),{fullRight:false});
   }
 }
 
@@ -164,7 +174,7 @@ async function verifyGitHistory(win,dom,read,click) {
     }
     checkWindow(win);
     console.log('PASS Git 交付历史：DOM 点击经原复制 IPC，逐字核对隔离剪贴板中的 40 位、64 位提交号；两条 8 位短号、对应失败日志及顶部当前提交号正确。'+
-      (displayId && inactive?'右侧副屏 '+displayId+' 可见且未激活。':''));
+      (displayId && inactive?displayLabel+' '+displayId+' 可见且未激活。':''));
   } finally {
     if(!wasVisible) win.hide();
   }
@@ -251,7 +261,7 @@ async function verify() {
         checkWindow(win);
       }
       console.log('PASS · 正式 PR 交付记录专项：'+
-        (displayId && inactive?'右侧副屏 '+displayId+' 可见且未激活；':'')+
+        (displayId && inactive?displayLabel+' '+displayId+' 可见且未激活；':'')+
         'OPEN、MERGED、CLOSED 均从任务对话保存，已核对 PR #22 及链接、完整提交号和最终回复字节。');
     } finally {
       if(!wasVisible) win.hide();
@@ -343,6 +353,17 @@ async function verify() {
   assert.equal(await status(multiId),'已复制');
   console.log('PASS Electron 隔离剪贴板：执行中、待处理、无正文无复制入口。多职位长回复和普通单职位回复与实际 CLI 回执正文逐字一致，保留换行，逐轮提示成功、失败和重试结果。');
   await verifyGitHistory(win,dom,read,click);
+  const wasVisible=win.isVisible();
+  try {
+    if(!wasVisible) win.showInactive();
+    await wait('看板专项窗口可见',()=>win.isVisible());
+    checkWindow(win);
+    await exerciseBoardInsights({root,dom,wait,read,click});
+    checkWindow(win);
+    console.log('PASS 看板专项窗口执行前后均可见。'+(displayId && inactive?displayLabel+' '+displayId+' 可见且未激活。':''));
+  } finally {
+    if(!wasVisible) win.hide();
+  }
 }
 
 verify().finally(()=>{clipboard.writeText=originalWriteText;})

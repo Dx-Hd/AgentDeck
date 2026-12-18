@@ -1,11 +1,13 @@
 'use strict';
+const displayLabel=process.env.AGENTDECK_UI_TEST_PRIMARY==='1'?'主屏':'右侧副屏';
 
 const {app,BrowserWindow,Tray,screen}=require('electron');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {DatabaseSync}=require('node:sqlite');
+const execFile=require('node:util').promisify(require('node:child_process').execFile);
 const {setTimeout:delay}=require('node:timers/promises');
-const {parseDisplayConfig,resolveTargetDisplay}=require('./fixtures/windows-ui-display.cjs');
+const {assertTestDisplay,parseDisplayConfig,resolveTargetDisplay}=require('./fixtures/windows-ui-display.cjs');
 
 const explicitExit=app.commandLine.hasSwitch('agentdeck-check-explicit-exit');
 const profile=app.commandLine.getSwitchValue('user-data-dir'),root=path.dirname(profile || '.');
@@ -46,9 +48,15 @@ function seedProject() {
 
 // Keep dispatch, queueing, IPC, persistence and the project test real. Gate only the provider reply and finalization.
 const createProviders=providers.createProviders;
+let available=explicitExit;
+const catalogs=[];
 providers.createProviders=(...args)=>({...createProviders(...args),
   findBinary:id=>id==='codex'?process.execPath:null,
-  probeTools:async()=>[{id:'codex',name:'Codex',available:true,path:process.execPath,access:['read','write']}],
+  probeTools:async()=>[{id:'codex',name:'Codex',available,path:available?process.execPath:'',access:['read','write']}],
+  listModels:async({provider,project:folder})=>{
+    catalogs.push({provider,folder,available});
+    return {models:[{id:'isolated-menu'}]};
+  },
   async runStep({role,signal}) {
     assert.deepEqual([role.id,role.provider],['reviewer','codex']);
     calls++;
@@ -78,6 +86,41 @@ async function wait(label,read) {
   while(Date.now()<end) {const value=await read();if(value)return value;await delay(35);}
   throw new Error('等待超时：'+label);
 }
+async function checkDuplicate(win,first,second) {
+  const events=[];
+  const observe=(_event,args)=>{if(args.includes('--agentdeck-secondary-smoke')) events.push(args);};
+  app.on('second-instance',observe);
+  const db=new DatabaseSync(database,{readOnly:true});
+  const records=()=>[first,second].map(({threadId,runId})=>{
+    const thread=JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(threadId).body);
+    return thread.runs.find(item=>item.id===runId).state;
+  });
+  const alias=path.join(root,'profile-alias');
+  try {
+    assert.deepEqual(records(),['running','queued']);
+    assert.equal(app.hasSingleInstanceLock(),true);
+    assert.equal(fs.realpathSync.native(profile),profile);
+    fs.symlinkSync(profile,alias,process.platform==='win32'?'junction':'dir');
+    for(const [index,dataDir] of [profile,alias].entries()) {
+      await execFile(process.execPath,[path.join(__dirname,'fixtures/secondary-workbench.cjs'),
+        '--user-data-dir='+dataDir,'--background','--agentdeck-secondary-smoke'],{
+        env:{...process.env,AGENTDECK_DATA_DIR:dataDir},windowsHide:true,timeout:10000,
+      });
+      await wait('收到同一配置的第二个后台进程',()=>events.length===index+1);
+      assert.ok(events[index].includes('--background'));
+      assert.ok(!win.isVisible() && !win.isFocused() && app.hasSingleInstanceLock());
+      assert.equal(calls,1);
+      assert.deepEqual(records(),['running','queued']);
+      console.log('PASS · 同配置'+(index?'别名':'原目录')+'后台重启进入原实例，运行、排队与托盘状态不变。');
+    }
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+  } finally {
+    db.close();
+    app.removeListener('second-instance',observe);
+    if(fs.existsSync(alias) && fs.lstatSync(alias).isSymbolicLink() && fs.realpathSync.native(alias)===profile)
+      fs.unlinkSync(alias);
+  }
+}
 function fail(error) {console.error(error);app.exit(1);}
 
 app.on('before-quit',event=>{
@@ -106,10 +149,10 @@ app.on('will-quit',event=>{
 
 async function verify() {
   const display=parseDisplayConfig();
-  assert.ok(display.displayId!==null && display.preserveFocus,'需指定右侧副屏并启用焦点保留');
+  assert.ok(display.displayId!==null && display.preserveFocus,'需指定'+displayLabel+'并启用焦点保留');
   await app.whenReady();
   const target=resolveTargetDisplay(screen,display.displayId),primary=screen.getPrimaryDisplay();
-  assert.ok(target.bounds.x>=primary.bounds.x+primary.bounds.width,'测试显示器必须在主屏右侧');
+  assertTestDisplay(target,primary,{fullRight:true});
   if(!explicitExit) seedProject();
   require(path.join(desktop,'main.cjs'));
   const win=await wait('可见主窗口',()=>BrowserWindow.getAllWindows().find(item=>item.isVisible() &&
@@ -129,6 +172,20 @@ async function verify() {
   },id,action);
   await wait('工作台渲染',()=>dom(()=>Boolean(window.agentDeck && document.querySelector('[data-testid="nav-automations"]'))));
   assert.deepEqual(await dom(async()=> (await window.agentDeck.snapshot()).automations.rules),[]);
+  if(!explicitExit) {
+    await wait('未连接时目录保持空闲',async()=>await node('composer-model') &&
+      await dom(async()=> (await window.agentDeck.snapshot()).tools.some(tool=>tool.id==='codex' && tool.available===false)));
+    assert.deepEqual(catalogs,[]);
+    await node('composer-model','click');
+    await wait('用户主动打开菜单可重新发现模型',async()=> (await node('round-model'))?.includes('isolated-menu'));
+    assert.deepEqual(catalogs,[{provider:'codex',folder:project,available:false}]);
+    await node('composer-model','click');
+    available=true;
+    await dom(()=>window.agentDeck.refreshTools());
+    await wait('工具可用后重新按当前项目预读目录',()=>catalogs.some(row=>row.available && row.folder===project && row.provider==='codex'));
+    assert.equal(calls,0);
+    console.log('PASS · 工具未就绪时不预读，显式打开模型菜单可恢复，工具连接后当前项目目录正常更新。');
+  }
 
   const send=label=>dom(label=>window.agentDeck.send({text:'@审查员 '+label+'，不要委派。'}),label);
   const run=ref=>dom(async ref=>(await window.agentDeck.threadDetail(ref)).thread?.runs.find(item=>item.id===ref.runId),ref);
@@ -179,6 +236,7 @@ async function verify() {
   assert.equal((await run(first)).state,'running');
   assert.equal((await run(second)).state,'queued');
   await hide();
+  await checkDuplicate(win,first,second);
   releaseFirst.resolve();
   await wait('排队任务在后台进入收尾',()=>finalizing);
   assert.equal(finalizing.id,second.runId);

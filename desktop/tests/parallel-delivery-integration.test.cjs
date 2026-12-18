@@ -40,6 +40,73 @@ async function fixture(t,files,execute) {
   return {project,engine,jobs,calls,start};
 }
 
+test('discussion trials isolate alternatives, require a new goal and refuse a changed project after verification',async context=>{
+  const writes=[];
+  const {project,engine,jobs}=await fixture(context,{'title.txt':'未提交的原文','keep.txt':'原有工作'},async task=>{
+    if(task.role.access==='read') return;
+    writes.push(task);
+    assert.notEqual(task.project,project);
+    assert.equal(await fs.readFile(path.join(task.project,'title.txt'),'utf8'),'未提交的原文');
+    assert.match(task.prompt,/只读讨论.*不构成授权/);
+    await fs.writeFile(path.join(task.project,'title.txt'),task.prompt.includes('实施方案 A')?'方案 A':'方案 B');
+  });
+  async function settled(ids) {
+    const {run}=engine.resolve(ids);
+    const deadline=Date.now()+8000;
+    while(!run.finishedAt || engine.active.has(run.id)) {
+      if(Date.now()>deadline) assert.fail('等待独立试改结束超时');
+      await delay(10);
+    }
+    assert.equal(run.state,'completed',run.error);
+    return run;
+  }
+  const original=await engine.send({text:'@审查员 只读核对标题。'});
+  await settled(original);
+  const first=await engine.askAside({...original,text:'方案 A 的理由？'});
+  const second=await engine.askAside({...original,text:'方案 B 的理由？'});
+  await Promise.all([settled(first),settled(second)]);
+  const input=(source,name)=>({project,threadId:source.threadId,trialRunId:source.runId,assignments:[{
+    roleId:'developer',goal:`请在副本中实施方案 ${name}，修改标题。`,acceptance:{path:'title.txt',contains:`方案 ${name}`},
+  }]});
+  const trial=input(first,'A');
+  await assert.rejects(jobs.start({...trial,trialRunId:second.runId}),/只读讨论/);
+  await assert.rejects(jobs.start(input(original,'A')),/只读讨论/);
+  await assert.rejects(jobs.start({...trial,trialRunId:undefined}),/2 至 4/);
+  await assert.rejects(jobs.start({...trial,assignments:[...trial.assignments,...trial.assignments]}),/一个/);
+  await assert.rejects(jobs.start({...trial,assignments:[{roleId:'developer',goal:''}]}),/目标/);
+  assert.equal(writes.length,0);
+  const firstRef=await jobs.start(trial);
+  const secondRef=await jobs.start(input(second,'B'));
+  const [firstRun,secondRun]=await Promise.all([settled(firstRef),settled(secondRef)]);
+  assert.equal(writes.length,2);
+  assert.notEqual(writes[0].project,writes[1].project);
+  assert.ok(!writes[0].prompt.includes('方案 B 的理由'));
+  assert.ok(!writes[1].prompt.includes('方案 A 的理由'));
+  assert.equal(firstRun.source.trialRunId,first.runId);
+  assert.equal(firstRun.parallel.branches.length,1);
+  assert.match(firstRun.parallel.baseDigest,/^[a-f0-9]{64}$/);
+  assert.equal(firstRun.parallel.baseDigest,secondRun.parallel.baseDigest);
+  const selectFirst={...firstRef,reviewKey:firstRun.parallel.review.reviewKey};
+  const selectSecond={...secondRef,reviewKey:secondRun.parallel.review.reviewKey};
+  assert.equal((await jobs.verify(selectFirst)).state,'passed');
+  assert.equal((await jobs.verify(selectSecond)).state,'passed');
+  assert.equal(await fs.readFile(path.join(project,'title.txt'),'utf8'),'未提交的原文');
+  await fs.writeFile(path.join(project,'keep.txt'),'外部新改动');
+  await assert.rejects(jobs.accept(selectFirst),/基线/);
+  assert.equal(await fs.readFile(path.join(project,'title.txt'),'utf8'),'未提交的原文');
+  assert.equal(await fs.readFile(path.join(project,'keep.txt'),'utf8'),'外部新改动');
+  await fs.writeFile(path.join(project,'keep.txt'),'原有工作');
+  await jobs.accept(selectFirst);
+  assert.equal(firstRun.parallel.checks.at(-1).phase,'project');
+  assert.equal(firstRun.parallel.checks.at(-1).state,'passed');
+  await assert.rejects(jobs.accept(selectSecond),/基线|采纳冲突/);
+  assert.equal(await fs.readFile(path.join(project,'title.txt'),'utf8'),'方案 A');
+  assert.equal(await fs.readFile(path.join(writes[1].project,'title.txt'),'utf8'),'方案 B');
+  assert.equal(secondRun.parallel.applied,undefined);
+  engine.store.threads.delete(original.threadId);
+  await assert.rejects(jobs.start(trial),/原任务/);
+});
+
 test('a correct reply and an unchanged file cannot unlock adoption; manually fixing the private file rechecks without calling either position',async t=>{
   const a=await fixture(t,{'second.txt':'old output','valid.test.cjs':"require('node:test')('files both exist',()=>{for(const name of ['first.txt','second.txt']) require('node:fs').accessSync(name);});"},
     async task=>{if(task.role.id==='developer') await fs.writeFile(path.join(task.project,'first.txt'),'written-A');});
@@ -58,11 +125,86 @@ test('a correct reply and an unchanged file cannot unlock adoption; manually fix
   const reviewKey=run.parallel.review.reviewKey;
   const pre=await a.jobs.verify({...ref,reviewKey,scriptId:'node:test'});
   assert.equal(pre.state,'passed',pre.error);assert.ok(pre.deliveries.every(receipt=>receipt.sha256.length===64));
+  assert.equal(pre.phase,'combined');
+  assert.match(pre.digest,/^[a-f0-9]{64}$/);
+  assert.equal(run.parallel.state,'validated');
+  assert.equal(run.parallel.applied,undefined);
+  const projectCheck={...ref,reviewKey,phase:'project',scriptId:'node:test'};
+  await assert.rejects(a.jobs.verify(projectCheck),/当前状态/);
+  assert.equal(run.parallel.checks.at(-1),pre);
   await a.jobs.accept({...ref,reviewKey});
   const post=run.parallel.checks.at(-1);assert.equal(post.state,'passed',post.error);
+  assert.equal(post.phase,'project');
+  assert.equal(post.reviewKey,run.parallel.applied.reviewKey);
+  assert.equal(post.digest,pre.digest);
   assert.deepEqual(post.deliveries.map(item=>item.sha256),pre.deliveries.map(item=>item.sha256));
   assert.equal(await fs.readFile(path.join(a.project,'second.txt'),'utf8'),'written-B');
   await assert.rejects(a.jobs.recheckBranch({...ref,stepId:second.id,expectedAttempt:1}),/当前状态/);
+  await fs.appendFile(path.join(a.project,'second.txt'),' 仍包含约定原文');
+  const changed=await a.jobs.verify(projectCheck);
+  assert.equal(changed.state,'failed');
+  assert.match(changed.error,/合并副本不同/);
+  assert.equal(changed.exitCode,undefined);
+  assert.equal(post.state,'passed');
+});
+
+test('original verification never infers missing legacy digests or borrows a different or revoked adoption',async t=>{
+  const {jobs,start}=await fixture(t,{},async task=>{
+    await fs.writeFile(path.join(task.project,task.role.id==='developer'?'first.txt':'second.txt'),'right');
+  });
+  const {run,ref}=await start({path:'first.txt'},{path:'second.txt'});
+  const request={...ref,reviewKey:run.parallel.review.reviewKey};
+  const combined=await jobs.verify(request);
+  await jobs.accept(request);
+  const previous=run.parallel.checks.at(-1);
+  const retry=()=>jobs.verify({...request,phase:'project'});
+  delete combined.digest;
+  const legacy=await retry();
+  assert.equal(legacy.state,'failed');
+  assert.match(legacy.error,/缺少.*摘要/);
+  assert.equal(previous.state,'passed');
+  assert.equal(combined.digest,undefined);
+  combined.digest=previous.digest;
+  run.parallel.applied.reviewKey='other';
+  const mismatch=await retry();
+  assert.equal(mismatch.state,'failed');
+  assert.match(mismatch.error,/未采纳/);
+  run.parallel.applied.reviewKey=request.reviewKey;
+  run.parallel.applied.undo={at:Date.now()};
+  await assert.rejects(retry(),/已撤销/);
+});
+
+test('successful tests cannot change reviewed bytes in the copy or adopted project even when branch conditions still match',async t=>{
+  const fixtureRun=await fixture(t,{'change.test.cjs':`
+    const fs=require('node:fs');
+    if(fs.existsSync('change.flag')) fs.appendFileSync('first.txt',' extra');
+  `},async task=>{
+    const name=task.role.id==='developer'?'first.txt':'second.txt';
+    await fs.writeFile(path.join(task.project,name),'right');
+  });
+  const {run,ref}=await fixtureRun.start({path:'first.txt',contains:'right'},{path:'second.txt'});
+  const request={...ref,reviewKey:run.parallel.review.reviewKey,scriptId:'node:test'};
+  const {jobs,project}=fixtureRun;
+  const testCopy=jobs.workspaces.testCopy.bind(jobs.workspaces);
+  jobs.workspaces.testCopy=async(...args)=>{
+    const copy=await testCopy(...args);
+    await fs.writeFile(path.join(copy.directory,'change.flag'),'');
+    return copy;
+  };
+  const mutated=await jobs.verify(request);
+  assert.equal(mutated.exitCode,0);
+  assert.equal(mutated.state,'failed');
+  assert.match(mutated.error,/改动文件内容发生了变化/);
+  jobs.workspaces.testCopy=testCopy;
+  const combined=await jobs.verify(request);
+  assert.equal(combined.state,'passed',combined.error);
+  await jobs.accept(request);
+  assert.equal(run.parallel.checks.at(-1).state,'passed');
+  await fs.writeFile(path.join(project,'change.flag'),'');
+  const changed=await jobs.verify({...request,phase:'project'});
+  assert.equal(changed.exitCode,0);
+  assert.equal(changed.state,'failed');
+  assert.match(changed.error,/合并副本不同/);
 });
 
 test('when a chosen conflict loses required text the merged file check identifies the affected position before launching a project script',async t=>{

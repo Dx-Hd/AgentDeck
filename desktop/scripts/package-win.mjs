@@ -90,7 +90,7 @@ async function assemble(stage) {
 
   const licenses = path.join(stage, 'resources', 'licenses');
   await mkdir(licenses, { recursive: true });
-  for (const name of ['react', 'react-dom', 'scheduler']) {
+  for (const name of ['react', 'react-dom', 'scheduler', 'uqr']) {
     await cp(path.join(root, 'node_modules', name, 'LICENSE'), path.join(licenses, name + '.txt'));
   }
   const record = {

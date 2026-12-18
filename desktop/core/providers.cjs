@@ -319,14 +319,15 @@ async function runStep({ role, project, prompt, sessionId, signal, overrides = {
   return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope });
 }
 
-async function sessionOperation({role,project,sessionId,overrides={},signal,onUpdate=()=>{}},codex,antigravity) {
+async function sessionOperation({role,project,sessionId,overrides={},signal,onUpdate=()=>{},beforeCompact},codex,antigravity) {
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels,role.provider) || !['read','write'].includes(role.access) || typeof sessionId!=='string' || !sessionId) throw new Error('请选择有有效 CLI 会话的步骤。');
   const root=await directory(project);
   const binary=findBinary(role.provider,overrides[role.provider]);
   if(!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请检查工具连接。`);
   const operation=role.provider==='codex'?codex:antigravity;
-  return operation({binary,role,project:root,sessionId,signal,onUpdate});
+  beforeCompact?.();
+  return operation({binary,role,project:root,sessionId,signal,onUpdate,beforeCompact});
 }
 
 const compactContext=options=>sessionOperation(options,compactCodex,compactAntigravity);
@@ -373,7 +374,8 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
   function assertUnused(id,removing,access) {
     const role=store.roles.find(r=>r.provider===id && (removing || !access.includes(r.access)));
     if (role) throw new Error('职位「'+role.name+'」仍使用此 CLI，请先调整其执行工具或权限。');
-    for(const t of store.threads.values()) {
+    store.assertThreadSetCurrent?.();
+    for(const t of store.threads.loaded?.() || store.threads.values()) {
       if(t.runs.some(r=>['queued','running'].includes(r.state) && (r.steps.some(s=>s.provider===id) || r.roles?.some(v=>v.provider===id)))) {
         throw new Error('此 CLI 还在进行中的任务里，请在任务结束后操作。');
       }
@@ -393,8 +395,15 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
       return {...tool,available:true,detail:'接口握手通过 · '+data.models.length+' 个模型'};
     } catch (error) {return {...tool,available:false,detail:printable(error.message)};}
   }
+  async function dispatchStep(options) {
+    if(options.namedScope && options.role?.provider!=='codex') throw new Error('此工具的具名草稿执行边界无法验证。');
+    return builtin(options.role?.provider)?runStep(options):bridge.run(need(options.role?.provider),options);
+  }
+  dispatchStep.reportsSubmission=true;
   return {
     isBuiltin:builtin,
+    meteredGoals:true,
+    goalChargeBound:(role,config)=>require('./goal-cost.cjs').bound(external(role.provider),config),
     hasProvider:known,
     providerRevision:id=>revisionOf(external(id)),
     listProviderIds:()=>[...builtins,...definitions().map(d=>d.id)],
@@ -407,10 +416,10 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
       if(installing.has(def.id)) throw new Error('该适配器正在校验，请稍候。');
       installing.add(def.id);
       try {
-        await bridge.describe(def);
+        const {costControl}=await bridge.describe(def);
         if(external(def.id)) assertUnused(def.id,false,def.access);
         const next=definitions().filter(item=>item.id!==def.id);
-        const registration={...def,revision:randomUUID()};
+        const registration={...def,revision:randomUUID(),...(costControl?{costControl}:{})};
         if(bundled) registration.bundled=true;
         store.set(storageKey,[...next,registration]);
         return def.id;
@@ -463,10 +472,7 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
     async listModels(options) {
       return builtin(options.provider)?listModels(options):bridge.describe(need(options.provider),options.signal);
     },
-    async runStep(options) {
-      if(options.namedScope && options.role?.provider!=='codex') throw new Error('此工具的具名草稿执行边界无法验证。');
-      return builtin(options.role?.provider)?runStep(options):bridge.run(need(options.role?.provider),options);
-    },
+    runStep:dispatchStep,
     async compactContext(options) {
       if(!builtin(options.role?.provider)) throw new Error('此适配器协议未提供手动压缩。');
       return compactContext(options);
