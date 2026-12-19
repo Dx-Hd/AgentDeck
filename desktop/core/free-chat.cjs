@@ -6,6 +6,7 @@ const {execFile}=require('node:child_process');
 const {promisify}=require('node:util');
 const execFileAsync=promisify(execFile);
 const {providerBinding,checkChatModel}=require('./model-routing.cjs');
+const {within}=require('./workspace.cjs');
 
 function contextOf(messages){
   const turns=[];
@@ -40,31 +41,46 @@ function ensureDirectory(target) {
 }
 
 class FreeChat {
-  constructor(engine,accounts,globalInstructions){
+  constructor(engine,accounts,globalInstructions,dataDir='',onChange=null){
     this.engine=engine;
     this.accounts=accounts;
     this.globalInstructions=globalInstructions;
+    this.onChange=typeof onChange==='function'?onChange:null;
+    this.notifyTimers=new Map();
+    this.dataDir='';
+    if(typeof dataDir==='string' && dataDir.trim()){
+      try { this.dataDir=fsSync.realpathSync(dataDir); }
+      catch { this.dataDir=path.resolve(dataDir); }
+    }
     this.db=engine.store.db;
     this.db.exec('CREATE TABLE IF NOT EXISTS free_chats(id TEXT PRIMARY KEY,title TEXT,updated INTEGER,body TEXT,project TEXT NOT NULL DEFAULT \'\')');
     if(!this.db.prepare('PRAGMA table_info(free_chats)').all().some(col=>col.name==='project'))
       this.db.exec('ALTER TABLE free_chats ADD COLUMN project TEXT NOT NULL DEFAULT \'\'');
+    if(!this.db.prepare('PRAGMA table_info(free_chats)').all().some(col=>col.name==='archived_at'))
+      this.db.exec('ALTER TABLE free_chats ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_free_chats_archived_updated ON free_chats(archived_at,updated DESC)');
     this.jobs=new Map();
     this.probes=new Set();
     this.identities=new Map();
     this.catalogs=new Map();
     this.converting=new Set();
   }
-  list(){
-    return this.db.prepare('SELECT id,title,updated,project FROM free_chats ORDER BY updated DESC,rowid DESC').all()
-      .map(row=>({...row,project:row.project||''}));
+  list(options={}){
+    const includeArchived=options?.includeArchived===true;
+    const sql=includeArchived
+      ?'SELECT id,title,updated,project,archived_at FROM free_chats ORDER BY updated DESC,rowid DESC'
+      :'SELECT id,title,updated,project,archived_at FROM free_chats WHERE archived_at=0 ORDER BY updated DESC,rowid DESC';
+    return this.db.prepare(sql).all()
+      .map(row=>({id:row.id,title:row.title,updated:row.updated,project:row.project||'',archivedAt:Number(row.archived_at)||0,running:this.jobs.has(row.id)}));
   }
   read(id){
     const live=this.jobs.get(id);
     if(live)return live.chat;
-    const row=this.db.prepare('SELECT body,project FROM free_chats WHERE id=?').get(id);
+    const row=this.db.prepare('SELECT body,project,archived_at FROM free_chats WHERE id=?').get(id);
     if(!row)throw new Error('找不到这段自由对话。');
     const chat=JSON.parse(row.body);
     chat.project=chat.project||row.project||'';
+    chat.archivedAt=Number(row.archived_at)||Number(chat.archivedAt)||0;
     const last=chat.messages.at(-1);
     if(last?.status==='running')last.status='interrupted';
     return chat;
@@ -72,8 +88,35 @@ class FreeChat {
   save(chat){
     chat.updated=Date.now();
     chat.project=chat.project||'';
-    this.db.prepare('INSERT OR REPLACE INTO free_chats(id,title,updated,body,project) VALUES (?,?,?,?,?)')
-      .run(chat.id,chat.title,chat.updated,JSON.stringify(chat),chat.project);
+    const archivedAt=Number(chat.archivedAt)||0;
+    chat.archivedAt=archivedAt;
+    this.db.prepare('INSERT OR REPLACE INTO free_chats(id,title,updated,body,project,archived_at) VALUES (?,?,?,?,?,?)')
+      .run(chat.id,chat.title,chat.updated,JSON.stringify(chat),chat.project,archivedAt);
+  }
+  notify(id,immediate=false){
+    if(!this.onChange || typeof id!=='string' || !id) return;
+    if(immediate){
+      const timer=this.notifyTimers.get(id);
+      if(timer){clearTimeout(timer);this.notifyTimers.delete(id);}
+      try{this.onChange(id);}catch{}
+      return;
+    }
+    if(this.notifyTimers.has(id)) return;
+    const timer=setTimeout(()=>{
+      this.notifyTimers.delete(id);
+      try{this.onChange(id);}catch{}
+    },100);
+    timer.unref?.();
+    this.notifyTimers.set(id,timer);
+  }
+  archive(id,archived=true){
+    if(typeof id!=='string'||!id) throw new Error('请选择要归档的自由对话。');
+    if(this.jobs.has(id)||this.converting.has(id)) throw new Error('请等待当前回复或转换完成后再归档。');
+    const chat=this.read(id);
+    chat.archivedAt=archived?Date.now():0;
+    this.db.prepare('UPDATE free_chats SET archived_at=?,body=? WHERE id=?').run(chat.archivedAt,JSON.stringify(chat),id);
+    this.notify(id,true);
+    return {id:chat.id,title:chat.title,updated:chat.updated,project:chat.project,archivedAt:chat.archivedAt};
   }
   rename(id,title){
     if(typeof id!=='string'||!id) throw new Error('请选择要重命名的自由对话。');
@@ -82,6 +125,7 @@ class FreeChat {
     const chat=this.read(id);
     chat.title=clean;
     this.save(chat);
+    this.notify(id,true);
     return {id:chat.id,title:chat.title,updated:chat.updated,project:chat.project};
   }
   remove(id){
@@ -89,14 +133,29 @@ class FreeChat {
     if(this.jobs.has(id)||this.converting.has(id)) throw new Error('请等待当前回复或转换完成后再删除。');
     const result=this.db.prepare('DELETE FROM free_chats WHERE id=?').run(id);
     if(!result.changes) throw new Error('找不到这段自由对话。');
+    this.notify(id,true);
     return {ok:true};
+  }
+  validateProject(rawProject,{write=false}={}){
+    const target=ensureDirectory(rawProject);
+    if(!target) return '';
+    const realTarget=fsSync.realpathSync(target);
+    if(this.dataDir && (within(this.dataDir,realTarget) || within(realTarget,this.dataDir))){
+      throw new Error('不能将工作台数据目录作为自由对话项目。');
+    }
+    if(this.engine?.store?.isProjectRemoved?.(target)){
+      throw new Error('该项目已从工作台移除，请先重新添加后再使用。');
+    }
+    if(write) this.engine?.store?.relayLock?.assert?.(target);
+    return target;
   }
   setProject(id,project){
     if(typeof id!=='string'||!id) throw new Error('请选择自由对话。');
     if(this.jobs.has(id)||this.converting.has(id)) throw new Error('请等待当前回复完成后再切换项目。');
     const chat=this.read(id);
-    chat.project=ensureDirectory(project);
+    chat.project=this.validateProject(project);
     this.save(chat);
+    this.notify(id,true);
     return chat;
   }
   resolveProjectFile(id,relFile=''){
@@ -106,10 +165,13 @@ class FreeChat {
     if(typeof relFile!=='string') throw new Error('文件路径无效。');
     const clean=relFile.trim();
     if(!clean) return root;
+    const realRoot=fsSync.realpathSync(root);
     const target=path.resolve(root,clean);
     const rel=path.relative(root,target);
     if(!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('只能访问当前关联项目内的文件。');
     if(!fsSync.existsSync(target)) throw new Error('找不到文件：'+rel);
+    const realTarget=fsSync.realpathSync(target);
+    if(!within(realRoot,realTarget)) throw new Error('只能访问当前关联项目内的文件。');
     return target;
   }
   async fileDiff(id,relFile){
@@ -118,10 +180,14 @@ class FreeChat {
     const root=ensureDirectory(chat.project||'');
     if(!root) throw new Error('此对话未关联项目文件夹。');
     const target=this.resolveProjectFile(id,relFile);
-    const rel=path.relative(root,target);
+    const realRoot=await fs.realpath(root);
+    const realTarget=await fs.realpath(target);
+    if(!within(realRoot,realTarget)) throw new Error('只能访问当前关联项目内的文件。');
+    const rel=path.relative(realRoot,realTarget);
+    const env={...process.env,LC_ALL:'C',GIT_TERMINAL_PROMPT:'0',GIT_LFS_SKIP_SMUDGE:'1'};
     try {
-      const {stdout}=await execFileAsync('git',['diff','--no-color','--',rel],{
-        cwd:root,timeout:8000,maxBuffer:512*1024,windowsHide:true
+      const {stdout}=await execFileAsync('git',['-c','core.fsmonitor=false','diff','--no-color','--no-ext-diff','--no-textconv','--',rel],{
+        cwd:realRoot,env,timeout:8000,maxBuffer:512*1024,windowsHide:true
       });
       if(stdout && stdout.trim()) {
         return {file:rel,project:root,kind:'diff',content:stdout.slice(0,64000)};
@@ -130,9 +196,9 @@ class FreeChat {
       // Non-git directories or untracked files fall back to bounded file preview.
     }
     try {
-      const stat=fsSync.lstatSync(target);
+      const stat=fsSync.lstatSync(realTarget);
       if(stat.isFile() && !stat.isSymbolicLink()) {
-        const fd=await fs.open(target,'r');
+        const fd=await fs.open(realTarget,'r');
         try {
           const buf=Buffer.alloc(Math.min(16384,stat.size));
           const {bytesRead}=await fd.read(buf,0,buf.length,0);
@@ -192,16 +258,18 @@ class FreeChat {
     if(this.jobs.has(id)||this.converting.has(id))throw new Error('请等待当前回复完成。');
     const chat=id?this.read(id):{id:randomUUID(),title:text.trim().replace(/\s+/g,' ').slice(0,36),messages:[],project:''};
     const requestedProject=project!==undefined?project:(chat.project||'');
-    const targetProject=ensureDirectory(requestedProject);
+    const targetProject=this.validateProject(requestedProject,{write:Boolean(requestedProject && access==='write')});
     const effectiveAccess=targetProject&&access==='write'?'write':'read';
     const tool=this.tool(provider,effectiveAccess);
     if(project!==undefined) chat.project=targetProject;
+    if(chat.archivedAt) chat.archivedAt=0;
     const context=contextOf(chat.messages);
     const role={id:'free-chat',name:'自由对话',access:effectiveAccess,provider,model,effort};
-    const message={question:text.trim(),status:'running',provider,model,effort,access:effectiveAccess,answer:'',at:Date.now(),
+    const message={id:randomUUID(),question:text.trim(),status:'running',provider,model,effort,access:effectiveAccess,answer:'',at:Date.now(),
       accountId:chatAccount?.id,accountName:entry.accountName||tool.name};
     chat.messages.push(message);
     this.save(chat);
+    this.notify(chat.id,true);
     const ctrl=new AbortController();
     const signal=ctrl.signal;
     const job={chat,ctrl};
@@ -233,7 +301,7 @@ class FreeChat {
       };
       check();
       const result=await this.engine.adapters.runStep({role,project:runProject,chatAccount,signal,overrides:this.engine.overrides,
-        prompt,beforePrompt:check,onUpdate:update=>{if(update.text&&!signal.aborted)message.answer=update.text;}});
+        prompt,beforePrompt:check,onUpdate:update=>{if(update.text&&!signal.aborted){message.answer=update.text;this.notify(chat.id,false);}}});
       signal.throwIfAborted();
       if(effectiveAccess==='write') {
         if(!result.text?.trim()&&!result.files?.length)throw new Error('没有收到有效回复或文件改动。');
@@ -249,7 +317,12 @@ class FreeChat {
       if(!signal.aborted)message.error=String(err.message).replace(/https?:\/\/\S+/g,'[链接]').slice(0,350);
     }).finally(()=>{
       this.jobs.delete(chat.id);
-      this.save(chat);
+      try {
+        this.save(chat);
+      } catch(err) {
+        console.error('自由对话保存失败',err?.message || String(err));
+      }
+      this.notify(chat.id,true);
     });
     return chat;
   }
@@ -270,6 +343,8 @@ class FreeChat {
   }
   async close(){
     this.closed=true;
+    for(const timer of this.notifyTimers.values()) clearTimeout(timer);
+    this.notifyTimers.clear();
     for(const ctrl of this.probes)ctrl.abort();
     const jobs=[...this.jobs.values()];
     for(const job of jobs)job.ctrl.abort();

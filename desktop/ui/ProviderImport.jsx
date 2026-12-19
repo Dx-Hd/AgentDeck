@@ -1,8 +1,9 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Icon} from './components.jsx';
+import {formatIpcError} from './errors.mjs';
 import './provider-import.css';
 
-const errorText=e=>String(e?.message || e || '操作失败').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+const errorText=e=>formatIpcError(e,'操作失败');
 
 export function ProviderImport({api}) {
   const [candidate,setCandidate]=useState(null);

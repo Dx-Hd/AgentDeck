@@ -2,9 +2,10 @@ import React,{useEffect,useState} from 'react';
 import {Icon,timeText} from './components.jsx';
 import DiffPatch from './DiffPatch.jsx';
 import PluginDialog from './PluginDialog.jsx';
+import {formatIpcError} from './errors.mjs';
 import './adoption-undo.css';
 
-const message=error=>String(error?.message || error || '撤销未完成。').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+const message=error=>formatIpcError(error,'撤销未完成。');
 const versions=[['current','当前文件'],['adopted','采纳后'],['original','采纳前']];
 
 function UndoDialog({api,target,onClose,onApplied}) {

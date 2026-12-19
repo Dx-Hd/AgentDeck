@@ -95,13 +95,15 @@ async function deviceNetwork(network,{windowsOnly=false,iosOnly=false}={}) {
 }
 
 async function networkClient() {
-  try {
-    return await filesystem.readFile(path.join(__dirname,'device-network-client.js'),'utf8');
-  } catch(error) {
-    if(error.code!=='ENOENT') throw error;
-    const {buildDeviceClient}=await import('../scripts/build-device-network.mjs');
-    return buildDeviceClient();
+  for (const candidate of [
+    path.join(__dirname,'device-network-client.js'),
+    path.join(__dirname,'..','device-network-client.js'),
+  ]) {
+    try {return await filesystem.readFile(candidate,'utf8');}
+    catch(error) {if(error.code!=='ENOENT') throw error;}
   }
+  const {buildDeviceClient}=await import('../scripts/build-device-network.mjs');
+  return buildDeviceClient();
 }
 
 module.exports={listDevicePeers,deviceNetwork,networkClient};

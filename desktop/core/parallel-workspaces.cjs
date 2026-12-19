@@ -5,6 +5,7 @@ const path=require('node:path');
 const {createHash,randomUUID}=require('node:crypto');
 const {ProposalWorkspaces,developmentWorkspace:W}=require('./proposal-workspace.cjs');
 const {differences}=require('./workspace.cjs');
+const {renameWithRetry}=require('./fs-atomic.cjs');
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const order=list=>[...list].sort();
@@ -67,7 +68,7 @@ async function putManual(group,file,draft,bytes) {
   const handle=await fs.open(tmp,'wx',0o600);
   try {
     try {await handle.writeFile(bytes);await handle.sync();} finally {await handle.close();}
-    await fs.rename(tmp,target);
+    await renameWithRetry(tmp,target);
   } finally {await fs.rm(tmp,{force:true});}
 }
 
@@ -122,7 +123,7 @@ async function installPrivate(root,file,data,replace=false) {
   const parent=await parentDirectory(root,file),dest=path.join(root,file);
   if(!replace) {await fs.writeFile(dest,data.bytes,{flag:'wx',mode:data.mode | 0o600});return;}
   const tmp=path.join(parent,'.parallel-write-'+randomUUID());
-  try {await fs.writeFile(tmp,data.bytes,{flag:'wx',mode:data.mode | 0o600});await fs.rename(tmp,dest);}
+  try {await fs.writeFile(tmp,data.bytes,{flag:'wx',mode:data.mode | 0o600});await renameWithRetry(tmp,dest);}
   finally {await fs.rm(tmp,{force:true});}
 }
 
@@ -202,7 +203,7 @@ class ParallelWorkspaces {
           await W.checkedFolder(tmp,'views',true);await W.checkedFolder(tmp,'tests',true);
           await W.writeJSON(path.join(tmp,'group.json'),{version:1,id,project:loc.identity,branches:defs,identities,baseIdentity:W.identity(await W.statAt(seed)),...(trial?{trial:true}:{}),
             baseline:[...base],baseDigest:sha(JSON.stringify(order(base.keys()).map(name=>[name,base.get(name)])))});
-          await fs.rename(tmp,home);
+          await renameWithRetry(tmp,home);
         } finally {await fs.rm(tmp,{recursive:true,force:true});}
       }
       const group=await this.group(loc,id);
@@ -468,8 +469,8 @@ class ParallelWorkspaces {
     const tmp=await fs.mkdtemp(path.join(views,'building-'));
     try {
       await copyTree(tmp,plan.merged,plan.read);
-      if(modified) await fs.rename(directory,path.join(views,'edited-'+randomUUID()));
-      await fs.rename(tmp,directory);
+      if(modified) await renameWithRetry(directory,path.join(views,'edited-'+randomUUID()));
+      await renameWithRetry(tmp,directory);
     } finally {await fs.rm(tmp,{recursive:true,force:true});}
     return directory;
   }

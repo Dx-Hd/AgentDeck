@@ -1,9 +1,10 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Icon} from './components.jsx';
 import PluginDialog from './PluginDialog.jsx';
+import {formatIpcError} from './errors.mjs';
 import './conflict-editor.css';
 
-const cleanError=error=>String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const cleanError=error=>formatIpcError(error);
 const staleError=message=>/分支内容或冲突选择已变化|预览已更新|预览已经变化/.test(message);
 const sameText=(left,right)=>left && right && left.text===right.text && left.eol===right.eol && left.bom===right.bom;
 const textOf=source=>({text:source.text ?? '',eol:source.eol==='crlf'?'crlf':'lf',bom:Boolean(source.bom)});

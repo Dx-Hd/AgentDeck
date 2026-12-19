@@ -1,6 +1,6 @@
 'use strict';
 
-const {randomUUID}=require('node:crypto');
+const {PartitionPool}=require('./partition-pool.cjs');
 const {setTimeout:delay}=require('node:timers/promises');
 const {checkedBrowserSteps,parseExpectedCount}=require('./browser-steps.cjs');
 
@@ -52,12 +52,13 @@ function locate(step) {
   return {x,y};
 }
 
-function surface(BrowserWindow,href,visible) {
+function surface(BrowserWindow,href,visible,partition) {
   const origin=localUrl(href).origin;
   const win=new BrowserWindow({width:1100,height:740,useContentSize:true,show:false,skipTaskbar:!visible,paintWhenInitiallyHidden:true,backgroundColor:'#ffffff',title:'AgentDeck · 开发服务',
-    webPreferences:{partition:'agentdeck-local-'+randomUUID(),offscreen:!visible,sandbox:true,nodeIntegration:false,contextIsolation:true,webSecurity:true,disableDialogs:true,backgroundThrottling:false}});
+    webPreferences:{partition,offscreen:!visible,sandbox:true,nodeIntegration:false,contextIsolation:true,webSecurity:true,disableDialogs:true,backgroundThrottling:false}});
   win.removeMenu();
   const wc=win.webContents, session=wc.session;
+  try {if(typeof session?.removeAllListeners==='function') session.removeAllListeners('will-download');} catch {}
   const allowed=value=>{
     if (value==='about:blank') return true;
     try {const url=new URL(value);return url.origin===origin && !url.username && !url.password;} catch {return false;}
@@ -107,11 +108,19 @@ function waitForLayout(contents,timeout,signal) {
 }
 
 class LocalBrowser {
-  constructor(BrowserWindow) {this.BrowserWindow=BrowserWindow;this.windows=new Set();}
+  constructor(BrowserWindow) {this.BrowserWindow=BrowserWindow;this.windows=new Set();this.partitions=new PartitionPool('agentdeck-local');}
   create(href,visible) {
-    const win=surface(this.BrowserWindow,href,visible);
+    const partition=this.partitions.acquire();
+    let win;
+    try {win=surface(this.BrowserWindow,href,visible,partition);}
+    catch(error) {void this.partitions.release(partition,null);throw error;}
+    const session=win.webContents?.session;
+    let released=false;
     this.windows.add(win);
-    win.once('closed',()=>this.windows.delete(win));
+    win.once('closed',()=>{
+      this.windows.delete(win);
+      if(!released) {released=true;void this.partitions.release(partition,session);}
+    });
     return win;
   }
   async preview(raw) {

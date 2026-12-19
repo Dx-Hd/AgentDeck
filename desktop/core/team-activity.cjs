@@ -150,20 +150,21 @@ function* matchingThreads(store,selected) {
 class ActivityIndex {
   constructor(store) {
     this.store=store;
-    this.cache=new WeakMap();
+    this.cache=new Map();
     this.notices=new Map();
   }
   invalidate(thread) {
-    if(thread) this.cache.delete(thread);
-    else this.cache=new WeakMap();
+    if(thread) this.cache.delete(typeof thread==='string'?thread:thread.id);
+    else this.cache.clear();
     this.metrics?.invalidate(thread);
   }
   entry(thread) {
-    let entry=this.cache.get(thread);
+    const revision=this.store.journal?.known?.get(thread.id) ?? null;
+    let entry=this.cache.get(thread.id);
     const now=Date.now();
     // A paused worker emits no revision at its deadline. Keep the cached
     // presentation only while the clock stays between the same two deadlines.
-    if(!entry || entry.at!==thread.updatedAt || entry.project!==thread.project || entry.length!==thread.runs?.length ||
+    if(!entry || entry.revision!==revision || entry.at!==thread.updatedAt || entry.project!==thread.project || entry.length!==thread.runs?.length ||
         now<entry.from || now>=entry.until) {
       const runs=thread.runs.map(run=>evidenceRun(thread,run));
       const view=Object.create(thread,{runs:{value:runs}});
@@ -173,8 +174,9 @@ class ActivityIndex {
         if(deadline<=now) from=Math.max(from,deadline);
         else until=Math.min(until,deadline);
       }
-      entry={at:thread.updatedAt,project:thread.project,length:thread.runs.length,rows:activityRows(view),view,from,until};
-      this.cache.set(thread,entry);
+      entry={revision,at:thread.updatedAt,project:thread.project,length:thread.runs.length,rows:activityRows(view),view,from,until};
+      if(this.cache.size>=1000 && !this.cache.has(thread.id)) this.cache.delete(this.cache.keys().next().value);
+      this.cache.set(thread.id,entry);
     }
     return entry;
   }

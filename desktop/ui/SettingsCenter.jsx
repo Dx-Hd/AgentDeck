@@ -1,6 +1,7 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Icon} from './components.jsx';
 import Appearance from './Appearance.jsx';
+import {GLOBAL_AGENT_DRAFT_STORAGE_KEY,storageRead,storageRemove,storageWrite} from './preferences.mjs';
 import './settings-center.css';
 
 const NAV_GROUPS=[
@@ -8,8 +9,8 @@ const NAV_GROUPS=[
     id:'preferences',
     label:'偏好设置',
     items:[
-      {id:'appearance',icon:'tune',label:'外观',keywords:'主题 浅色 深色 跟随系统 强调色 字号 点阵 波浪 字体 关闭'},
-      {id:'general',icon:'settings',label:'常规',keywords:'发送 快捷键 enter ctrl 关闭 托盘 退出 开机 启动 休眠 波浪'},
+      {id:'appearance',icon:'tune',label:'外观',keywords:'主题 浅色 深色 跟随系统 强调色 字号 点阵 波浪 字体'},
+      {id:'general',icon:'settings',label:'常规',keywords:'发送 快捷键 enter ctrl 关闭 托盘 退出 开机 启动 休眠'},
       {id:'shortcuts',icon:'terminal',label:'快捷键',keywords:'keyboard shortcut 搜索 新建 设置 返回 发送'},
     ],
   },
@@ -53,15 +54,17 @@ function Segmented({value,options,onChange,disabled,label,testId}) {
   </div>;
 }
 
-function GlobalAgentSection({api,onOpenDataDir}) {
+function GlobalAgentSection({api,onOpenDataDir,draft=null,onDraftChange}) {
   const [data,setData]=useState(null);
-  const [content,setContent]=useState('');
+  const [content,setContent]=useState(()=>draft ?? '');
   const [applyToTeam,setApplyToTeam]=useState(true);
   const [applyToFreeChat,setApplyToFreeChat]=useState(true);
   const [readProjectAgentsMd,setReadProjectAgentsMd]=useState(true);
   const [saving,setSaving]=useState(false);
   const [status,setStatus]=useState('');
   const [error,setError]=useState('');
+  const draftRef=useRef(draft);
+  draftRef.current=draft;
 
   useEffect(()=>{
     let live=true;
@@ -69,7 +72,8 @@ function GlobalAgentSection({api,onOpenDataDir}) {
     api.globalAgentRead().then(res=>{
       if(!live) return;
       setData(res);
-      setContent(res.content||'');
+      if(draftRef.current!==null && draftRef.current!==undefined) setContent(draftRef.current);
+      else setContent(res.content||'');
       setApplyToTeam(Boolean(res.applyToTeam));
       setApplyToFreeChat(Boolean(res.applyToFreeChat));
       setReadProjectAgentsMd(res.readProjectAgentsMd!==false);
@@ -77,21 +81,44 @@ function GlobalAgentSection({api,onOpenDataDir}) {
     return ()=>{live=false;};
   },[api]);
 
-  async function save(patch={}) {
+  async function savePrefs(patch) {
+    if(!api?.globalAgentSave || saving) return;
+    setSaving(true);setError('');setStatus('');
+    try {
+      const next=await api.globalAgentSave(patch);
+      setData(next);
+      setApplyToTeam(Boolean(next.applyToTeam));
+      setApplyToFreeChat(Boolean(next.applyToFreeChat));
+      setReadProjectAgentsMd(next.readProjectAgentsMd!==false);
+      setStatus('设置已保存');
+    } catch(e) {
+      if(data) {
+        setApplyToTeam(Boolean(data.applyToTeam));
+        setApplyToFreeChat(Boolean(data.applyToFreeChat));
+        setReadProjectAgentsMd(data.readProjectAgentsMd!==false);
+      }
+      setError(errText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveContent() {
     if(!api?.globalAgentSave || saving) return;
     setSaving(true);setError('');setStatus('');
     try {
       const next=await api.globalAgentSave({
-        content:patch.content!==undefined?patch.content:content,
-        applyToTeam:patch.applyToTeam!==undefined?patch.applyToTeam:applyToTeam,
-        applyToFreeChat:patch.applyToFreeChat!==undefined?patch.applyToFreeChat:applyToFreeChat,
-        readProjectAgentsMd:patch.readProjectAgentsMd!==undefined?patch.readProjectAgentsMd:readProjectAgentsMd,
+        content,
+        applyToTeam,
+        applyToFreeChat,
+        readProjectAgentsMd,
       });
       setData(next);
       setContent(next.content||'');
       setApplyToTeam(Boolean(next.applyToTeam));
       setApplyToFreeChat(Boolean(next.applyToFreeChat));
       setReadProjectAgentsMd(next.readProjectAgentsMd!==false);
+      onDraftChange?.(null);
       setStatus('已保存到 AGENT.md');
     } catch(e) {
       setError(errText(e));
@@ -122,7 +149,7 @@ function GlobalAgentSection({api,onOpenDataDir}) {
           <small>在项目经理与各执行职位的提示词中附带 AGENT.md 内容（不越过当轮只读与安全边界）。</small>
         </div>
         <Switch label="应用于团队协作" testId="global-agent-team" checked={applyToTeam}
-          disabled={!data||saving} onChange={v=>{setApplyToTeam(v);save({applyToTeam:v});}}/>
+          disabled={!data||saving} onChange={v=>{setApplyToTeam(v);savePrefs({applyToTeam:v});}}/>
       </div>
       <div className="sc-row">
         <div className="sc-row-text">
@@ -130,7 +157,7 @@ function GlobalAgentSection({api,onOpenDataDir}) {
           <small>在自由对话每一轮回复前附带 AGENT.md 内容。</small>
         </div>
         <Switch label="应用于自由对话" testId="global-agent-free" checked={applyToFreeChat}
-          disabled={!data||saving} onChange={v=>{setApplyToFreeChat(v);save({applyToFreeChat:v});}}/>
+          disabled={!data||saving} onChange={v=>{setApplyToFreeChat(v);savePrefs({applyToFreeChat:v});}}/>
       </div>
       <div className="sc-row">
         <div className="sc-row-text">
@@ -138,7 +165,7 @@ function GlobalAgentSection({api,onOpenDataDir}) {
           <small>在团队协作和关联项目的自由对话中，自动读取项目根目录的 AGENTS.md（或 AGENT.md），让三大 CLI 遵循同一套项目规范。</small>
         </div>
         <Switch label="自动读取项目根目录 AGENTS.md" testId="global-agent-project" checked={readProjectAgentsMd}
-          disabled={!data||saving} onChange={v=>{setReadProjectAgentsMd(v);save({readProjectAgentsMd:v});}}/>
+          disabled={!data||saving} onChange={v=>{setReadProjectAgentsMd(v);savePrefs({readProjectAgentsMd:v});}}/>
       </div>
     </div>
     <div className="sc-card sc-editor-card">
@@ -149,19 +176,24 @@ function GlobalAgentSection({api,onOpenDataDir}) {
       <textarea className="sc-textarea" data-testid="global-agent-editor"
         placeholder="例如：&#10;- 默认使用简体中文回答&#10;- 修改代码前先确认影响范围，优先采用最小改动&#10;- 回复先给结论，再给关键文件和验证结果"
         value={content} maxLength={24000} disabled={!data||saving}
-        onChange={e=>{setContent(e.target.value);setStatus('');}}/>
+        onChange={e=>{
+          const next=e.target.value;
+          setContent(next);
+          setStatus('');
+          onDraftChange?.(data && next===(data.content||'')?null:next);
+        }}/>
       <div className="sc-editor-foot">
         {error?<span className="sc-error" role="alert">{error}</span>:
           status?<span className="sc-status" role="status">{status}</span>:
           <span className="sc-muted">{dirty?'有未保存的修改':'提示词单次注入上限为 12000 字。'}</span>}
         <button type="button" className="primary small-button" data-testid="global-agent-save"
-          disabled={!data||saving} onClick={()=>save()}>{saving?'保存中…':'保存'}</button>
+          disabled={!data||saving} onClick={()=>saveContent()}>{saving?'保存中…':'保存'}</button>
       </div>
     </div>
   </section>;
 }
 
-function GlobalMemorySection({api,userDataDir,onOpenDataDir}) {
+function GlobalMemorySection({api,userDataDir,databasePath,onOpenDataDir}) {
   const [items,setItems]=useState([]);
   const [useInFreeChat,setUseInFreeChat]=useState(true);
   const [loading,setLoading]=useState(true);
@@ -237,7 +269,7 @@ function GlobalMemorySection({api,userDataDir,onOpenDataDir}) {
       <div className="sc-row">
         <div className="sc-row-text">
           <strong>长期记忆存储位置</strong>
-          <small className="sc-mono">{userDataDir?userDataDir+'\\workspace.sqlite':'%APPDATA%\\AgentDeck\\workspace.sqlite'}</small>
+          <small className="sc-mono">{databasePath || (userDataDir?userDataDir+'\\workspace.sqlite':'%APPDATA%\\AgentDeck\\workspace.sqlite')}</small>
         </div>
         {onOpenDataDir && <button type="button" className="subtle small-button" onClick={onOpenDataDir}>
           <Icon name="folder" size={14}/>打开数据目录
@@ -317,6 +349,7 @@ export default function SettingsCenter({
   nightPower,
   version,
   userDataDir,
+  databasePath,
   executablePath,
   projects=[],
   onOpenProject,
@@ -324,10 +357,23 @@ export default function SettingsCenter({
   rolesView,
   toolsView,
   onOpenDataDir,
+  archivedTeamCount=0,
+  archivedFreeCount=0,
+  onOpenArchivedTeam,
+  onOpenArchivedFree,
+  onClearArchived,
   initialSection='appearance',
 }) {
   const [section,setSection]=useState(initialSection);
   const [query,setQuery]=useState('');
+  const [agentDraft,setAgentDraft]=useState(()=>storageRead(GLOBAL_AGENT_DRAFT_STORAGE_KEY));
+  useEffect(()=>{
+    const timer=setTimeout(()=>{
+      if(agentDraft===null) storageRemove(GLOBAL_AGENT_DRAFT_STORAGE_KEY);
+      else storageWrite(GLOBAL_AGENT_DRAFT_STORAGE_KEY,agentDraft);
+    },300);
+    return ()=>clearTimeout(timer);
+  },[agentDraft]);
   const q=query.trim().toLowerCase();
 
   const filteredGroups=useMemo(()=>{
@@ -360,6 +406,7 @@ export default function SettingsCenter({
             data-testid={'settings-nav-'+item.id}
             onClick={()=>setSection(item.id)}>
             <Icon name={item.icon} size={16}/><span>{item.label}</span>
+            {item.id==='agent' && agentDraft!==null && <span className="sc-unsaved-dot" title="有未保存的修改" aria-label="有未保存的修改"/>}
           </button>)}
         </div>)}
         {(filteredProjects.length>0 || !q) && <div className="sc-nav-group">
@@ -377,8 +424,7 @@ export default function SettingsCenter({
     </aside>
     <div className="sc-content">
       {section==='appearance' && <div className="sc-appearance-wrap">
-        <Appearance appearance={appearance} onChange={onAppearanceChange}
-          closeBehavior={closeBehavior} onCloseBehavior={onCloseBehavior} savingClose={savingClose}/>
+        <Appearance appearance={appearance} onChange={onAppearanceChange}/>
         <div className="sc-appearance-extra">
           <div className="sc-card">
             <div className="sc-row">
@@ -422,13 +468,6 @@ export default function SettingsCenter({
           </div>
           <div className="sc-row">
             <div className="sc-row-text">
-              <strong>点阵波浪背景</strong>
-              <small>在首页显示柔和动态点阵波浪背景。</small>
-            </div>
-            <Switch label="点阵波浪背景" checked={waves} onChange={onWavesChange}/>
-          </div>
-          <div className="sc-row">
-            <div className="sc-row-text">
               <strong>开机自动启动</strong>
               <small>{startupPreference?.supported?'随 Windows 登录自动启动工作台。':'仅在正式打包的 Windows 安装/便携位置可用。'}</small>
             </div>
@@ -457,6 +496,7 @@ export default function SettingsCenter({
             ['换行',sendShortcut==='ctrl+enter'?'Enter':'Shift + Enter'],
             ['新建对话','Ctrl + N'],
             ['搜索历史','Ctrl + K'],
+            ['侧栏搜索','/'],
             ['打开设置','Ctrl + ,'],
             ['返回 / 关闭弹层','Esc'],
           ].map(([label,keys])=><div className="sc-row" key={label}>
@@ -466,8 +506,8 @@ export default function SettingsCenter({
         </div>
       </section>}
 
-      {section==='agent' && <GlobalAgentSection api={api} onOpenDataDir={onOpenDataDir}/>}
-      {section==='memory' && <GlobalMemorySection api={api} userDataDir={userDataDir} onOpenDataDir={onOpenDataDir}/>}
+      {section==='agent' && <GlobalAgentSection api={api} onOpenDataDir={onOpenDataDir} draft={agentDraft} onDraftChange={setAgentDraft}/>}
+      {section==='memory' && <GlobalMemorySection api={api} userDataDir={userDataDir} databasePath={databasePath} onOpenDataDir={onOpenDataDir}/>}
       {section==='roles' && <div className="sc-embedded">{rolesView}</div>}
       {section==='tools' && <div className="sc-embedded">{toolsView}</div>}
 
@@ -495,7 +535,7 @@ export default function SettingsCenter({
           <div className="sc-row">
             <div className="sc-row-text">
               <strong>数据库文件（含团队任务、自由对话、四层经验）</strong>
-              <small className="sc-mono">{userDataDir?userDataDir+'\\workspace.sqlite':'—'}</small>
+              <small className="sc-mono">{databasePath || (userDataDir?userDataDir+'\\workspace.sqlite':'—')}</small>
             </div>
           </div>
           <div className="sc-row">
@@ -508,6 +548,20 @@ export default function SettingsCenter({
             <div className="sc-row-text">
               <strong>程序路径</strong>
               <small className="sc-mono">{executablePath||'—'}</small>
+            </div>
+          </div>
+        </div>
+        <div className="sc-subhead"><h3>已归档对话</h3></div>
+        <div className="sc-card" data-testid="settings-archived-card">
+          <div className="sc-row">
+            <div className="sc-row-text">
+              <strong>归档统计</strong>
+              <small>团队协作 {archivedTeamCount} 条 · 自由对话 {archivedFreeCount} 条（归档保留完整内容，可在历史搜索中查找）。</small>
+            </div>
+            <div className="sc-exp-actions">
+              {onOpenArchivedTeam && <button type="button" className="subtle small-button" data-testid="settings-open-archived-team" onClick={onOpenArchivedTeam}>查看团队归档</button>}
+              {onOpenArchivedFree && <button type="button" className="subtle small-button" data-testid="settings-open-archived-free" onClick={onOpenArchivedFree}>查看自由归档</button>}
+              {onClearArchived && (archivedTeamCount+archivedFreeCount>0) && <button type="button" className="subtle small-button sc-danger-text" data-testid="settings-clear-archived" onClick={onClearArchived}>清空已归档</button>}
             </div>
           </div>
         </div>

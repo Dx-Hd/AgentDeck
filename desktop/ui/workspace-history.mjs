@@ -1,6 +1,7 @@
 import {applyDetailPatch} from './stream-detail.mjs';
+import {formatIpcError} from './errors.mjs';
 
-const cleanError=err=>String(err?.message || err || '读取对话失败。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const cleanError=err=>formatIpcError(err,'读取对话失败。');
 const sameProject=(a,b)=>Boolean(a && b) && a.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase()===b.replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 const revisionOf=data=>Number.isSafeInteger(data?.revision)?data.revision:0;
 

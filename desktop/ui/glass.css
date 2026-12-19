@@ -1,31 +1,6 @@
 :root {
   font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-  --surface: light-dark(#f4f6fa, #12151e);
-  --sidebar: light-dark(#e9eef6, #141924);
-  --raised: light-dark(#fcfdff, #1e2533);
-  --hover: light-dark(#e4eaf5, #263042);
-  --selected: light-dark(#dbe7fa, #233551);
-  --border: light-dark(#cbd5e5, #333e51);
-  --border-subtle: light-dark(#dce3ee, #272f3f);
-  --border-strong: light-dark(#9fadc3, #5a6a85);
-  --text: light-dark(#192233, #eef2fb);
-  --text-secondary: light-dark(#414e63, #c0cadd);
-  --text-muted: light-dark(#526178, #9eacc3);
-  --disabled-bg: light-dark(#e0e7f1, #283345);
-  --disabled-text: light-dark(#5d6c81, #a1abc1);
-  --message-bg: light-dark(#e1ebf8, #23324a);
-  --code-bg: light-dark(#e9eff7, #171f2f);
-  --scroll-thumb: light-dark(#b2c0d5, #536683);
-
   --glass-blue: light-dark(#345da7, #a8c4ff);
-  --glass-highlight: light-dark(#fffffff0, #bed0fa19);
-  --glass-edge: light-dark(#a2b1ca85, #91a6d32e);
-  --glass-ambient: light-dark(#acbef259, #4268a745);
-  --glass-depth: light-dark(#a9bdd63b, #354f842c);
-  --glass-panel: light-dark(#f9fbfff0, #1c2331f2);
-  --glass-frame: light-dark(#f7f9fce3, #141922e8);
-  --glass-inset: light-dark(#f7f9fdd9, #151b26ee);
-  --glass-shadow: light-dark(#34456515, #070a125c);
   --glass-radius: 16px;
   --glass-control-radius: 9px;
 
@@ -400,6 +375,9 @@
   :is(.topbar, .project-panel-bar, .appearance-page, .appearance-theme-grid,
       .tool-card .connection-check[data-state]) {
     background: var(--surface);
+    backdrop-filter: none;
+  }
+  .plugin-dialog::backdrop {
     backdrop-filter: none;
   }
 }

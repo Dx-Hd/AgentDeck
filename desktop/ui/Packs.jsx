@@ -2,6 +2,7 @@ import React, {useRef, useState} from 'react';
 import {Icon, useProviderName} from './components.jsx';
 import PluginDialog from './PluginDialog.jsx';
 import PackExport from './PackExport.jsx';
+import {formatIpcError} from './errors.mjs';
 import './packs.css';
 
 export function PackOrigin({item,onOpen,testId}) {
@@ -82,7 +83,7 @@ export default function Packs({packs,plugins,workflows,tools,api,selected,onSele
     if(lock.current) return;
     lock.current=true;setBusy(true);setError('');setNotice('');
     try {const message=await task();if(typeof message==='string') setNotice(message);}
-    catch(problem) {setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,''));}
+    catch(problem) {setError(formatIpcError(problem));}
     finally {lock.current=false;setBusy(false);}
   }
   function close() {setReview(null);setExporting(false);setConfirm(null);setError('');}

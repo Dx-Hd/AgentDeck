@@ -217,6 +217,23 @@ class ProjectPreview {
     } finally {await handle.close();}
   }
 
+  async revoke(project) {
+    if (typeof project !== 'string' || !project.trim()) return false;
+    const candidates=new Set([path.resolve(project)]);
+    try {candidates.add(await fs.realpath(project));} catch {}
+    const key=value=>process.platform==='win32'?value.toLowerCase():value;
+    const keys=new Set([...candidates].map(key));
+    let revoked=false;
+    for (const [root,token] of [...this.byProject.entries()]) {
+      if (keys.has(key(root))) {
+        this.byProject.delete(root);
+        this.byToken.delete(token);
+        revoked=true;
+      }
+    }
+    return revoked;
+  }
+
   async close() {
     this.closed=true;
     this.byProject.clear();

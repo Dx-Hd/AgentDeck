@@ -49,6 +49,7 @@ const {CliCompatibility} = require('./core/cli-compatibility.cjs');
 const {ManifestIntake,writeManifest} = require('./core/manifest-intake.cjs');
 const {directory,ensureSample,within,projectFileReferences} = require('./core/workspace.cjs');
 const {ProjectPreview} = require('./core/preview.cjs');
+const {terminateProcessTree} = require('./core/process-tree.cjs');
 const {LocalBrowser} = require('./core/local-browser.cjs');
 const {ProjectCommands} = require('./core/project-commands.cjs');
 const {ProjectVerification} = require('./core/project-verification.cjs');
@@ -126,7 +127,7 @@ function workspaceSettings() {
     ...relayDisplay(),
     compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference,
     nightPower:nightPower?.snapshot() ?? null,closeBehavior:closeBehavior(),sendShortcut:sendShortcut(),
-    userDataDir:app.getPath('userData'),executablePath:app.getPath('exe'),launchNotice,features,windowVisible:visibleWorkbench()};
+    userDataDir:app.getPath('userData'),databasePath:path.join(dataDir,'workspace.sqlite'),executablePath:app.getPath('exe'),launchNotice,features,windowVisible:visibleWorkbench()};
 }
 function snapshot() {return {...engine.snapshot(),...workspaceSettings()};}
 function windowColor() {
@@ -327,6 +328,18 @@ function registerHandlers() {
   ipcMain.on('deck:initialAppearance',event=>{
     event.returnValue = window && event.sender===window.webContents && event.senderFrame===window.webContents.mainFrame ? appearance() : null;
   });
+  const assertRegisteredFreeProject=(project?:string,chatId?:string)=>{
+    if(typeof project!=='string' || !project.trim()) return;
+    const key=projectTeamKey(project);
+    const known=[...(store?.selectedProjects || []),engine?.project || ''].filter(Boolean).map((item:string)=>projectTeamKey(item));
+    if(known.includes(key)) return;
+    if(chatId) {
+      let existing='';
+      try { existing=freeChat.read(chatId)?.project || ''; } catch {}
+      if(existing && projectTeamKey(existing)===key) return;
+    }
+    throw new Error('请先在工作台添加该项目文件夹后再关联自由对话。');
+  };
   const handlers={
     snapshot:()=>snapshot(),
     workspaceState:()=>feed.state(),
@@ -340,18 +353,31 @@ function registerHandlers() {
       store.set('sendShortcut',value);
       broadcastSettings(()=>({sendShortcut:value}));
     },
-    chatHistory:()=>freeChat.list(),
+    chatHistory:(options?:{includeArchived?:boolean})=>freeChat.list(options),
+    chatArchive:(ref:{id:string;archived?:boolean})=>freeChat.archive(ref?.id,ref?.archived!==false),
     chatRead:(id:string)=>freeChat.read(id),
     chatOptions:value=>freeChat.options(value),
-    chatStart:value=>freeChat.start(value),
+    chatStart:value=>{
+      if(typeof value?.project==='string' && value.project.trim()) assertRegisteredFreeProject(value.project,value.id);
+      return freeChat.start(value);
+    },
     chatStop:(id:string)=>{freeChat.jobs.get(id)?.ctrl.abort();},
     chatConvert:value=>freeChat.convert(value),
     chatRename:(ref:{id:string;title:string})=>freeChat.rename(ref?.id,ref?.title),
     chatDelete:(id:string)=>freeChat.remove(id),
-    chatSetProject:(ref:{id:string;project:string})=>freeChat.setProject(ref?.id,ref?.project),
+    chatSetProject:(ref:{id:string;project:string})=>{
+      if(typeof ref?.project==='string' && ref.project.trim()) assertRegisteredFreeProject(ref.project,ref.id);
+      return freeChat.setProject(ref?.id,ref?.project);
+    },
     chatOpenFile:async(ref:{id:string;file?:string})=>{
-      const target=freeChat.resolveProjectFile(ref?.id,ref?.file||'');
-      const error=await shell.openPath(target);
+      const file=typeof ref?.file==='string'?ref.file.trim():'';
+      const target=freeChat.resolveProjectFile(ref?.id,file);
+      const root=freeChat.resolveProjectFile(ref?.id,'');
+      const realRoot=await fs.promises.realpath(root);
+      const realTarget=await fs.promises.realpath(target);
+      if(!within(realRoot,realTarget)) throw new Error('只能访问当前关联项目内的文件。');
+      if(file) { shell.showItemInFolder(realTarget); return; }
+      const error=await shell.openPath(realTarget);
       if(error) throw new Error(error);
     },
     chatFileDiff:(ref:{id:string;file:string})=>freeChat.fileDiff(ref?.id,ref?.file),
@@ -388,7 +414,7 @@ function registerHandlers() {
     eventPolicy:request=>engine.inbox.control(request),
     refreshInbox:query=>engine.inbox.refresh(query,{fromUI:true}),
     decideInbox:request=>engine.inbox.decide(request,{fromUI:true}),
-    taskBoard:options=>getTaskBoard(store.threads.values(),options,store.removedProjects,{
+    taskBoard:options=>getTaskBoard(store.threads.detachedValues(),options,store.removedProjects,{
       projectTeam:(project:string)=>store.projectTeam(project),
       roles:store.roles,
       tools:engine.tools,
@@ -456,6 +482,18 @@ function registerHandlers() {
     },
     threadDetail:(ref:{threadId:string})=>feed.detail(ref),
     selectedDetail:(ref:{threadId:string;cursor?:string})=>feed.selectedDetail(ref),
+    threadArchive:(ref:{threadId:string;archived?:boolean})=>engine.archiveThread(ref?.threadId,ref?.archived!==false),
+    threadDelete:(ref:{threadId:string})=>{
+      let imageIds:string[]=[];
+      try {
+        const target=ref?.threadId?engine.store.threads.get(ref.threadId):null;
+        imageIds=(target?.runs || []).flatMap((run:{verifications?:Array<{id?:string;hasImage?:boolean}>})=>
+          (run.verifications || []).filter(item=>item?.hasImage && item?.id).map(item=>String(item.id)));
+      } catch {}
+      const deleted=engine.deleteThread(ref?.threadId);
+      if(deleted && imageIds.length) void verification?.deleteImages(imageIds).catch(()=>{});
+      return deleted;
+    },
     searchHistory:(ref:{query:string;kind?:string;project?:string;offset?:number;limit?:number})=>historySearch.query(ref,{latest:true}),
     chooseDirectory,
     verificationInfo:(ref:Partial<RunRef>={})=>verification.info(currentProject(ref.threadId),ref),
@@ -635,6 +673,7 @@ function registerHandlers() {
       if (removed) {
         engine.inbox.removeProject(project);
         devices.removeProject(project);
+        void preview.revoke(project).catch(()=>{});
         if(handoff.transport.session?.root===project || handoff.opened?.key===projectTeamKey(project)) void handoff.close();
         automations.arm();
       }
@@ -717,12 +756,19 @@ function registerHandlers() {
     visualAccept:(value: {threadId:string;proposalId:string})=>engine.visualAccept(value),
     acceptNamedDraft:(value: RunRef & {version:string})=>engine.acceptNamedDraft(value),
     visualDiff:(value: {threadId:string;proposalId:string})=>engine.visualDiff(value),
-    visualDiscard:(value: {threadId:string;proposalId:string})=>engine.visualDiscard(value),
+    visualDiscard:async(value: {threadId:string;proposalId:string})=>{
+      const draftDir=value?.threadId && value?.proposalId
+        ? await engine.visualProject(value.threadId,value.proposalId).catch(()=>'')
+        : '';
+      const result=engine.visualDiscard(value);
+      if(draftDir) await preview.revoke(draftDir).catch(()=>{});
+      return result;
+    },
     cancel:(value: RunRef)=>engine.cancel(value),
     retry:(value: RunRef & {stepId: string; expectedAttempt?: number; modelOverride?: ModelChoice; previewNote?: string;
       reviewEvidence?: string; verificationId?: string; useProjectConflictFallback?: boolean})=>engine.retry(value)
   };
-  const guarded=new Set(['chatConvert','verificationStartServer','verifyProject','verifyCriteria','verificationContinueReview','verificationReReview',
+  const guarded=new Set(['chatConvert','threadDelete','verificationStartServer','verifyProject','verifyCriteria','verificationContinueReview','verificationReReview',
     'recheckRequiredTest','parallelSaveConflictText','parallelRecheckBranch','parallelVerify','parallelAccept','parallelDiscard',
     'adoptionUndoApply','visualSubmit','visualAccept','visualDiscard','acceptNamedDraft','gitDeliveryCommit','gitDeliveryPush',
     'gitDeliveryPullRequest','gitDeliveryRepair','changeGoal','retry','transferRunStep','recheckDelivery','remediateDelivery',
@@ -762,7 +808,9 @@ async function open() {
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir,store.relayLock),observeDraft);
   globalInstructions=require('./core/global-instructions.cjs').createGlobalInstructions(store,dataDir);
   engine.globalInstructions=globalInstructions;
-  freeChat=new (require('./core/free-chat.cjs').FreeChat)(engine,agyAccounts,globalInstructions);
+  freeChat=new (require('./core/free-chat.cjs').FreeChat)(engine,agyAccounts,globalInstructions,dataDir,id=>{
+    if(window && !window.isDestroyed()) window.webContents.send('deck:freeChat',{id});
+  });
   engine.goalTrial=features.longGoals;
   engine.gitDelivery=new GitDelivery();
   engine.inbox=new EventInbox(engine,{trial:features.eventSync,publicOnly:features.publicEventSync && !features.eventSync,
@@ -773,7 +821,8 @@ async function open() {
   engine.goalCommands=verification.commands;
   relay=new TaskRelay(engine,(project:string)=>overlaps(devices.session?.project,project) ||
     [...guardedCalls.values()].some(root=>overlaps(root,project)) ||
-    [...verification.commands.active].some(job=>!job.done && overlaps(job.root,project)));
+    [...verification.commands.active].some(job=>!job.done && overlaps(job.root,project)) ||
+    [...(freeChat?.jobs?.values() || [])].some(job=>job.chat.project && job.chat.messages.at(-1)?.access==='write' && overlaps(job.chat.project,project)));
   handoff=new RelayWorkbench(relay,new RelayTransfer(relay),{trial:features.handoff,projectMode:features.projectHandoff});
   engine.relayRecoveryOnly=!handoff.enabled && !handoff.projectMode;
   engine.assertRelayAccess=(project:string)=>handoff.assertAccess(project);
@@ -902,7 +951,7 @@ async function closeWorkbench() {
     closePart(()=>nightPower?.close()),
     closePart(()=>lifecycle?.close()),
     closePart(()=>tray?.destroy()),
-    ...Array.from(loginChildren.values(),child=>closePart(()=>child.kill())),
+    ...Array.from(loginChildren.values(),child=>closePart(()=>terminateProcessTree(child))),
     closePart(()=>automations?.stop()),
   ];
   tray=null;

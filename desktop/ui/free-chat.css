@@ -13,6 +13,10 @@
 .free-chat .free-author { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin:18px 0 8px; font-size:13px; }
 .free-chat .free-author strong { font-weight:600; }
 .free-chat .free-author small,.free-chat .free-status { color:var(--text-muted); font-size:12px; }
+.free-chat .free-status.is-running { display:inline-flex; align-items:center; gap:7px; margin-top:4px; color:var(--text-secondary); }
+.free-chat .free-turn-actions { display:flex; align-items:center; gap:10px; margin-top:8px; }
+.free-chat .free-turn-actions .link-btn { color:var(--text-muted); }
+.free-chat .free-turn-actions .link-btn:hover:not(:disabled) { color:var(--accent); }
 .free-chat .free-access-pill { font-size:11px; padding:1px 7px; border-radius:99px; background:var(--warning-bg); color:var(--warning); border:1px solid var(--border); }
 .free-chat .free-files { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:10px; font-size:12px; color:var(--text-secondary); }
 .free-chat .free-files code { font-family:"Cascadia Code",Consolas,monospace; font-size:11.5px; padding:2px 6px; border-radius:5px; background:var(--code-bg); border:1px solid var(--border-subtle); }
@@ -50,7 +54,7 @@
 .free-project-wrap { position:relative; flex:0 1 auto; min-width:0; }
 .studio .free-project-btn { max-width:min(260px,45vw); }
 .free-project-menu {
-  position:fixed; z-index:1600;
+  position:fixed; z-index:var(--z-modal);
   min-width:210px; max-width:min(340px,calc(100vw - 24px));
   overflow-y:auto; overscroll-behavior:contain; padding:5px; border-radius:12px;
   border:1px solid var(--border); background:var(--raised);
@@ -96,7 +100,7 @@
 .free-account-chip:hover:not(:disabled) { background:var(--hover); color:var(--text); }
 
 .free-model-popover {
-  position:fixed; z-index:1600;
+  position:fixed; z-index:var(--z-modal);
   display:flex; flex-direction:column; overflow:hidden;
   box-sizing:border-box; padding:8px; gap:6px;
   border-radius:14px; border:1px solid var(--border);

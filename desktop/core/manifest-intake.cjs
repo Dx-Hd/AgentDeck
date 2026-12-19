@@ -5,6 +5,7 @@ const fs=require('node:fs/promises');
 const {lstatSync,unlinkSync}=require('node:fs');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
+const {renameWithRetry}=require('./fs-atomic.cjs');
 const limit=256*1024;
 
 async function writeManifest(file,value,{maxBytes,relayLock}={}) {
@@ -58,13 +59,7 @@ async function writeUtf8File(file,body,{exclusive=false,relayLock,assertDestinat
       return;
     }
     // Windows can briefly hold the destination open while another reader closes its handle.
-    for (let attempt=0;;attempt++) {
-      try {await fs.rename(staging,file);break;}
-      catch (error) {
-        if (process.platform!=='win32' || !['EPERM','EACCES','EBUSY'].includes(error.code) || attempt>=5) throw error;
-        await delay(15 * 2**attempt);
-      }
-    }
+    await renameWithRetry(staging,file);
   } finally {
     if(!assertDestination) await fs.rm(staging,{force:true});
     // A different directory may now contain an unrelated file with the

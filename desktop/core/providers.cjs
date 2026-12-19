@@ -39,6 +39,36 @@ function usable(candidate) {
   catch { return false; }
 }
 
+async function usableAsync(candidate) {
+  if (!candidate || (windows && path.extname(candidate).toLowerCase() !== '.exe')) return false;
+  if (!fs.promises?.access || !fs.promises?.stat) return usable(candidate);
+  try {
+    await fs.promises.access(candidate, windows ? fs.constants.F_OK : fs.constants.X_OK);
+    return (await fs.promises.stat(candidate)).isFile();
+  } catch { return false; }
+}
+
+async function usableNpmCodexAsync(candidate) {
+  if (!await usableAsync(candidate)) return false;
+  const info = await fs.promises.stat(candidate), fingerprint = `${info.size}/${info.mtimeMs}`;
+  const old = npmVersions.get(candidate);
+  if (old?.fingerprint === fingerprint) return old.valid;
+  let valid = false;
+  try {
+    const { stdout } = await exec(candidate, ['--version'], { windowsHide: true, timeout: 3500, encoding: 'utf8' });
+    valid = codexVersion.test(stdout);
+  } catch { /* An interrupted npm update can leave an incomplete executable. */ }
+  npmVersions.set(candidate, { fingerprint, valid });
+  return valid;
+}
+
+async function registeredCodexPackagesAsync() {
+  try {
+    const { stdout } = await exec(...codexPackageCommand());
+    return parseCodexPackages(stdout);
+  } catch { return []; }
+}
+
 function usableNpmCodex(candidate) {
   if (!usable(candidate)) return false;
   const info = fs.statSync(candidate), fingerprint = `${info.size}/${info.mtimeMs}`;
@@ -206,8 +236,67 @@ function resolveBinary(provider, override, recover = recoverCodexPackage) {
   return binary ? { path: binary } : null;
 }
 
+async function findBinaryAsync(provider, override) {
+  return (await resolveBinaryAsync(provider, override))?.path ?? null;
+}
+
 async function resolveBinaryAsync(provider, override, force = false) {
-  return resolveBinary(provider, override, selected => recoverCodexPackageAsync(selected, force));
+  if (!Object.hasOwn(labels, provider)) return null;
+  if (override) {
+    return resolveBinary(provider, override, selected => recoverCodexPackageAsync(selected, force));
+  }
+  const binary = await findAutomaticBinaryAsync(provider);
+  return binary ? { path: binary } : null;
+}
+
+async function findAutomaticBinaryAsync(provider) {
+  const short = provider === 'codex' ? 'codex' : 'agy';
+  const executable = `${short}${windows ? '.exe' : ''}`;
+  const dirs = (process.env.PATH || '').split(path.delimiter).map(dir => dir.replace(/^"(.*)"$/, '$1')).filter(dir => path.isAbsolute(dir));
+  const home = os.homedir(), local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  dirs.push(path.join(home, '.local', 'bin'), path.join(home, '.' + short, 'bin'));
+  if (windows && provider === 'antigravity') dirs.push(path.join(local, 'agy', 'bin'), path.join(local, 'agy'), path.join(local, 'Programs', 'agy', 'bin'));
+  let found;
+  for (const dir of dirs) {
+    const candidate = path.join(dir, executable);
+    if (await usableAsync(candidate)) { found = candidate; break; }
+  }
+  if (!windows || provider !== 'codex') return found || null;
+  if (found && !/[\\/]WindowsApps[\\/]/i.test(found)) return found;
+
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const triple = `${arch}-pc-windows-msvc`;
+  if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
+  for (const dir of dirs) {
+    const npm = path.join(dir, 'node_modules', '@openai');
+    const packageName = `codex-win32-${process.arch}`;
+    for (const base of [path.join(npm, 'codex'), path.join(npm, 'codex', 'node_modules', '@openai', packageName), path.join(npm, packageName)]) {
+      for (const subdir of ['bin', 'codex']) {
+        const native = path.join(base, 'vendor', triple, subdir, 'codex.exe');
+        if (await usableNpmCodexAsync(native)) return native;
+      }
+    }
+  }
+  if (found) return found;
+  const appDirs = [path.join(local, 'Microsoft', 'WindowsApps'), path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps')];
+  for (const base of appDirs) {
+    let packages;
+    try { packages = (await fs.promises.readdir(base)).filter(name => /^OpenAI\.Codex_/i.test(name)); } catch { continue; }
+    packages.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const name of packages) {
+      for (const suffix of [codexResource, ['codex.exe']]) {
+        const native = path.join(base, name, ...suffix);
+        if (await usableAsync(native)) return native;
+      }
+    }
+  }
+  if (await usableAsync(lastAppPackage)) return lastAppPackage;
+  for (const {InstallLocation:location} of await registeredCodexPackagesAsync()) {
+    if (typeof location !== 'string' || !path.isAbsolute(location)) continue;
+    const native = path.join(location, ...codexResource);
+    if (await usableAsync(native)) { lastAppPackage = native; return native; }
+  }
+  return null;
 }
 
 function findAutomaticBinary(provider) {
@@ -313,7 +402,9 @@ async function runStep({ agyProfile,role, project, prompt, sessionId, signal, ov
   if(namedScope && (role.provider!=='codex' || root!==namedScope.directory ||
       within(namedScope.original,root) || within(root,namedScope.original))) throw new Error('具名草稿的实际执行目录或工具无效。');
   quotaHandoff?.assertCurrent();
-  const binary = findBinary(role.provider, overrides[role.provider]);
+  const resolved = await resolveBinaryAsync(role.provider, overrides[role.provider]);
+  const binary = resolved?.path;
+  if (signal?.aborted) throw abortError();
   if (!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请在设置中安装或选择正确的可执行文件。`);
   const runner = role.provider === 'codex' ? runCodex : runAntigravity;
   return runner({ agyProfile,binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope });
@@ -323,7 +414,9 @@ async function sessionOperation({agyProfile,role,project,sessionId,overrides={},
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels,role.provider) || !['read','write'].includes(role.access) || typeof sessionId!=='string' || !sessionId) throw new Error('请选择有有效 CLI 会话的步骤。');
   const root=await directory(project);
-  const binary=findBinary(role.provider,overrides[role.provider]);
+  const resolved=await resolveBinaryAsync(role.provider,overrides[role.provider]);
+  const binary=resolved?.path;
+  if(signal?.aborted) throw abortError();
   if(!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请检查工具连接。`);
   const operation=role.provider==='codex'?codex:antigravity;
   beforeCompact?.();
@@ -459,6 +552,7 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
     resolveModelBinary(id,override) {
       return resolveBinaryAsync(id,override);
     },
+    findBinaryAsync,
     readCodexRateLimits,
     loginCommand(id,override) {
       if(!builtin(id)) throw new Error('请在该 CLI 自己的登录界面完成授权。');
@@ -505,5 +599,5 @@ async function exportProviderExample(destination,templateDir) {
   }
 }
 
-module.exports = {findBinary,probeTools,runStep,listModels,compactContext,readContext,createProviders,exportProviderExample,
+module.exports = {findBinary,findBinaryAsync,probeTools,runStep,listModels,compactContext,readContext,createProviders,exportProviderExample,
   bundledProviderSelection,bundledProviderManifest};

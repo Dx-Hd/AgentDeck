@@ -206,10 +206,10 @@ function reportFor(batches,by) {
 }
 
 class EfficiencyIndex {
-  constructor(store) {this.store=store;this.cache=new WeakMap();this.report=null;}
+  constructor(store) {this.store=store;this.cache=new Map();this.report=null;}
   invalidate(thread) {
-    if(thread) this.cache.delete(thread);
-    else this.cache=new WeakMap();
+    if(thread) this.cache.delete(typeof thread==='string'?thread:thread.id);
+    else this.cache.clear();
     this.report=null;
   }
   query(query={}) {
@@ -218,13 +218,18 @@ class EfficiencyIndex {
     const filter=projectFilter(this.store,query.project);
     const batches=[],now=Date.now();
     for(const thread of matchingThreads(this.store,filter)) {
-      let cached=this.cache.get(thread);
-      if(!cached || cached.at!==thread.updatedAt || cached.project!==thread.project || cached.length!==thread.runs?.length ||
+      const revision=this.store.journal?.known?.get(thread.id) ?? null;
+      let cached=this.cache.get(thread.id);
+      if(!cached || cached.revision!==revision || cached.at!==thread.updatedAt || cached.project!==thread.project || cached.length!==thread.runs?.length ||
           now<cached.observedAt || now>=cached.refreshAt) {
-        cached={at:thread.updatedAt,project:thread.project,length:thread.runs?.length,...samplesFor(thread,now)};
-        this.cache.set(thread,cached);
+        cached={revision,at:thread.updatedAt,project:thread.project,length:thread.runs?.length,...samplesFor(thread,now)};
+        if(this.cache.size>=1000 && !this.cache.has(thread.id)) this.cache.delete(this.cache.keys().next().value);
+        this.cache.set(thread.id,cached);
       }
       if(cached.samples.length) batches.push(cached.samples);
+    }
+    if(typeof this.store.threads.has==='function') {
+      for(const id of this.cache.keys()) if(!this.store.threads.has(id)) this.cache.delete(id);
     }
     // Recheck project visibility on every page. Only reuse the previous report
     // if every contributing thread still has the same summary, in the same order.

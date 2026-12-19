@@ -1,4 +1,4 @@
-import React from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {Badge} from './affectui/index.jsx';
 
 const shapes = {
@@ -38,6 +38,9 @@ const shapes = {
   search: <><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 5 5"/></>,
   more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
   pin: <><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></>,
+  archive: <><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></>,
+  restore: <><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></>,
+  trash: <><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></>,
 };
 
 export function Icon({name,size=18,className=''}) {
@@ -46,6 +49,11 @@ export function Icon({name,size=18,className=''}) {
 
 export function Mark({large=false}) {
   return <span className={'deck-mark'+(large?' large':'')} aria-hidden="true"><img src="./studio/snowflake.png" alt="" draggable={false}/></span>;
+}
+
+export function SnowflakeSpinner({size=15,className=''}) {
+  return <img className={'snowflake-spinner'+(className?' '+className:'')} src="./studio/snowflake.png"
+    width={size} height={size} alt="" aria-hidden="true" draggable={false}/>;
 }
 
 const defaultTools=[{id:'codex',name:'Codex'},{id:'antigravity',name:'Antigravity'}];
@@ -81,12 +89,16 @@ export function StateLabel({state}) {
   return <Badge className={'state state-'+state} tone={stateTones[state] || 'neutral'} dot>{stateName(state)}</Badge>;
 }
 
+const timeFmtToday=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+const timeFmtDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+
 export function timeText(value) {
   if (!value) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
-  const today = new Date().toDateString()===date.toDateString();
-  return new Intl.DateTimeFormat('zh-CN',today?{hour:'2-digit',minute:'2-digit',hour12:false}:{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(date);
+  const now = new Date();
+  const sameDay = date.getFullYear()===now.getFullYear() && date.getMonth()===now.getMonth() && date.getDate()===now.getDate();
+  return (sameDay ? timeFmtToday : timeFmtDate).format(date);
 }
 
 export function EmptyNote({icon,title,children}) {
@@ -101,14 +113,43 @@ const windowsTarget = character => {
 const windowsAngleTarget = windowsTarget(String.raw`[^\\/:<>"|?*\x00-\x1f]`);
 const windowsBareTarget = windowsTarget(String.raw`[^\\/:<>"|?*\s()]`);
 const fileTarget = String.raw`<file:\/\/[^>\n]+>|file:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+?|<${windowsAngleTarget}>|${windowsBareTarget}`;
-const inlinePieces = new RegExp(String.raw`(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:${fileTarget})\))`, 'gi');
+const inlinePieces = new RegExp(String.raw`(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:${fileTarget})\)|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*))`, 'gi');
+
+function CopyCodeButton({text}) {
+  const [copied,setCopied]=useState(false);
+  const timer=useRef(null);
+  useEffect(()=>()=>{if(timer.current) clearTimeout(timer.current);},[]);
+  async function handleCopy() {
+    try {
+      if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else if(window.agentDeck?.copyDelivery) await window.agentDeck.copyDelivery(text);
+      else return;
+      setCopied(true);
+      if(timer.current) clearTimeout(timer.current);
+      timer.current=setTimeout(()=>setCopied(false),1600);
+    } catch {
+      try {
+        if(window.agentDeck?.copyDelivery) {
+          await window.agentDeck.copyDelivery(text);
+          setCopied(true);
+          if(timer.current) clearTimeout(timer.current);
+          timer.current=setTimeout(()=>setCopied(false),1600);
+        }
+      } catch {}
+    }
+  }
+  return <button type="button" className="code-copy-btn" onClick={handleCopy} aria-label={copied?'已复制代码':'复制代码'}>
+    <Icon name={copied?'check':'file'} size={12}/><span>{copied?'已复制':'复制'}</span>
+  </button>;
+}
 
 function Inline({text}) {
   // Small display-only subset. File paths and text returned by CLIs stay inert.
   const pieces = String(text).split(inlinePieces);
   return pieces.map((s,i)=>{
     if (s.charCodeAt(0)===96 && s.charCodeAt(s.length-1)===96) return <code key={i}>{s.slice(1,-1)}</code>;
-    if (s.startsWith('**') && s.endsWith('**')) return <strong key={i}><Inline text={s.slice(2,-2)}/></strong>;
+    if (s.startsWith('**') && s.endsWith('**') && s.length>4) return <strong key={i}><Inline text={s.slice(2,-2)}/></strong>;
+    if (i%2===1 && s.startsWith('*') && s.endsWith('*') && s.length>2) return <em key={i}><Inline text={s.slice(1,-1)}/></em>;
     if (i%2===1 && s.startsWith('[')) {
       const labelEnd = s.indexOf('](');
       const target = s.slice(labelEnd + 2, -1);
@@ -119,30 +160,89 @@ function Inline({text}) {
   });
 }
 
+const tableSeparator = /^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/;
+const parseTableRow = line => line.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(cell=>cell.trim());
+
 export const RichText=React.memo(function RichText({text}) {
   const lines = String(text || '').split(/\r?\n/);
   const blocks=[];
-  let prose=[], code=null, lang='';
+  let prose=[], code=null, lang='', quote=[], list=null;
   const flushProse=()=>{
     if (prose.length) {
       blocks.push(<p key={blocks.length}><Inline text={prose.join('\n')}/></p>);
       prose=[];
     }
   };
+  const flushQuote=()=>{
+    if (quote.length) {
+      blocks.push(<blockquote key={blocks.length}><p><Inline text={quote.join('\n')}/></p></blockquote>);
+      quote=[];
+    }
+  };
+  const flushList=()=>{
+    if (list) {
+      const Tag=list.ordered?'ol':'ul';
+      blocks.push(<Tag key={blocks.length}>{list.items.map((item,idx)=><li key={idx}><Inline text={item}/></li>)}</Tag>);
+      list=null;
+    }
+  };
+  const flushText=()=>{flushProse();flushQuote();flushList();};
   const flushCode=()=>{
-    blocks.push(<pre key={blocks.length} className="code-block" aria-label={lang || '代码'}>{code.join('\n')}</pre>);
+    const body=code.join('\n');
+    const label=lang || '代码';
+    blocks.push(<div key={blocks.length} className="code-block-wrap">
+      <div className="code-block-head"><span className="code-block-lang">{label}</span><CopyCodeButton text={body}/></div>
+      <pre className="code-block" aria-label={label}>{body}</pre>
+    </div>);
     code=null;
   };
-  for (const line of lines) {
+  for (let i=0;i<lines.length;i++) {
+    const line=lines[i];
     if (/^\s*\x60\x60\x60/.test(line)) {
       if (code) flushCode();
-      else { flushProse(); code=[]; lang=line.trim().slice(3); }
-    } else if (code) code.push(line);
-    else if (!line.trim()) flushProse();
-    else if (/^#{1,5}\s/.test(line)) { flushProse(); blocks.push(<h4 key={blocks.length}><Inline text={line.replace(/^#+\s*/, '')}/></h4>); }
-    else prose.push(line);
+      else { flushText(); code=[]; lang=line.trim().slice(3).trim(); }
+      continue;
+    }
+    if (code) { code.push(line); continue; }
+    if (!line.trim()) { flushText(); continue; }
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) { flushText(); blocks.push(<hr key={blocks.length}/>); continue; }
+    if (/^#{1,5}\s/.test(line)) { flushText(); blocks.push(<h4 key={blocks.length}><Inline text={line.replace(/^#+\s*/, '')}/></h4>); continue; }
+    if (line.includes('|') && i+1<lines.length && tableSeparator.test(lines[i+1])) {
+      flushText();
+      const headers=parseTableRow(line);
+      const rows=[];
+      i+=2;
+      while(i<lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(parseTableRow(lines[i]));
+        i++;
+      }
+      i--;
+      blocks.push(<div key={blocks.length} className="rich-table-wrap"><table>
+        <thead><tr>{headers.map((cell,idx)=><th key={idx}><Inline text={cell}/></th>)}</tr></thead>
+        {rows.length>0 && <tbody>{rows.map((row,rIdx)=><tr key={rIdx}>{headers.map((_,cIdx)=><td key={cIdx}><Inline text={row[cIdx] ?? ''}/></td>)}</tr>)}</tbody>}
+      </table></div>);
+      continue;
+    }
+    const qMatch=/^>\s?(.*)$/.exec(line);
+    if (qMatch) { flushProse(); flushList(); quote.push(qMatch[1]); continue; }
+    const ulMatch=/^\s*[-*+]\s+(.*)$/.exec(line);
+    if (ulMatch) {
+      flushProse(); flushQuote();
+      if (!list || list.ordered) { flushList(); list={ordered:false,items:[]}; }
+      list.items.push(ulMatch[1]);
+      continue;
+    }
+    const olMatch=/^\s*\d+\.\s+(.*)$/.exec(line);
+    if (olMatch) {
+      flushProse(); flushQuote();
+      if (!list || !list.ordered) { flushList(); list={ordered:true,items:[]}; }
+      list.items.push(olMatch[1]);
+      continue;
+    }
+    flushQuote(); flushList();
+    prose.push(line);
   }
-  flushProse();
+  flushText();
   if (code) flushCode();
   return <div className="rich-text">{blocks}</div>;
 });

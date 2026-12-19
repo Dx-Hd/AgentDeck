@@ -263,6 +263,7 @@
 }
 .sc-tag.promoted { background:var(--sidebar); color:var(--text-secondary); border:1px solid var(--border-subtle); }
 .sc-tag.muted { background:var(--sidebar); color:var(--text-muted); }
+.sc-unsaved-dot { width:6px; height:6px; margin-left:auto; border-radius:50%; background:var(--warning,var(--accent)); flex:none; }
 
 @media (max-width:760px) {
   .sc-layout { grid-template-columns:1fr; grid-template-rows:auto minmax(0,1fr); }

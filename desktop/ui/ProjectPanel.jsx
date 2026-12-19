@@ -7,10 +7,11 @@ import ParallelPane from './ParallelPane.jsx';
 import Patch from './DiffPatch.jsx';
 import GitDelivery from './GitDelivery.jsx';
 import {stepChanges} from '../core/diff-lines.cjs';
+import {formatIpcError} from './errors.mjs';
 import './preview.css';
 
 const tabs=[['environment','环境'],['run','执行'],['preview','预览'],['diff','差异'],['verification','验证'],['parallel','并行改动'],['git','Git 交付']];
-const message=error=>String(error?.message || error || '差异加载失败。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const message=error=>formatIpcError(error,'差异加载失败。');
 
 function RunChanges({run,project,initialStep,initialFile,location,showSteps=true,onReview}) {
   const [stepChoice,setStepChoice]=useState(initialStep || '');

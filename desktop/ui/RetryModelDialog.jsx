@@ -3,6 +3,7 @@ import {Icon, useProviderName, providerOptions, timeText} from './components.jsx
 import {EffortField, ModelField, effortName, matchingCheck, useVisibleCatalogs} from './ModelChoices.jsx';
 import {stepModelDisplay} from './step-model-display.mjs';
 import {TransferPreview} from './RunContext.jsx';
+import {formatIpcError} from './errors.mjs';
 
 export default function RetryModelDialog({request,tools,checks,catalogs,onSubmit,onClose}) {
   const providerName=useProviderName();
@@ -44,7 +45,7 @@ export default function RetryModelDialog({request,tools,checks,catalogs,onSubmit
     setSending(true);
     setError('');
     try {await onSubmit(choice);onClose();}
-    catch(err) {setError(String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));}
+    catch(err) {setError(formatIpcError(err));}
     finally {setSending(false);}
   }
 

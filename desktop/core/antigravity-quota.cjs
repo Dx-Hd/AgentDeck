@@ -165,6 +165,7 @@ class AntigravityQuotaIndex {
   constructor(store) {
     this.store = store;
     this.byThread = new Map();
+    this.revisions = new Map();
     this.loaded = false;
     this.knownWrites = 0;
     this.stamp = 0;
@@ -178,6 +179,7 @@ class AntigravityQuotaIndex {
     this.knownWrites++;
     if (isStream || !thread?.id) return;
     this.byThread.set(thread.id, summarizeThreadAntigravityQuota(thread));
+    this.revisions.set(thread.id, this.store.journal?.known?.get(thread.id) ?? null);
   }
 
   sync() {
@@ -185,10 +187,27 @@ class AntigravityQuotaIndex {
     const stamp = threads.revision ?? this.counter?.get().stamp;
     if (!this.loaded || this.byThread.size !== threads.size || stamp !== this.stamp + this.knownWrites) {
       for (const id of this.byThread.keys()) {
-        if (!threads.has(id)) this.byThread.delete(id);
+        if (!threads.has(id)) {
+          this.byThread.delete(id);
+          this.revisions.delete(id);
+        }
       }
-      for (const thread of threads.values()) {
-        this.byThread.set(thread.id, summarizeThreadAntigravityQuota(thread));
+      for (const id of threads.keys()) {
+        const rev = this.store.journal?.known?.get(id) ?? null;
+        if (threads.cold?.has(id)) {
+          if (rev !== null && this.byThread.has(id) && this.revisions.get(id) === rev) continue;
+          const thread = threads.read ? threads.read(id) : threads.get(id);
+          if (thread) {
+            this.byThread.set(id, summarizeThreadAntigravityQuota(thread));
+            this.revisions.set(id, rev);
+          }
+        } else {
+          const thread = threads.get(id);
+          if (thread) {
+            this.byThread.set(id, summarizeThreadAntigravityQuota(thread));
+            this.revisions.set(id, rev);
+          }
+        }
       }
       this.loaded = true;
     }

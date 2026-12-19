@@ -4,9 +4,10 @@ import {Icon,projectName,providerOptions,useProviderName} from './components.jsx
 import {EffortField,ModelField,effortName,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
 import {effortDefaults} from './model-defaults.mjs';
 import ModelGroupEditor,{modelGroupError} from './ModelGroups.jsx';
+import {formatIpcError} from './errors.mjs';
 import './project-team.css';
 
-const readableError=error=>String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+const readableError=error=>formatIpcError(error);
 
 export default function ProjectTeam(props) {
   return <ProjectTeamEditor key={props.project} {...props}/>;

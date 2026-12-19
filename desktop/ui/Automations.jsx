@@ -8,6 +8,7 @@ import {PackIssues,PackOrigin} from './Packs.jsx';
 import {AutomationOverview,AutomaticReviewStatus,DeliveryRecordStatus,OriginalReviewStatus,OverviewBack,PreReviewTestStatus,RecoveryFields,RecoveryLog,RecoveryPolicyText} from './AutomationRecovery.jsx';
 import {automationStateLabel,readAutomationArea,recoveryCategories,writeAutomationArea} from './recovery-view.mjs';
 import {originalReviewLabels} from '../core/verification-results.cjs';
+import {formatIpcError} from './errors.mjs';
 import './automations.css';
 
 const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
@@ -17,7 +18,7 @@ const examples=[
 ];
 const formatDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 const timestamp=value=>value?formatDate.format(new Date(value)):'—';
-const errorText=err=>String(err?.message || err || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const errorText=err=>formatIpcError(err,'操作未完成。');
 
 function triggerText(schedule) {
   if (schedule.type==='interval') return '每 '+schedule.minutes+' 分钟';

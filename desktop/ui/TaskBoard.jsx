@@ -7,6 +7,7 @@ import {projectTeamKey} from '../core/project-team.cjs';
 import {formatDuration} from './run-status-view.mjs';
 import BoardInsights from './BoardInsights.jsx';
 import {formatFailureReceiptSummary,formatInterruptedReceiptSummary,formatInterruptedWindowsProgress,formatPassedReceiptSummary,formatReviewStageTiming,formatReviewWindowsCounts} from './verification-view.mjs';
+import {formatIpcError} from './errors.mjs';
 import './task-board.css';
 
 const statuses={attention:'待决策',review:'待补证',adopt:'待采纳',running:'执行中',queued:'排队中'};
@@ -23,7 +24,7 @@ const receiptCopyActions={
   failure:{testId:'task-board-copy-failure',label:'复制失败摘要',title:'复制这条失败回执的结构化摘要',format:formatFailureReceiptSummary},
   passed:{testId:'task-board-copy-receipt',label:'复制验收摘要',title:'复制这条通过回执的验收摘要',format:formatPassedReceiptSummary},
 };
-const cleanError=error=>String(error?.message || error || '无法读取任务看板。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const cleanError=error=>formatIpcError(error,'无法读取任务看板。');
 
 function validDuration(duration) {
   return Number.isFinite(duration) && duration>=0?duration:null;

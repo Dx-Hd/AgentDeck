@@ -90,8 +90,18 @@ export default function FreeModelPicker({
     updatePos();
   },[open,updatePos]);
 
+  const closeAndFocus=useCallback(()=>{
+    setOpen(false);
+    triggerRef.current?.focus({preventScroll:true});
+  },[]);
+
   useEffect(()=>{
     if(!open) return;
+    let raf=0;
+    const schedulePos=()=>{
+      if(raf) return;
+      raf=requestAnimationFrame(()=>{raf=0;updatePos();});
+    };
     function onDocDown(e){
       if(wrapRef.current?.contains(e.target) || popoverRef.current?.contains(e.target)) return;
       setOpen(false);
@@ -99,20 +109,42 @@ export default function FreeModelPicker({
     function onKeyDown(e){
       if(e.key==='Escape'){
         e.stopPropagation();
-        setOpen(false);
+        closeAndFocus();
+        return;
       }
+      if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key)) return;
+      const popover=popoverRef.current;
+      if(!popover) return;
+      const items=[...popover.querySelectorAll('button:not(:disabled)')];
+      if(!items.length) return;
+      e.preventDefault();
+      const idx=items.indexOf(document.activeElement);
+      const next=e.key==='Home'?0:e.key==='End'?items.length-1:
+        e.key==='ArrowDown'?(idx+1)%items.length:(idx<=0?items.length-1:idx-1);
+      items[next]?.focus({preventScroll:true});
     }
     document.addEventListener('pointerdown',onDocDown);
     document.addEventListener('keydown',onKeyDown);
-    window.addEventListener('resize',updatePos);
-    window.addEventListener('scroll',updatePos,true);
+    window.addEventListener('resize',schedulePos);
+    window.addEventListener('scroll',schedulePos,true);
     return ()=>{
+      if(raf) cancelAnimationFrame(raf);
       document.removeEventListener('pointerdown',onDocDown);
       document.removeEventListener('keydown',onKeyDown);
-      window.removeEventListener('resize',updatePos);
-      window.removeEventListener('scroll',updatePos,true);
+      window.removeEventListener('resize',schedulePos);
+      window.removeEventListener('scroll',schedulePos,true);
     };
-  },[open,updatePos]);
+  },[open,updatePos,closeAndFocus]);
+
+  useEffect(()=>{
+    if(!open || !pos) return;
+    const popover=popoverRef.current;
+    if(!popover) return;
+    const target=popover.querySelector('.free-model-row.selected:not(:disabled)') ||
+      popover.querySelector('[aria-selected="true"]:not(:disabled)') ||
+      popover.querySelector('button:not(:disabled)');
+    target?.focus({preventScroll:true});
+  },[open,pos]);
 
   const currentEffortText=effort?effortLabel(effort):(entry?.defaultEffort?effortLabel(entry.defaultEffort):'');
   const displayName=entry?(entry.label||entry.id):(catalog||failure||!tool?'选择模型':'读取模型中…');
@@ -202,13 +234,13 @@ export default function FreeModelPicker({
                   if(hasEfforts){
                     if(isExpanded){
                       onSelectModel(m.id,isCurrent?(effort||''):'');
-                      setOpen(false);
+                      closeAndFocus();
                     } else {
                       setExpandedModel(m.id);
                     }
                   } else {
                     onSelectModel(m.id,'');
-                    setOpen(false);
+                    closeAndFocus();
                   }
                 }}>
                 <ModelIcon provider={provider} model={m.id} size={18}/>
@@ -219,10 +251,10 @@ export default function FreeModelPicker({
               </button>
               {hasEfforts && isExpanded && <div className="free-effort-row" role="group" aria-label={(m.label||m.id)+' 思考强度'}>
                 <button type="button" className={isCurrent&&!effort?'active':''}
-                  onClick={()=>{onSelectModel(m.id,'');setOpen(false);}}>默认</button>
+                  onClick={()=>{onSelectModel(m.id,'');closeAndFocus();}}>默认</button>
                 {m.efforts.map(item=><button key={item} type="button"
                   className={isCurrent&&effort===item?'active':''}
-                  onClick={()=>{onSelectModel(m.id,item);setOpen(false);}}>{effortLabel(item)}</button>)}
+                  onClick={()=>{onSelectModel(m.id,item);closeAndFocus();}}>{effortLabel(item)}</button>)}
               </div>}
             </div>;
           })}

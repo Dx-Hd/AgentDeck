@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import PluginDialog from './PluginDialog.jsx';
 import {Button} from './affectui/index.jsx';
 import RelayConnection,{RelayInbox,SendReceipt} from './RelayConnection.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const phases={outbound:'来源已冻结',installing:'接管中断，请重新导入原包',active:'本机已接管',returned:'已交还，本机只读',
   restoring:'恢复中断，请再次导入交还包',restored:'已恢复本机执行权',declined:'已拒收',rejected:'对端拒收，已解除冻结',archived:'前次交还已归档'};
@@ -14,7 +15,7 @@ const results={passed:'通过',failed:'失败',unverified:'未验证',completed:
 const checks={matched:'与冻结快照一致',changed:'冻结后工作区、暂存区或 Git 基线已变化',unverified:'未能完整核实冻结快照'};
 
 function operationError(cause,operation,draft,projectMode) {
-  const reason=String(cause.message || cause).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+  const reason=formatIpcError(cause);
   if(operation==='select' && reason.includes('这个项目已不在工作台列表中'))
     return '这个文件夹尚未登记或已移除。请点「关闭窗口」，再点「新任务」。在输入区下方点文件夹名称，重新选择上方路径对应的原项目文件夹。然后回到「设备协作 → 跨电脑交接」'+
       (projectMode?'，核对已有交接或点「开启本项目交接」。':'核对交接状态。');

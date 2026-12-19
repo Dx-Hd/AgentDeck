@@ -1,6 +1,7 @@
 import React, {useRef, useState} from 'react';
 import {Icon} from './components.jsx';
 import {EffortField, ModelField, modelName, effortName} from './ModelChoices.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const summary={checking:'自测中',passed:'全部通过',partial:'部分项目未验证',failed:'自测失败',cancelled:'已停止',interrupted:'自测中断'};
 const checkLabels={waiting:'等待',checking:'进行中',passed:'通过',failed:'失败',skipped:'未验证'};
@@ -25,7 +26,7 @@ export default function CompatibilityCheck({provider,tool,roles,catalogs,result,
       if(cancel) await api.compatibilityCancel(provider);
       else await api.compatibilityCheck({provider,...choice});
     } catch(problem) {
-      setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,''));
+      setError(formatIpcError(problem));
     } finally {lock.current=false;pending(false);}
   }
   const state=result?.state;

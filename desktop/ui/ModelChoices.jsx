@@ -3,6 +3,7 @@ import {Icon, providerOptions, useProviderName} from './components.jsx';
 import ModelIcon from './studio/ModelIcon.jsx';
 import {effortDefaults as strength} from './model-defaults.mjs';
 import {extractRoleMentions} from '../core/mention-text.cjs';
+import {formatIpcError} from './errors.mjs';
 
 const idle={status:'idle',models:[],defaultModel:'',defaultEffort:''};
 const effortNames={none:'无',minimal:'极低',low:'低',medium:'中等',high:'高',xhigh:'超高',max:'最高',ultra:'极高'};
@@ -40,7 +41,7 @@ export function useModelCatalogs(api,project,threadId,tools,scopeToProject=false
       result={...idle,provider,status:'ready',models:data.models.filter(m=>m && typeof m.id==='string' && m.id),
         defaultModel:data.defaultModel || '',defaultEffort:data.defaultEffort || ''};
     } catch(err) {
-      const error=String(err?.message || err || '模型目录读取失败').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+      const error=formatIpcError(err,'模型目录读取失败');
       result={...idle,provider,status:'error',error};
     }
     if(cache.current.get(key)===request) {

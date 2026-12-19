@@ -427,7 +427,7 @@ test('uses isolated v2 cache without deleting legacy v1 cache and upgrades stale
   // 若 v2 缓存中的行修订使用旧版本前缀（模拟内容版本升级），无需源表修订也应自动重建
   const db=new DatabaseSync(f.cacheFile);
   const storedRow=db.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache');
-  assert.ok(storedRow && storedRow.revision.startsWith('v8:'));
+  assert.ok(storedRow && storedRow.revision.startsWith('v9:'));
   const rawRevision=storedRow.revision.slice(3);
   db.prepare('UPDATE indexed_threads SET revision=? WHERE id=?').run('v4:'+rawRevision,'legacy-cache');
   if(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grams'").get()) {
@@ -456,7 +456,7 @@ test('uses isolated v2 cache without deleting legacy v1 cache and upgrades stale
   const verifyDb=new DatabaseSync(f.cacheFile,{readOnly:true});
   const upgradedRevision=verifyDb.prepare('SELECT revision FROM indexed_threads WHERE id=?').get('legacy-cache').revision;
   verifyDb.close();
-  assert.equal(upgradedRevision,'v8:'+rawRevision);
+  assert.equal(upgradedRevision,'v9:'+rawRevision);
 });
 
 test('upgrades 2.5.212 cached receipts to search saved script IDs across runs and projects',t=>{

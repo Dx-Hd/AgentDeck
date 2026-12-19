@@ -168,11 +168,14 @@ class Engine {
   async readAutomationCodexQuota(cwd,signal,reservePercent,expectedBinary) {
     if (this.closing || signal.aborted) return {status:'cancelled'};
     const override=this.overrides.codex;
-    const binary=this.adapters.findBinary('codex',override);
+    const resolveCodex=()=>this.adapters.findBinaryAsync
+      ?this.adapters.findBinaryAsync('codex',override)
+      :this.adapters.findBinary('codex',override);
+    const binary=await resolveCodex();
     if (!binary || (expectedBinary !== undefined && binary !== expectedBinary)) return {status:'unavailable'};
     const result=await this.adapters.readCodexRateLimits({binary,cwd,signal,reservePercent});
     if (this.closing || signal.aborted) return {status:'cancelled'};
-    return override===this.overrides.codex && binary===this.adapters.findBinary('codex',override)?result:{status:'unavailable'};
+    return override===this.overrides.codex && binary===(await resolveCodex())?result:{status:'unavailable'};
   }
   async listModels(provider,threadId,isolated=false,projectDirectory) {
     if(this.closing) throw new Error('应用正在关闭。');
@@ -347,6 +350,44 @@ class Engine {
   antigravityQuotaStatus(nowMs) {return this.antigravityQuota.status(this.connections.snapshot().antigravity,nowMs);}
   threadIndex() {return this.history.index();}
   threadSummary(threadId) {return this.history.summary(threadId);}
+  archiveThread(threadId,archived=true) {
+    if(typeof threadId!=='string' || !threadId) throw new Error('请选择要归档的对话。');
+    const thread=this.store.threads.get(threadId);
+    if(!thread) throw new Error('找不到这条对话。');
+    this.assertThreadWritable(thread);
+    if(archived && (thread.runs.some(r=>live(r.state) || this.active.has(r.id)) ||
+        this.contextJobs.has(threadId) || this.pending.some(item=>item.thread.id===threadId))) {
+      throw new Error('进行中的对话不能归档，请等待完成或先停止。');
+    }
+    if(archived) thread.archivedAt=Date.now();
+    else delete thread.archivedAt;
+    this.persistThread(thread,undefined,{archive:false});
+    return this.threadSummary(threadId);
+  }
+  deleteThread(threadId) {
+    if(typeof threadId!=='string' || !threadId) throw new Error('请选择要删除的对话。');
+    const thread=this.store.threads.get(threadId);
+    if(!thread) throw new Error('找不到这条对话。');
+    this.assertThreadWritable(thread);
+    if(thread.project) this.store.relayLock?.assert?.(thread.project);
+    if(thread.runs.some(r=>live(r.state) || this.active.has(r.id)) ||
+        this.contextJobs.has(threadId) || this.pending.some(item=>item.thread.id===threadId)) {
+      throw new Error('进行中的对话不能删除，请等待完成或先停止。');
+    }
+    if(thread.visualEdits?.some(e=>e?.state && !['accepted','discarded'].includes(e.state))) {
+      throw new Error('该对话还有未处理的视觉试改草稿，请先采纳或放弃后再删除。');
+    }
+    if(thread.runs.some(r=>this.parallel?.jobs?.has(r.id) ||
+        (r.parallel && !['accepted','discarded','completed','failed','cancelled'].includes(r.parallel.state)))) {
+      throw new Error('该对话还有未处理的并行分支，请先处理后再删除。');
+    }
+    this.clearStream(threadId);
+    this.storageErrors.delete(threadId);
+    this.store.deleteThread(threadId);
+    this.history.summary(threadId);
+    if(!this.stopped) this.onChange(threadId);
+    return {ok:true,threadId};
+  }
   threadDetail(threadId,lightParallel=true) {
     const thread=this.store.threads.get(threadId);
     if(!thread) return null;
@@ -800,6 +841,7 @@ class Engine {
     routing.captureGroups(this.store,team,run,modelOverrides,this,thread.project);
     if(workflow?.goal) createGoal(run,workflow.goal,createStep);
     captureExperience(this.store,thread.project,run,thread.id);
+    if(thread.archivedAt) delete thread.archivedAt;
     thread.runs.push(run); this.save(thread); this.enqueue(thread,run);
     return {threadId:thread.id,runId:run.id};
   }
@@ -2376,7 +2418,7 @@ class Engine {
             if(assertModel) assertModel();
           }:null;
           control.steer=send;
-          this.save(thread);
+          if(!this.stopped) this.onChange(thread.id);
         },
         onLifecycle:({type,pid,method})=>{
           if(!Number.isInteger(pid) || pid<=0) return;

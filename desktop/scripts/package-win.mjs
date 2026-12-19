@@ -49,6 +49,15 @@ async function confirmExistingPackage(folder) {
 
 async function assemble(stage) {
   await cp(path.dirname(require('electron')), stage, { recursive: true });
+  const keepLocales = new Set(['zh-cn.pak', 'en-us.pak']);
+  const localesDir = path.join(stage, 'locales');
+  if (await exists(localesDir)) {
+    for (const entry of await readdir(localesDir, { withFileTypes: true })) {
+      if (entry.isFile() && /\.pak$/i.test(entry.name) && !keepLocales.has(entry.name.toLowerCase())) {
+        await rm(path.join(localesDir, entry.name), { force: true });
+      }
+    }
+  }
   const exe = path.join(stage, 'AgentDeck.exe');
   await rename(path.join(stage, 'electron.exe'), exe);
   const crashReporter = path.join(stage, 'electron_wer.dll');
@@ -93,16 +102,25 @@ async function assemble(stage) {
   const arch='win32-'+process.arch;
   await mkdir(path.join(ptyTarget,'prebuilds',arch),{recursive:true});
   for(const name of ['lib','package.json','LICENSE',...['conpty.node','conpty_console_list.node'].map(n=>path.join('prebuilds',arch,n))]){
-    await cp(path.join(ptySource,name),path.join(ptyTarget,name),{recursive:true});
+    await cp(path.join(ptySource,name),path.join(ptyTarget,name),{
+      recursive:true,
+      ...(name==='lib'?{filter:src=>!/\.(?:test\.js|map)$/i.test(src) && path.basename(src).toLowerCase()!=='unixterminal.js'}:{}),
+    });
   }
   const licenses = path.join(stage, 'resources', 'licenses');
   await mkdir(licenses, { recursive: true });
-  for (const name of ['react', 'react-dom', 'scheduler', 'uqr']) {
+  for (const name of ['react', 'react-dom', 'scheduler', 'uqr', 'node-pty']) {
     await cp(path.join(root, 'node_modules', name, 'LICENSE'), path.join(licenses, name + '.txt'));
+  }
+  for (const [pkg, targetName] of [
+    ['@noble/curves', 'noble-curves.txt'],
+    ['@noble/hashes', 'noble-hashes.txt'],
+  ]) {
+    await cp(path.join(root, 'node_modules', pkg, 'LICENSE'), path.join(licenses, targetName));
   }
   const record = {
     kind: 'agentdeck-windows-distribution', version: meta.version,
-    electron: meta.devDependencies.electron, files: await filesUnder(stage),
+    electron: meta.devDependencies?.electron || meta.dependencies?.electron, files: await filesUnder(stage),
   };
   await writeFile(path.join(stage, marker), JSON.stringify(record, null, 2) + '\n');
 }

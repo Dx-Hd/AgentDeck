@@ -3,6 +3,7 @@ import {Icon,projectName,stateName,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,matchingCheck,useVisibleCatalogs} from './ModelChoices.jsx';
 import {automationStateLabel,filterOverview,overviewProjects,readOverviewFilters,recoveryCategories,recoveryReasons,recoveryStatuses,writeOverviewFilters} from './recovery-view.mjs';
 import {automaticReviewLabels,preReviewTestLabels,originalReviewLabels} from '../core/verification-results.cjs';
+import {formatIpcError} from './errors.mjs';
 import './recovery.css';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -65,7 +66,7 @@ export function DeliveryRecordStatus({record,canRetry,directory,threadId,runId,a
     setError('');
     try {await action({threadId,runId});}
     catch(problem) {
-      setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));
+      setError(formatIpcError(problem));
     } finally {setPending(false);}
   }
   return <p className="delivery-record-status"><span data-testid={testId}>{record.state==='saved'?'交付记录已保存':'交付记录保存失败'} · {record.filename}
@@ -204,7 +205,7 @@ export function AutomationOverview({report,rules=noEntries,api,onOpenTask,onOpen
       const saved=await api.saveAutomationOverviewSummary({range,project,category});
       setSummaryStatus({text:saved?'运行摘要已保存。':'已取消保存运行摘要。'});
     } catch(problem) {
-      setSummaryStatus({error:true,text:String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'')});
+      setSummaryStatus({error:true,text:formatIpcError(problem)});
     } finally {setSavingSummary(false);}
   }
   useEffect(()=>{
@@ -219,7 +220,7 @@ export function AutomationOverview({report,rules=noEntries,api,onOpenTask,onOpen
           setQuery(old=>old===query?{...old,offset:last}:old);
         } else setReply({key,range,data});
       } catch(problem) {
-        if(current) setReply({key,error:String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'')});
+        if(current) setReply({key,error:formatIpcError(problem)});
       }
     },35);
     return ()=>{current=false;clearTimeout(timer);};

@@ -18,6 +18,7 @@ function summarize(thread) {
   return {id,title,project,searchProjectKey:historyProjectKey(project),createdAt,updatedAt,runCount:runs.length,
     active:!!latest && (live(latest) || runs.some(live)),firstRun,
     latestRunState:latest?.state ?? null,
+    ...(thread.archivedAt?{archivedAt:thread.archivedAt}:{}),
     ...(checklist?{latestDeliveryState:checklist.state,latestDeliveryDetail:checklist.detail}:{})};
 }
 

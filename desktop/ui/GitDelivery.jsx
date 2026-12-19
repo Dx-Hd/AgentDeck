@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import DiffPatch from './DiffPatch.jsx';
+import {formatIpcError} from './errors.mjs';
 import './git-delivery.css';
 
 const kindLabel={add:'新增',change:'修改',delete:'删除'};
@@ -75,7 +76,7 @@ function DeliveryPanel({threadId,runId,run,api,onOpenVerification,onSelectRun}) 
     lock.current=true;
     setOperation(name);setError('');
     try {await job();}
-    catch(error) {setError(String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));}
+    catch(error) {setError(formatIpcError(error));}
     finally {lock.current=false;setOperation('');}
   }
 

@@ -1,10 +1,11 @@
 import React,{useMemo,useRef,useState} from 'react';
 import {diffPatchKey,linesInRange,maxReviewNote} from '../core/diff-lines.cjs';
 import PluginDialog from './PluginDialog.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const labelOf=side=>side==='before'?'修改前':'修改后';
 const keyOf=(hunk,side)=>`${hunk}/${side}`;
-const message=error=>String(error?.message || error || '返工留言发送失败。').replace(/^Error invoking remote method '[^']+':\s*/,'');
+const message=error=>formatIpcError(error,'返工留言发送失败。');
 
 function availableRanges(rows) {
   const groups=new Map();

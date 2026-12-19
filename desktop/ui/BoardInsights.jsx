@@ -5,6 +5,7 @@ import {historyTime} from './sidebar-history.mjs';
 import {formatDuration} from './run-status-view.mjs';
 import {displayAmount} from './goal-money.mjs';
 import {projectTeamKey} from '../core/project-team.cjs';
+import {formatIpcError} from './errors.mjs';
 import './board-insights.css';
 
 const limit=20;
@@ -16,7 +17,7 @@ const eventRules={'failed-check':'检查失败','pr-comment':'PR 讨论','review
 const fields={include:'包含任一关键词',exclude:'排除任一关键词',urgent:'优先提醒关键词'};
 const splitWords=text=>text.split(/[,，]/u).map(part=>part.trim()).filter(Boolean);
 const percent=new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:1});
-const errorText=cause=>String(cause?.message || cause || '读取失败，请重试。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const errorText=cause=>formatIpcError(cause,'读取失败，请重试。');
 
 function useInsightPage(api,view,project,groupBy,offset,revision,filters) {
   const [result,setResult]=useState({data:null,error:'',loading:true});

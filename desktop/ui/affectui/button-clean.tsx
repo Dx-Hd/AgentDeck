@@ -60,8 +60,7 @@ export function Button({
   // Nothing animates on the first render.
   const inner = useRef<HTMLButtonElement | null>(null);
   const lastWidth = useRef(0);
-  const [ready, setReady] = useState(false);
-  useEffect(() => setReady(true), []);
+  const initialized = useRef(false);
   const labelKey = text ?? "label";
   const iconKey = loading && icon ? "spinner" : contentKey(icon);
   const iconRightKey = contentKey(iconRight);
@@ -69,22 +68,30 @@ export function Button({
   const content = `${labelKey}|${iconKey}|${iconRightKey}`;
   const lastContent = useRef(content);
 
-  // Runs after every render, so the remembered width is always current
+  // Measure only on initial mount and when button content actually changes,
+  // avoiding forced synchronous layout on unrelated parent re-renders.
   useLayoutEffect(() => {
     const el = inner.current;
     if (!el) return;
+    if (!initialized.current) {
+      initialized.current = true;
+      lastWidth.current = el.getBoundingClientRect().width;
+      lastContent.current = content;
+      return;
+    }
+    if (lastContent.current === content) return;
+    el.dataset.ready = "true";
     const width = el.getBoundingClientRect().width;
     const from = lastWidth.current;
-    const changed = lastContent.current !== content;
     lastWidth.current = width;
     lastContent.current = content;
-    if (!changed || !from || Math.abs(from - width) < 0.5) return;
+    if (!from || Math.abs(from - width) < 0.5) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     el.animate([{ width: `${from}px` }, { width: `${width}px` }], {
       duration: 480,
       easing: "cubic-bezier(0.25, 1, 0.5, 1)",
     });
-  });
+  }, [content]);
 
   return (
     <>
@@ -97,7 +104,6 @@ export function Button({
         data-icon-only={iconOnly || undefined}
         data-icon-left={(!iconOnly && Boolean(icon)) || undefined}
         data-icon-right={(!iconOnly && Boolean(iconRight)) || undefined}
-        data-ready={ready || undefined}
         ref={(el) => {
           inner.current = el;
           if (typeof ref === "function") ref(el);

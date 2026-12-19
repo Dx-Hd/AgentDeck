@@ -3,7 +3,7 @@ import {Icon,projectName,stateName,useProviderName} from '../components.jsx';
 import ModelIcon from './ModelIcon.jsx';
 import {teamMembers} from './studio-view.mjs';
 
-export default function TeamStrip({roles,overrides,thread,project,active,background,onThread,catalogs,onModels,onInspect,onRoles}) {
+export default React.memo(function TeamStrip({roles,overrides,thread,project,active,background,onThread,catalogs,onModels,onInspect,onRoles}) {
   const providerName=useProviderName();
   const run=active || thread?.runs?.at(-1);
   const people=teamMembers(roles,overrides,run);
@@ -39,4 +39,4 @@ export default function TeamStrip({roles,overrides,thread,project,active,backgro
       {people.length>visible.length && !background?<small>+{people.length-visible.length}</small>:<Icon name="chevron" size={14}/>}
     </button>
   </section>;
-}
+});

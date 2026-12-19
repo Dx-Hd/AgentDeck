@@ -2,5 +2,6 @@
 /node-compile-cache/
 /desktop/compiled/
 /desktop/main.cjs
+/desktop/device-network-client.js
 /release/
 /.agentdeck-overview-test/

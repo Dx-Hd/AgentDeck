@@ -3,9 +3,10 @@ import {Icon} from './components.jsx';
 import {PackIssues,PackOrigin} from './Packs.jsx';
 import {conditionLines,editConditions,readConditions} from './DeliveryConditions.jsx';
 import {GoalEditor,GoalSummary,readGoal} from './GoalEditor.jsx';
+import {formatIpcError} from './errors.mjs';
 import './workflows.css';
 
-const errorText=error=>String(error?.message || error || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const errorText=error=>formatIpcError(error,'操作未完成。');
 const parameterLabels={project:'项目目录',date:'本地日期',filename:'文件名'};
 const token=id=>'{{'+id+'}}';
 const localDate=()=>{

@@ -6,6 +6,7 @@ const childProcess = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const { createInterface } = require('node:readline');
 const { abortError } = require('./rpc.cjs');
+const { terminateProcessTree, awaitChildClose } = require('./process-tree.cjs');
 
 const MAX_BYTES = 4 * 1024 * 1024;
 const versionOf = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.nlink].join(':');
@@ -345,7 +346,7 @@ Add-Type -TypeDefinition $request.source
   $request.inos, [string]$request.version, [string]$request.hash, $request.content)
 `;
 
-async function commit(file, expected, bytes, isCancelled, record) {
+async function commit(file, expected, bytes, isCancelled, record, options = {}) {
   if (isCancelled()) throw abortError();
   if (process.platform !== 'win32' || !/^[a-z]:\\/i.test(file)) {
     throw Object.assign(new Error('此安全写入仅支持 Windows 本地固定卷。'), { code: 'ENOTSUP' });
@@ -368,7 +369,23 @@ async function commit(file, expected, bytes, isCancelled, record) {
   const child = childProcess.spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
     Buffer.from(command, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   let started = false, prepared = false, committed = false, acknowledged = false;
-  let retained = false, cancelled = false, persistenceFailed = false, failure;
+  let retained = false, cancelled = false, persistenceFailed = false, timedOut = false, failure;
+  let exitTimer;
+  const timeoutMs = options?.timeoutMs ?? 45000;
+  const exitGraceMs = options?.exitGraceMs ?? 8000;
+  const scheduleExitGuard = () => {
+    if (exitTimer) return;
+    exitTimer = setTimeout(() => {
+      timedOut = true;
+      void terminateProcessTree(child);
+    }, exitGraceMs);
+    exitTimer.unref?.();
+  };
+  const commitTimer = setTimeout(() => {
+    timedOut = true;
+    void terminateProcessTree(child);
+  }, timeoutMs);
+  commitTimer.unref?.();
   let diagnostic = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-1500); });
   child.stdin.on('error', () => {}); // The worker's close status determines the outcome.
@@ -381,27 +398,41 @@ async function commit(file, expected, bytes, isCancelled, record) {
     if (line === 'ready') {
       started = !isCancelled();
       if (started) child.stdin.write('commit\n');
-      else child.stdin.end('cancel\n');
+      else { child.stdin.end('cancel\n'); scheduleExitGuard(); }
     } else if (line === 'prepared') {
       prepared = true;
       // Persist the location while the original is still at the target name.
       persistenceFailed = record({ status: 'unknown', recoveryPath: stage }) === false;
-      if (persistenceFailed || isCancelled()) child.stdin.end('cancel\n');
+      if (persistenceFailed || isCancelled()) { child.stdin.end('cancel\n'); scheduleExitGuard(); }
       else child.stdin.write('validate\n');
     } else if (line === 'displaced' || line === 'staged') {
-      if (isCancelled()) child.stdin.end('cancel\n');
+      if (isCancelled()) { child.stdin.end('cancel\n'); scheduleExitGuard(); }
       else child.stdin.write('install\n');
     } else if (line === 'committed') {
       committed = true;
       acknowledged = record({ committed: true, recoveryPath: stage, recoveryPending: true }) === true;
       // EOF without an ACK leaves both the journal and any displaced original.
       child.stdin.end(acknowledged ? 'ack\n' : undefined);
+      scheduleExitGuard();
     } else if (line === 'retained') retained = true;
     else if (line === 'cancelled') cancelled = true;
     else if (/^error \d+$/.test(line)) failure = Number(line.slice(6));
   });
   child.stdin.write(payload + '\n', 'utf8');
-  const exit = await closed;
+  let exit;
+  try {
+    const closeResult = await awaitChildClose(child, closed, timeoutMs + exitGraceMs + 2000, 3000);
+    if (closeResult.timedOut) {
+      timedOut = true;
+      exit = child.exitCode ?? child.signalCode ?? null;
+    } else {
+      exit = await closed;
+    }
+  } finally {
+    clearTimeout(commitTimer);
+    clearTimeout(exitTimer);
+    lines.close();
+  }
   const unknown = started && !committed && !cancelled && failure === undefined;
   const versionConflict = [2, 3, 80, 183, 267, 6800].includes(failure);
   if (committed || retained || unknown) {
@@ -416,6 +447,9 @@ async function commit(file, expected, bytes, isCancelled, record) {
     const error = abortError();
     error.message += suffix;
     throw error;
+  }
+  if (!started && timedOut && failure === undefined) {
+    throw Object.assign(new Error('安全写入超时。'), { code: 'ETIMEDOUT' });
   }
   if (unknown) throw Object.assign(new Error(`安全写入结果未知。${suffix}`), { code: 'ACP_WRITE_UNKNOWN' });
   if (versionConflict) {

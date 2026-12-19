@@ -1,11 +1,12 @@
 import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {Icon,projectName} from './components.jsx';
+import {formatIpcError} from './errors.mjs';
 import './history-search.css';
 
 export const searchKinds={all:'全部字段',title:'对话标题',prompt:'任务要求',reply:'职位答复',file:'文件路径',diff:'文件差异',verification:'验证记录',error:'错误原因'};
-export const emptySearch={query:'',kind:'all',project:'',searchProjectKey:'',offset:0};
+export const emptySearch={query:'',kind:'all',project:'',searchProjectKey:'',offset:0,includeArchived:true};
 const limit=30;
-const cleanError=error=>String(error?.message || error || '未能读取历史记录。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const cleanError=error=>formatIpcError(error,'未能读取历史记录。');
 const resultKey=hit=>JSON.stringify([hit.threadId,hit.runId,hit.stepId,hit.field,hit.scope,hit.recordId,hit.attempt,hit.valuePath]);
 
 function disambiguatedProjectLabels(paths) {
@@ -44,8 +45,9 @@ export default function HistorySearch({api,threads,filters,onFilters,onOpen,last
   const [draft,setDraft]=useState(null);
   const input=useRef(null),list=useRef(null),composing=useRef(false);
   const previousButton=useRef(null),nextButton=useRef(null),pendingPageFocus=useRef(null);
-  const {query,kind,project,searchProjectKey=project,offset}=filters,hasQuery=Boolean(query.trim());
-  const key=JSON.stringify([query,kind,project,offset,retry]);
+  const {query,kind,project,searchProjectKey=project,offset,includeArchived=true}=filters,hasQuery=Boolean(query.trim());
+  const withArchived=includeArchived!==false;
+  const key=JSON.stringify([query,kind,project,offset,withArchived,retry]);
   const {projects,selectedProject,projectLabels}=useMemo(()=>{
     const paths=new Map();
     for(const row of threads) {
@@ -66,18 +68,18 @@ export default function HistorySearch({api,threads,filters,onFilters,onOpen,last
     let current=true;
     const timer=setTimeout(async()=>{
       try {
-        const page=await api.searchHistory({query,kind,project,offset,limit});
+        const page=await api.searchHistory({query,kind,project,offset,limit,includeArchived:withArchived});
         if(!current || page?.superseded)return;
         if(page?.total>0 && offset>=page.total) {
           const lastOffset=Math.floor((page.total-1)/limit)*limit;
-          onFilters({query,kind,project,searchProjectKey,offset:lastOffset});
+          onFilters({query,kind,project,searchProjectKey,offset:lastOffset,includeArchived:withArchived});
           return;
         }
         setOutcome({key,page});
       } catch(err){if(current)setOutcome({key,error:cleanError(err)});}
     },150);
     return ()=>{current=false;clearTimeout(timer);};
-  },[api,visible,key,query,kind,project,searchProjectKey,offset,revision,hasQuery,onFilters]);
+  },[api,visible,key,query,kind,project,searchProjectKey,offset,withArchived,revision,hasQuery,onFilters]);
   useEffect(()=>{setSelected(null);list.current?.scrollTo({top:0});},[key]);
   const current=outcome?.key===key && visible?outcome:null;
   const page=current?.page,rows=page?.results || [];
@@ -147,9 +149,11 @@ export default function HistorySearch({api,threads,filters,onFilters,onOpen,last
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={finishComposition}/></label>
       <div className="history-search-filters"><label>项目<select data-testid="history-search-project" value={selectedProject}
         onChange={e=>update({project:e.currentTarget.value,searchProjectKey:e.currentTarget.selectedOptions[0]?.dataset.projectKey ?? ''})}>
-        <option value="">全部项目</option>{projects.map(([key,path])=><option key={key} value={path} data-project-key={key}>{path}</option>)}</select></label>
+        <option value="">全部项目</option>{projects.map(([key,path])=><option key={key} value={path} data-project-key={key} title={path}>{projectLabels.get(key) ?? projectName(path)}</option>)}</select></label>
         <label>范围<select data-testid="history-search-kind" value={kind} onChange={e=>update({kind:e.target.value})}>
-          {Object.entries(searchKinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label></div>
+          {Object.entries(searchKinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="history-archived-toggle"><input type="checkbox" data-testid="history-search-archived"
+          checked={withArchived} onChange={e=>update({includeArchived:e.currentTarget.checked})}/>包含已归档</label></div>
     </div>
     {!hasQuery?<p className="history-search-note">输入要查找的文字。</p>:current?.error?<div role="alert" className="history-search-error">
       <span>{current.error}</span><button type="button" className="subtle small-button" data-testid="history-search-retry" onClick={()=>setRetry(n=>n+1)}>重新搜索</button></div>:
@@ -167,7 +171,7 @@ export default function HistorySearch({api,threads,filters,onFilters,onOpen,last
           className={'history-search-row'+(i===index?' current':'')} data-result-index={i} data-testid={'history-search-result-'+i}
           data-thread-id={hit.threadId} data-run-id={hit.runId} data-step-id={hit.stepId} data-record-id={hit.recordId} data-field={hit.field} data-scope={hit.scope} data-attempt={hit.attempt}
           onFocus={()=>setSelected(i)} onClick={()=>onOpen(hit)}>
-          <span className="history-result-top"><strong>{hit.threadTitle || (isFree?'自由对话':'任务对话')}</strong><small>{hit.field==='file' && hit.valuePath?.at(-4)==='unverifiedFileChanges'?'写入冲突':searchKinds[hit.field] || '历史记录'}</small></span>
+          <span className="history-result-top"><strong>{hit.threadTitle || (isFree?'自由对话':'任务对话')}</strong><small>{hit.archived && <span className="history-archived-badge" data-testid="history-hit-archived">已归档</span>}{hit.field==='file' && hit.valuePath?.at(-4)==='unverifiedFileChanges'?'写入冲突':searchKinds[hit.field] || '历史记录'}</small></span>
           <span className="history-result-snippet"><Highlight hit={hit}/></span>
           <span className={'history-result-origin'+(label?' disambiguated':'')} title={hit.project||undefined}>{round}{projectDisplay}{!isFree && hit.roleName && ' · '+hit.roleName}{hit.attempt && ' · 第 '+hit.attempt+' 次执行'}</span>
         </button>;

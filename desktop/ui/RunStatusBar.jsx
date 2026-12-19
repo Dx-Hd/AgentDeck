@@ -3,7 +3,7 @@ import {Icon} from './components.jsx';
 import {Badge,Button} from './affectui/index.jsx';
 import {runStatusView} from './run-status-view.mjs';
 
-export default function RunStatusBar({thread,project,onInspect,onVerification}) {
+export default React.memo(function RunStatusBar({thread,project,onInspect,onVerification}) {
   const [timingOpen,setTimingOpen]=useState(false);
   const [now,setNow]=useState(()=>Date.now());
   const timingToggleRef=useRef(null);
@@ -75,4 +75,4 @@ export default function RunStatusBar({thread,project,onInspect,onVerification}) 
       </ol> : <p className="run-timing-empty">暂无阶段计时记录</p>}
     </div>}
   </section>;
-}
+});

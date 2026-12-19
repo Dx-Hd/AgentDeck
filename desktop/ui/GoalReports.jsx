@@ -3,12 +3,13 @@ import {projectTeamKey} from '../core/project-team.cjs';
 import {Icon,projectName} from './components.jsx';
 import {GoalSummary} from './GoalEditor.jsx';
 import {displayAmount} from './goal-money.mjs';
+import {formatIpcError} from './errors.mjs';
 import './goal-reports.css';
 
 const states={queued:'排队中',running:'执行中',paused:'已暂停',passed:'通过',completed:'已完成',interrupted:'已中断',failed:'失败',unverified:'未验证',cancelled:'已取消'};
 const actions={plan:'规划',baseline:'性能基线',measure:'性能复测',work:'执行',verify:'验证',test:'项目测试',review:'只读复核',proof:'补证',rework:'返工',retry:'重试',
   pause:'暂停',resume:'恢复',adopt:'采纳',retain:'保留草稿并结束',cancel:'取消',confirm:'确认'};
-const errorText=problem=>String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+const errorText=problem=>formatIpcError(problem);
 const timestamp=value=>Number.isFinite(value)?new Date(value).toLocaleString('zh-CN',{hour12:false}):'未记录';
 const pausedUntil=row=>row.state==='paused' && (row.canResume || row.canConfirm) && Number.isSafeInteger(row.endsAt)?row.endsAt:Infinity;
 function duration(elapsed) {

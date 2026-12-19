@@ -13,6 +13,7 @@ const {testName,isProjectTestScriptId,isLocalProjectTestId}=require('./project-t
 const {localTests,runLocal,sameList}=require('./project-test-local.cjs');
 const {maxLog,maxStderrLog,stderrHeadLimit,collectTestLog}=require('./project-test-log.cjs');
 const {reviewStageTokenEnv,observeReviewStages}=require('./review-stage-progress.cjs');
+const {terminateProcessTree}=require('./process-tree.cjs');
 
 const windows=process.platform==='win32';
 const testLogInterval=500;
@@ -137,16 +138,7 @@ function listening(value) {
 }
 
 function terminate(child) {
-  if(!child.pid || child.exitCode!==null || child.signalCode!==null) return Promise.resolve();
-  if(!windows) {
-    try {process.kill(-child.pid,'SIGKILL');} catch {try {child.kill('SIGKILL');} catch {}}
-    return Promise.resolve();
-  }
-  const killer=path.join(process.env.SystemRoot || 'C:\\Windows','System32','taskkill.exe');
-  return new Promise(resolve=>execFile(killer,['/PID',String(child.pid),'/T','/F'],{windowsHide:true,timeout:5000},error=>{
-    if(error && child.exitCode===null && child.signalCode===null) {try {child.kill();} catch {}}
-    resolve();
-  }));
+  return terminateProcessTree(child,{detached:true});
 }
 
 function commandProcess(binary,args,root,env) {

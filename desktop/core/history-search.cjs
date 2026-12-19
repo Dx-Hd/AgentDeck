@@ -41,15 +41,15 @@ class HistorySearch {
   async query(input,{latest=false}={}) {
     if(this.closed) throw new Error('工作台正在关闭。');
     if(!input || typeof input.query!=='string' || input.query.length>256 || input.query.includes('\0')) throw new Error('搜索词须在 256 个字符以内。');
-    const {query,kind='all',project='',limit=30,offset=0}=input;
+    const {query,kind='all',project='',limit=30,offset=0,includeArchived=true}=input;
     if(typeof project!=='string' || project.length>32767 || !['all','title','prompt','reply','file','diff','verification','error'].includes(kind) ||
-       !Number.isSafeInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>50) throw new Error('搜索范围或页码无效。');
+       !Number.isSafeInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>50 || typeof includeArchived!=='boolean') throw new Error('搜索范围或页码无效。');
     const token=latest?((Atomics.add(this.latest,0,1)+1)|0):null;
     if(!query.trim()) return {results:[],total:0,offset,limit,hasMore:false};
     const worker=this.open(),id=++this.sequence;
     return new Promise((resolve,reject)=>{
       this.pending.set(id,{worker,resolve,reject});
-      try {worker.postMessage({id,token,input:{query,kind,project,offset,limit}});}
+      try {worker.postMessage({id,token,input:{query,kind,project,offset,limit,includeArchived}});}
       catch(error) {this.pending.delete(id);reject(error);}
     });
   }

@@ -1,6 +1,7 @@
 'use strict';
 
-const {randomUUID}=require('node:crypto');
+const {PartitionPool}=require('./partition-pool.cjs');
+const observePartitions=new PartitionPool('agentdeck-observe');
 const liveReads=new WeakMap();
 const world='AgentDeck.ReadOnlyGeometry';
 const withoutFragment=url=>String(url).split('#',1)[0];
@@ -139,16 +140,19 @@ function expression(target,settle) {
 
 async function observeVisualTarget({BrowserWindow,preview,project,target}) {
   const item=checked(target);
-  let window, closed=false;
+  let window, partition='', session=null, closed=false;
   try {
+    partition=observePartitions.acquire();
     return await timed((async()=>{
       const opened=await preview.open(project,item.file);
       const scoped=previewPage(opened.url);
       if(closed || scoped.file!==item.file) throw new Error('预览文件已切换。');
       window=new BrowserWindow({show:false,width:640,height:720,useContentSize:true,skipTaskbar:true,paintWhenInitiallyHidden:true,
-        webPreferences:{partition:'agentdeck-observe-'+randomUUID(),nodeIntegration:false,nodeIntegrationInSubFrames:false,contextIsolation:true,
+        webPreferences:{partition,nodeIntegration:false,nodeIntegrationInSubFrames:false,contextIsolation:true,
           sandbox:true,webSecurity:true,webviewTag:false,backgroundThrottling:false,disableDialogs:true,devTools:false}});
-      const wc=window.webContents, session=wc.session;
+      const wc=window.webContents;
+      session=wc.session;
+      try {if(typeof session?.removeAllListeners==='function') session.removeAllListeners('will-download');} catch {}
       session.setPermissionCheckHandler(()=>false);
       session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
       session.on('will-download',event=>event.preventDefault());
@@ -166,7 +170,11 @@ async function observeVisualTarget({BrowserWindow,preview,project,target}) {
       if(withoutFragment(wc.getURL())!==withoutFragment(opened.url)) throw new Error('观测页面已跳转。');
       return {...data,source:'hidden-chromium'};
     })(),12000);
-  } finally {closed=true;if(window && !window.isDestroyed())window.destroy();}
+  } finally {
+    closed=true;
+    if(window && !window.isDestroyed()) window.destroy();
+    if(partition) void observePartitions.release(partition,session);
+  }
 }
 
 function findFrame(tree,url) {

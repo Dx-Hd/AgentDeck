@@ -10,6 +10,7 @@ const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf, confirmedStateOf, selectedLimits } = require('./acp-models.cjs');
 const { mergeModelLimits } = require('./model-limits.cjs');
 const fileCommit = require('./antigravity-file-commit.cjs');
+const { renameWithRetry } = require('./fs-atomic.cjs');
 const { version } = require('../../package.json');
 
 function antigravityQuotaFailure(text) {
@@ -47,26 +48,36 @@ function antigravityFailure(text) {
   return 'Antigravity 服务返回 '+match[2]+'（'+match[1]+'）。'+message;
 }
 
+const profileWrites = new Map();
+
 // --cli_dir_name is a subdirectory of the official CLI's data directory, not an
 // absolute path. Each role policy is isolated from the user's normal settings.
 async function installProfile(writable,account) {
   const name = `agentdeck-${writable ? 'write' : 'read'}-v1`;
   const directory = path.join(account?.gemini||path.join(os.homedir(),'.gemini'),'antigravity-cli',name);
-  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const denied = ['command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'];
-  if (!writable) denied.push('write_file(*)');
-  const settings = JSON.stringify({
-    agentMode: writable ? '' : 'plan', allowNonWorkspaceAccess: false,
-    permissions: { deny: denied, ask: writable ? ['write_file(*)'] : [] },
-  }, null, 2) + '\n';
   const destination = path.join(directory, 'settings.json');
-  if (await fs.readFile(destination, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; }) === settings) return name;
-  const tmp = path.join(directory, `settings-${randomUUID()}.tmp`);
-  try {
-    await fs.writeFile(tmp, settings, { flag: 'wx', mode: 0o600 });
-    await fs.rename(tmp, destination);
-  } finally { await fs.rm(tmp, { force: true }); }
-  return name;
+  const key = process.platform === 'win32' ? destination.toLowerCase() : destination;
+  const previous = profileWrites.get(key) || Promise.resolve();
+  const task = previous.catch(() => {}).then(async () => {
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const denied = ['command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'];
+    if (!writable) denied.push('write_file(*)');
+    const settings = JSON.stringify({
+      agentMode: writable ? '' : 'plan', allowNonWorkspaceAccess: false,
+      permissions: { deny: denied, ask: writable ? ['write_file(*)'] : [] },
+    }, null, 2) + '\n';
+    if (await fs.readFile(destination, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; }) === settings) return name;
+    const tmp = path.join(directory, `settings-${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmp, settings, { flag: 'wx', mode: 0o600 });
+      await renameWithRetry(tmp, destination);
+    } finally { await fs.rm(tmp, { force: true }); }
+    return name;
+  });
+  profileWrites.set(key, task);
+  return task.finally(() => {
+    if (profileWrites.get(key) === task) profileWrites.delete(key);
+  });
 }
 
 function fileAccessDenied(message) {

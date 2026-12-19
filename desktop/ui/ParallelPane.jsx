@@ -7,6 +7,7 @@ import ConflictEditor from './ConflictEditor.jsx';
 import AdoptionUndo from './AdoptionUndo.jsx';
 import {Origin,receiptId,sourcePath,useHistoryHit} from './HistoryOrigin.jsx';
 import {stepChanges} from '../core/diff-lines.cjs';
+import {formatIpcError} from './errors.mjs';
 import './parallel.css';
 
 const states={preparing:'正在准备副本',running:'职位试改中',ready:'待验证',conflicts:'有文件冲突',unchanged:'没有文件改动',
@@ -14,7 +15,7 @@ const states={preparing:'正在准备副本',running:'职位试改中',ready:'�
 const checkStates={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断'};
 const editable=new Set(['ready','conflicts','unchanged','validated']);
 const discardable=new Set([...editable,'failed','interrupted']);
-const cleanError=error=>String(error?.message || error || '操作失败。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const cleanError=error=>formatIpcError(error,'操作失败。');
 const choiceOf=(choices,file)=>choices && Object.hasOwn(choices,file)?choices[file]:'';
 const fileLabel=files=>files?.length+' 个文件';
 

@@ -251,11 +251,14 @@ async function awaitExisting(job,signal) {
 }
 
 class ProjectVerification {
-  constructor({engine,commands,browser,dataDir}) {
+  constructor({engine,commands,browser,dataDir,maxImages=200,maxImageBytes=64*1024*1024}) {
     this.engine=engine;
     this.commands=commands;
     this.browser=browser;
     this.images=path.join(dataDir,'verification-images');
+    this.maxImages=maxImages;
+    this.maxImageBytes=maxImageBytes;
+    this.pruning=null;
     this.active=new Map();
     this.closing=false;
   }
@@ -858,6 +861,7 @@ class ProjectVerification {
           await fs.writeFile(path.join(this.images,record.id+'.jpg'),image,{flag:'wx'});
           record.hasImage=true;
           record.imageSHA256=createHash('sha256').update(image).digest('hex');
+          await this.pruneImages().catch(()=>{});
         } catch(e) {record.evidenceError='截图未能保存。'+e.message;}
       }
       Object.assign(record,outcome);
@@ -940,6 +944,46 @@ class ProjectVerification {
       throw new Error('找不到这条测试回执。');
     }
     return item;
+  }
+  async pruneImages(limits) {
+    const run=async()=>{
+      const maxImages=limits?.maxImages ?? this.maxImages;
+      const maxImageBytes=limits?.maxImageBytes ?? this.maxImageBytes;
+      let entries;
+      try {entries=await fs.readdir(this.images,{withFileTypes:true});}
+      catch(error) {if(error?.code==='ENOENT') return {removed:0,kept:0,totalBytes:0}; throw error;}
+      const files=[];
+      for(const entry of entries) {
+        if(!entry.isFile() || !/\.jpg$/i.test(entry.name)) continue;
+        const full=path.join(this.images,entry.name);
+        try {
+          const stat=await fs.stat(full);
+          files.push({path:full,mtimeMs:stat.mtimeMs,size:stat.size});
+        } catch(error) {if(error?.code!=='ENOENT') throw error;}
+      }
+      files.sort((a,b)=>b.mtimeMs-a.mtimeMs || b.path.localeCompare(a.path));
+      let kept=0,totalBytes=0,removed=0;
+      for(const file of files) {
+        const keep=(kept===0 && maxImages>0) || (kept<maxImages && totalBytes+file.size<=maxImageBytes);
+        if(keep) {kept++;totalBytes+=file.size;}
+        else {
+          await fs.rm(file.path,{force:true}).catch(()=>{});
+          removed++;
+        }
+      }
+      return {removed,kept,totalBytes};
+    };
+    const task=Promise.resolve(this.pruning).catch(()=>{}).then(run);
+    this.pruning=task;
+    try {return await task;}
+    finally {if(this.pruning===task) this.pruning=null;}
+  }
+  async deleteImages(ids) {
+    if(!Array.isArray(ids) || !ids.length) return 0;
+    const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+    const targets=[...new Set(ids.filter(id=>typeof id==='string' && uuid.test(id)))];
+    await Promise.all(targets.map(id=>fs.rm(path.join(this.images,id+'.jpg'),{force:true}).catch(()=>{})));
+    return targets.length;
   }
   async close() {
     this.closing=true;

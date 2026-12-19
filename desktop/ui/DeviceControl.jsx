@@ -4,6 +4,7 @@ import TaskRelay from './TaskRelay.jsx';
 import {pairingAddress} from './device-pairing.mjs';
 import {Badge,Button} from './affectui/index.jsx';
 import {projectName} from './components.jsx';
+import {formatIpcError} from './errors.mjs';
 import './device-control.css';
 
 const permissionsList=[
@@ -55,7 +56,7 @@ function useDeviceControl(api,project) {
         pairing:pairingAfter(current.pairing,status,operation,code,codeExpiresAt,received)}));
     } catch(cause) {
       if(pending.current!==token) return;
-      const error=String(cause?.message || cause || '设备状态暂时不可用。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+      const error=formatIpcError(cause,'设备状态暂时不可用。');
       setSnapshot(current=>({...current,busy:'',error,pairing:null}));
     } finally {
       if(pending.current===token) pending.current=null;

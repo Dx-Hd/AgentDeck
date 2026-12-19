@@ -9,6 +9,7 @@ import {effortDefaults} from './model-defaults.mjs';
 import {modelGroupPlan, projectRolesFor} from '../core/project-team.cjs';
 import {strategyNames,previewTypes} from '../core/model-strategy.cjs';
 import {Recommendation} from './StepModelDecision.jsx';
+import {formatIpcError} from './errors.mjs';
 import './project-models.css';
 
 function formatModel(entry, modelId) {
@@ -39,7 +40,7 @@ function StrategyPreview({project, role, override, api}) {
     try {
       const decision=await api.previewModelStrategy({project,roleId:role.id,taskType:type,...(override?{override}:{})});
       setResult(decision);
-    } catch(error) {setError(String(error.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));}
+    } catch(error) {setError(formatIpcError(error));}
     finally {setBusy(false);}
   }
   return <div className="model-strategy-preview">

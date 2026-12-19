@@ -3,10 +3,11 @@ import {Icon} from './components.jsx';
 import {RetryStep, retryable} from './Conversation.jsx';
 import {focusTarget, readPickerMessage, setPicking} from './preview-target.mjs';
 import AdoptionUndo from './AdoptionUndo.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const captions={running:'试改中',ready:'待采纳',accepted:'已采纳',failed:'试改失败',unchanged:'没有改动',discarded:'已放弃'};
 const revisable=state=>['ready','failed','unchanged'].includes(state);
-const humanError=error=>String(error?.message || error || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const humanError=error=>formatIpcError(error,'操作未完成。');
 const short=value=>String(value || '').replace(/\s+/g,' ').trim();
 const targetLabel=target=>short(target?.text) || target?.selector || target?.tag || '网页元素';
 const canTry=proposal=>proposal && proposal.state!=='discarded';

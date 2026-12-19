@@ -2,11 +2,12 @@ import React,{useEffect,useRef,useState} from 'react';
 import PluginDialog from './PluginDialog.jsx';
 import {Icon,projectName} from './components.jsx';
 import {scopes,scopeNames,sameScope,sameTopic,overlaps,shortText} from '../core/experience-policy.cjs';
+import {formatIpcError} from './errors.mjs';
 import './project-experience.css';
 
 const sourceIds=({threadId,runId})=>({threadId,runId});
 const versionOf=({id,version})=>({id,expectedVersion:version});
-const readableError=error=>String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,'');
+const readableError=error=>formatIpcError(error);
 const dateText=value=>value?new Date(value).toLocaleString('zh-CN',{dateStyle:'medium',timeStyle:'short',hour12:false}):'永不过期';
 
 function localTime(value) {

@@ -1,20 +1,53 @@
-import React,{useState,useEffect,useLayoutEffect,useCallback,useRef} from 'react';
+import React,{useState,useEffect,useLayoutEffect,useCallback,useRef,useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
-import {Icon,RichText,projectName} from './components.jsx';
+import {Icon,RichText,SnowflakeSpinner,projectName} from './components.jsx';
 import {Button} from './affectui/index.jsx';
 import ModelIcon from './studio/ModelIcon.jsx';
 import FreeModelPicker from './FreeModelPicker.jsx';
 import PluginDialog from './PluginDialog.jsx';
+import DiffPatch from './DiffPatch.jsx';
 import './free-chat.css';
 
 const errorText=e=>String(e.message||e).replace(/^.*?Error: /,'');
 const names=['codex','antigravity','claude-code'];
+
+function FreeReply({text}) {
+  const [expanded,setExpanded]=useState(false);
+  const value=String(text || '');
+  const long=value.length>2200;
+  return <>
+    <RichText text={long && !expanded?value.slice(0,1900)+'…':value}/>
+    {long && <button className="link-btn" type="button" onClick={()=>setExpanded(v=>!v)}>
+      {expanded?'收起长回复':'展开完整回复'}<Icon name={expanded?'down':'chevron'} size={13}/>
+    </button>}
+  </>;
+}
+
+function CopyReplyButton({text,api}) {
+  const [copied,setCopied]=useState(false);
+  const timer=useRef(null);
+  useEffect(()=>()=>{if(timer.current) clearTimeout(timer.current);},[]);
+  async function handleCopy() {
+    try {
+      if(api?.copyDelivery) await api.copyDelivery(text);
+      else if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else return;
+      setCopied(true);
+      if(timer.current) clearTimeout(timer.current);
+      timer.current=setTimeout(()=>setCopied(false),1600);
+    } catch {}
+  }
+  return <button type="button" className="link-btn" onClick={handleCopy}>
+    <Icon name={copied?'check':'file'} size={12}/><span>{copied?'已复制':'复制回复'}</span>
+  </button>;
+}
 
 export default function FreeChat({
   api,
   tools,
   id,
   onSelect,
+  draftStore,
   drafts,
   setDrafts,
   project,
@@ -23,6 +56,7 @@ export default function FreeChat({
   projects,
   onProject,
   onConvert,
+  onArchive,
   onHistoryChange,
   sendShortcut='enter',
   quotas,
@@ -44,11 +78,18 @@ export default function FreeChat({
   const [diffView,setDiffView]=useState(null);
   const scroll=useRef(null),follow=useRef(true);
   const locked=useRef(false);
+  const previewReq=useRef(0);
   const projectMenuRef=useRef(null);
   const projectBtnRef=useRef(null);
   const projectMenuPortalRef=useRef(null);
-  const text=drafts[id]||'';
-  const setText=value=>setDrafts(prev=>({...prev,[id]:value}));
+  const subscribeDraft=useCallback(listener=>draftStore?draftStore.subscribe(id,listener):()=>{},[draftStore,id]);
+  const readDraft=useCallback(()=>draftStore?draftStore.get(id):'',[draftStore,id]);
+  const storeText=useSyncExternalStore(subscribeDraft,readDraft);
+  const text=draftStore?storeText:(drafts?.[id]||'');
+  const setText=useCallback(value=>{
+    if(draftStore) draftStore.set(id,value);
+    else setDrafts?.(prev=>({...prev,[id]:value}));
+  },[draftStore,id,setDrafts]);
   const current=chat?.id===id?chat:null;
   const last=current?.messages.at(-1);
   const running=last?.status==='running';
@@ -87,22 +128,53 @@ export default function FreeChat({
 
   useEffect(()=>{
     if(!projectMenuOpen) return;
+    let raf=0;
+    const schedulePos=()=>{
+      if(raf) return;
+      raf=requestAnimationFrame(()=>{raf=0;updateProjectMenuPos();});
+    };
     function down(e){
       if(projectMenuRef.current?.contains(e.target) || projectMenuPortalRef.current?.contains(e.target)) return;
       setProjectMenuOpen(false);
     }
-    function key(e){if(e.key==='Escape'){e.stopPropagation();setProjectMenuOpen(false);}}
+    function key(e){
+      if(e.key==='Escape'){
+        e.stopPropagation();
+        setProjectMenuOpen(false);
+        projectBtnRef.current?.focus({preventScroll:true});
+        return;
+      }
+      if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key)) return;
+      const menu=projectMenuPortalRef.current;
+      if(!menu) return;
+      const items=[...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+      if(!items.length) return;
+      e.preventDefault();
+      const idx=items.indexOf(document.activeElement);
+      const next=e.key==='Home'?0:e.key==='End'?items.length-1:
+        e.key==='ArrowDown'?(idx+1)%items.length:(idx<=0?items.length-1:idx-1);
+      items[next]?.focus({preventScroll:true});
+    }
     document.addEventListener('pointerdown',down);
     document.addEventListener('keydown',key);
-    window.addEventListener('resize',updateProjectMenuPos);
-    window.addEventListener('scroll',updateProjectMenuPos,true);
+    window.addEventListener('resize',schedulePos);
+    window.addEventListener('scroll',schedulePos,true);
     return ()=>{
+      if(raf) cancelAnimationFrame(raf);
       document.removeEventListener('pointerdown',down);
       document.removeEventListener('keydown',key);
-      window.removeEventListener('resize',updateProjectMenuPos);
-      window.removeEventListener('scroll',updateProjectMenuPos,true);
+      window.removeEventListener('resize',schedulePos);
+      window.removeEventListener('scroll',schedulePos,true);
     };
   },[projectMenuOpen,updateProjectMenuPos]);
+
+  useEffect(()=>{
+    if(!projectMenuOpen || !projectMenuPos) return;
+    const menu=projectMenuPortalRef.current;
+    if(!menu) return;
+    const target=menu.querySelector('[role="menuitem"].active:not(:disabled)') || menu.querySelector('[role="menuitem"]:not(:disabled)');
+    target?.focus({preventScroll:true});
+  },[projectMenuOpen,projectMenuPos]);
 
   useEffect(()=>{
     if(!activeProject && access!=='read') setAccess('read');
@@ -112,7 +184,8 @@ export default function FreeChat({
   useEffect(()=>{
     let live=true;
     follow.current=true;
-    setError('');setChat(null);
+    previewReq.current++;
+    setError('');setChat(null);setDiffView(null);
     if(id)api.chatRead(id).then(data=>{
       if(!live)return;
       setChat(data);
@@ -125,11 +198,37 @@ export default function FreeChat({
         else setAccess('read');
       }
     }).catch(e=>{if(live)setError(errorText(e));});
-    else setConvertTarget(selectedProject || project || '');
+    else {
+      setAccess('read');
+      setConvertTarget(selectedProject || project || '');
+    }
     return ()=>{live=false;};
   },[id,api]);
 
   useEffect(()=>{
+    if(!id || !api) return;
+    if(api.subscribeFreeChat) {
+      let live=true,loadingRead=false,dirty=false;
+      async function pull(){
+        if(loadingRead){dirty=true;return;}
+        loadingRead=true;
+        try {
+          do {
+            dirty=false;
+            const next=await api.chatRead(id);
+            if(!live) return;
+            setChat(next);
+            if(next.messages.at(-1)?.status!=='running') onHistoryChange?.();
+          } while(live && dirty);
+        } catch(e){if(live)setError(errorText(e));}
+        finally{loadingRead=false;}
+      }
+      const unsub=api.subscribeFreeChat(payload=>{
+        if(payload?.id===id) void pull();
+      });
+      if(running) void pull();
+      return ()=>{live=false;unsub();};
+    }
     if(!running)return;
     let live=true,timer;
     async function poll(){
@@ -157,10 +256,14 @@ export default function FreeChat({
       if(!live)return;
       if(!rows.length)throw new Error('没有可用账号，请在顶部「工具与额度」中登录。');
       setAccounts(rows);
-      setChoice(c=>({...c,accountId:c.accountId||(rows.find(r=>r.selected)||rows.find(r=>!r.unavailable))?.id}));
+      setChoice(c=>{
+        const keep=c.accountId && rows.some(r=>r.id===c.accountId && !r.unavailable);
+        const nextId=keep?c.accountId:((rows.find(r=>r.selected && !r.unavailable)||rows.find(r=>!r.unavailable))?.id||'');
+        return {...c,accountId:nextId};
+      });
     }).catch(e=>{if(live)setFailure(errorText(e));});
     return ()=>{live=false;};
-  },[api,provider,tool?.path,revision,loading]);
+  },[api,provider,tool?.path,tool?.revision,revision,loading]);
 
   useEffect(()=>{
     setCatalog(null);
@@ -187,9 +290,11 @@ export default function FreeChat({
     finally{locked.current=false;setBusy(false);}
   }
 
-  const ready=tool&&entry&&(!agy||account)&&text.trim()&&!blocked;
-  function send(){
-    if(!ready)return;
+  const canSendModel=Boolean(tool&&entry&&(!agy||account)&&!blocked);
+  const ready=canSendModel&&Boolean(text.trim());
+  function sendText(questionText,{clearInput=false}={}){
+    const value=String(questionText||'').trim();
+    if(!canSendModel||!value)return;
     run(async()=>{
       let ticket=catalog.ticket;
       if(Date.now()>=catalog.expires-1000){
@@ -199,13 +304,18 @@ export default function FreeChat({
         ticket=nextCatalog.ticket;
       }
       const next=await api.chatStart({
-        id,text,ticket,model:entry.id,effort:choice.effort||'',
+        id,text:value,ticket,model:entry.id,effort:choice.effort||'',
         project:activeProject||'',access:effectiveAccess,
       });
-      setText('');follow.current=true;setChat(next);
+      if(clearInput) setText('');
+      follow.current=true;setChat(next);
       onHistoryChange?.();
       if(!id)onSelect(next.id);
     });
+  }
+  function send(){
+    if(!ready)return;
+    sendText(text,{clearInput:true});
   }
 
   function changeProject(nextPath){
@@ -228,10 +338,13 @@ export default function FreeChat({
 
   function openFilePreview(file){
     if(!current?.id || !api?.chatFileDiff) return;
+    const req=++previewReq.current;
     setDiffView({file,loading:true,kind:'',content:'',error:''});
     api.chatFileDiff({id:current.id,file}).then(res=>{
+      if(req!==previewReq.current) return;
       setDiffView({file:res.file||file,loading:false,kind:res.kind,content:res.content||'',error:''});
     }).catch(e=>{
+      if(req!==previewReq.current) return;
       setDiffView({file,loading:false,kind:'',content:'',error:errorText(e)});
     });
   }
@@ -247,13 +360,22 @@ export default function FreeChat({
   const ctrlSend=sendShortcut==='ctrl+enter';
 
   return <div className={'chat-workspace free-chat'+(empty?' is-empty':'')} data-testid="free-chat">
+    {current?.archivedAt>0 && <div className="archived-banner" role="status" data-testid="free-archived-banner">
+      <span><Icon name="archive" size={14}/>此自由对话已归档。发送新消息或点击右侧按钮可恢复到列表。</span>
+      {onArchive && <button type="button" className="subtle small-button" data-testid="free-unarchive-banner"
+        disabled={blocked} onClick={()=>run(async()=>{
+          await onArchive({id:current.id,title:current.title},false);
+          const refreshed=await api.chatRead(current.id);
+          setChat(refreshed);
+        })}>取消归档</button>}
+    </div>}
     <div className={'transcript free-log'+(empty?' empty':'')} ref={scroll}
       onScroll={e=>{const s=e.currentTarget;follow.current=s.scrollHeight-s.clientHeight-s.scrollTop<70;}}>
       {!current?<div className="welcome free-welcome">
         <h2>{loading?'正在打开对话…':'想聊点什么？'}</h2>
         {!loading&&<span className="free-welcome-sub">{activeProject?('关联项目：'+projectName(activeProject)):'直接与模型对话，也可在下方选择项目文件夹。'}</span>}
       </div>:<div className="transcript-inner">
-        {current.messages.map((m,i)=><article className="free-turn" key={i}>
+        {current.messages.map((m,i)=><article className="free-turn" key={m.id || m.at || i}>
           <div className="free-question">{m.question}</div>
           <div className="free-author">
             <ModelIcon provider={m.provider} model={m.model} size={17}/>
@@ -261,7 +383,7 @@ export default function FreeChat({
             <small>{m.accountName}</small>
             {m.access==='write'&&<span className="free-access-pill write">可修改</span>}
           </div>
-          <RichText text={m.answer}/>
+          <FreeReply text={m.answer}/>
           {!!m.files?.length&&<div className="free-files">
             <span>改动文件：</span>
             {m.files.map(f=>api?.chatFileDiff && current?.project
@@ -273,10 +395,15 @@ export default function FreeChat({
             {api?.chatOpenFile && current?.project && <button type="button" className="free-file-open"
               onClick={()=>openProjectPath('')}><Icon name="folder" size={12}/>打开目录</button>}
           </div>}
-          {m.status==='running'&&<small className="free-status" role="status">正在回复…</small>}
+          {m.status==='running'&&<small className="free-status is-running" role="status" data-testid="free-thinking"><SnowflakeSpinner size={15}/><span>正在回复…</span></small>}
           {m.status==='failed'&&<div className="free-error" role="alert">{m.error}</div>}
           {['stopped','interrupted'].includes(m.status)&&<small className="free-status">回复已停止</small>}
-          {['stopped','interrupted','failed'].includes(m.status)&&<button type="button" className="link-btn" disabled={!!text||blocked} onClick={()=>setText(m.question)}>重新编辑</button>}
+          <div className="free-turn-actions">
+            {m.status==='done' && m.answer && <CopyReplyButton text={m.answer} api={api}/>}
+            {i===current.messages.length-1 && m.status!=='running' && canSendModel && <button type="button" className="link-btn" data-testid="free-regenerate"
+              onClick={()=>sendText(m.question,{clearInput:false})}><Icon name="retry" size={12}/><span>重新生成</span></button>}
+            {['stopped','interrupted','failed'].includes(m.status)&&<button type="button" className="link-btn" disabled={!!text||blocked} onClick={()=>setText(m.question)}>重新编辑</button>}
+          </div>
         </article>)}
       </div>}
     </div>
@@ -285,16 +412,17 @@ export default function FreeChat({
       {canTransfer&&<div className="free-transfer-bar">
         <span className="free-transfer-label"><Icon name="route" size={14}/>需要多人协作？</span>
         <select aria-label="开发目标项目" title={targetProjectForConvert||'选择项目'} value={targetProjectForConvert} disabled={blocked}
-          onChange={e=>run(async()=>{
+          onChange={e=>{
             const val=e.target.value;
             if(val==='$pick'){
-              const picked=await onProject('$pick');
-              if(picked) setConvertTarget(picked);
+              run(async()=>{
+                const picked=await onProject('$pick');
+                if(picked) setConvertTarget(picked);
+              });
             } else {
-              await onProject(val);
               setConvertTarget(val);
             }
-          })}>
+          }}>
           {!targetProjectForConvert&&<option value="" disabled>选择目标项目</option>}
           {projects.filter(g=>g.path).map(g=><option value={g.path} key={g.key}>{g.name}</option>)}
           <option value="$pick">＋ 选择文件夹</option>
@@ -372,7 +500,7 @@ export default function FreeChat({
       {activeProject && <div className="studio-directory" title={activeProject}>关联目录　{activeProject}</div>}
     </div>
     {diffView && <PluginDialog title={diffView.file} testId="free-diff-dialog"
-      onClose={()=>setDiffView(null)}
+      onClose={()=>{previewReq.current++;setDiffView(null);}}
       actions={<>
         {api?.chatOpenFile && current?.project && <button type="button" className="subtle small-button"
           onClick={()=>openProjectPath(diffView.file)}><Icon name="open" size={13}/>打开文件</button>}
@@ -384,7 +512,7 @@ export default function FreeChat({
         diffView.kind==='empty'?<div className="free-diff-status">暂无可预览的文本内容。</div>:
         <>
           <div className="free-diff-caption">{diffView.kind==='diff'?'Git 工作区差异':'当前文件预览（前 16 KB，无 Git 差异）'}</div>
-          <pre className="free-diff-pre">{diffView.content}</pre>
+          {diffView.kind==='diff'?<DiffPatch text={diffView.content}/>:<pre className="free-diff-pre">{diffView.content}</pre>}
         </>}
     </PluginDialog>}
   </div>;

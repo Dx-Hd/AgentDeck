@@ -9,11 +9,12 @@ import CodexRateLimits from './CodexRateLimits.jsx';
 import AntigravityQuotaStatus from './AntigravityQuotaStatus.jsx';
 import CompatibilityCheck from './CompatibilityCheck.jsx';
 import ProjectTeam from './ProjectTeam.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const newRole={name:'',prompt:'',provider:'codex',model:'',effort:'',access:'read'};
 
 function errorText(err) {
-  return String(err?.message || err || '操作失败。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+  return formatIpcError(err,'操作失败。');
 }
 
 function copyName(source,roles) {

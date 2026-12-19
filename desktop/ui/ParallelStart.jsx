@@ -4,6 +4,7 @@ import {Icon,useProviderName} from './components.jsx';
 import {ModelField,EffortField,useVisibleCatalogs} from './ModelChoices.jsx';
 import {readConditions} from './DeliveryConditions.jsx';
 import {excerpt} from '../core/run-context.cjs';
+import {formatIpcError} from './errors.mjs';
 
 const writable=roles=>roles.filter(role=>role.enabled!==false && role.access==='write');
 const assignment=roleId=>({key:crypto.randomUUID(),roleId:roleId || '',goal:'',provider:'',model:'',effort:''});
@@ -47,7 +48,7 @@ export default function ParallelStart({value,onChange,roles,tools,catalogs,proje
     try {
       await onStart({title:value.title.trim(),assignments:entries.map(prepareAssignment),...(discussion?{trialRunId:discussion.id}:{})});
       onClose();
-    } catch(problem) {setError(String(problem?.message || problem).replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,''));}
+    } catch(problem) {setError(formatIpcError(problem));}
     finally {lock.current=false;setPending(false);}
   }
   return <PluginDialog title={discussion?'试改此方案':'并行试改'} testId="parallel-dialog" busy={pending} onClose={onClose} actions={<>

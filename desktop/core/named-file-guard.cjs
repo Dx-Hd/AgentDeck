@@ -3,6 +3,7 @@
 const path=require('node:path');
 const {spawn}=require('node:child_process');
 const {createInterface}=require('node:readline');
+const {terminateProcessTree,awaitChildClose}=require('./process-tree.cjs');
 
 const command=String.raw`
 $ErrorActionPreference = 'Stop'
@@ -46,7 +47,7 @@ async function holdNamedFiles(paths,signal) {
       protection.abort(error);
     });
   });
-  const stop=()=>child.kill();
+  const stop=()=>{void terminateProcessTree(child);};
   signal?.addEventListener('abort',stop,{once:true});
   const timer=setTimeout(stop,10000);
   try {
@@ -55,13 +56,14 @@ async function holdNamedFiles(paths,signal) {
     signal?.throwIfAborted();
   } catch(error) {
     stop();
-    await closed;
+    await awaitChildClose(child,closed,3000);
+    lines.close();
     throw error;
   } finally {
     clearTimeout(timer);signal?.removeEventListener('abort',stop);
   }
   return {signal:protection.signal,async close(){
-    released=true;child.stdin.end('\n');await closed;
+    released=true;try {child.stdin.end('\n');} catch {}await awaitChildClose(child,closed,5000);lines.close();
   }};
 }
 

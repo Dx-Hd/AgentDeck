@@ -1,9 +1,10 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Icon, projectName, useProviderName, timeText} from './components.jsx';
 import {entriesFor, focusedEntry, readUsage, shortCount, stepCaption} from './environment-session.mjs';
+import {formatIpcError} from './errors.mjs';
 import './environment.css';
 
-const message = error => String(error?.message || error || '读取失败').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+const message = error => formatIpcError(error, '读取失败');
 
 function useEnvironment(project, threadId, run, step) {
   const key = JSON.stringify([project, threadId, run?.id, step?.id]);

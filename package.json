@@ -15,6 +15,9 @@
     "build": "npm run build:main && npm run build:ui",
     "build:main": "node desktop/scripts/build-main.mjs",
     "build:ui": "node desktop/scripts/build-ui.mjs",
+    "dev:ui": "node desktop/scripts/build-ui.mjs --dev --watch",
+    "check": "node desktop/scripts/check.mjs",
+    "clean:artifacts": "node desktop/scripts/clean-artifacts.mjs",
     "start": "npm run build && electron .",
     "package:win": "node desktop/scripts/package-win.mjs"
   },
@@ -29,8 +32,5 @@
     "react-dom": "19.3.1",
     "uqr": "0.1.2",
     "node-pty": "1.1.0"
-  },
-  "allowScripts": {
-    "esbuild@0.28.2": true
   }
 }

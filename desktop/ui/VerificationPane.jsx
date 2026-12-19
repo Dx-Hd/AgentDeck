@@ -8,13 +8,14 @@ import VerificationLog from './VerificationLog.jsx';
 import {interruptedReviewProgress,reviewInterruptionReason,reviewStageTimings} from '../core/verification-results.cjs';
 import './verification.css';
 import {ChecklistSources} from './ChecklistReceipt.jsx';
+import {formatIpcError} from './errors.mjs';
 
 const actionNames={fill:'填写',click:'点击',assertText:'断言文字',assertCount:'断言数量'};
 const statusNames={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
 const continuationNames={pending:'验证通过后继续审查',resumed:'已接回原审查',skipped:'未接回原审查'};
 const serverNames={running:'运行中',starting:'启动中',stopping:'停止中',stopped:'已停止',failed:'启动失败',idle:'未启动'};
 const noRecords=[];
-const human=error=>String(error?.message || error || '操作未完成。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+const human=error=>formatIpcError(error,'操作未完成。');
 let stepNumber=0;
 const newStep=(action='assertText')=>({key:++stepNumber,action,selector:'',value:''});
 

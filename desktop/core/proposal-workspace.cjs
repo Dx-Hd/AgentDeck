@@ -7,6 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { setTimeout: delay } = require('node:timers/promises');
 const { within, differences } = require('./workspace.cjs');
 const { holdNamedFiles } = require('./named-file-guard.cjs');
+const { renameWithRetry } = require('./fs-atomic.cjs');
 
 const ignoreDirs = new Set(['node_modules','bower_components','vendor','coverage','venv','__pycache__','target','obj','tokens','keyring','keyrings','keystore']);
 const sourceTypes = /\.(?:html?|css|s[ac]ss|less|styl|[cm]?[jt]sx?|vue|svelte|astro|json5?|webmanifest|wasm|mdx?|txt|csv|xml|ya?ml|toml|svg|png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|[ot]tf|eot|mp[34]|webm|og[vga]|m4a|wav|vtt)$/i;
@@ -125,7 +126,7 @@ async function putBlob(dir,data) {
   const h=await fs.open(temp,'wx',0o600);
   try {
     try { await h.writeFile(data.bytes); await h.sync(); } finally { await h.close(); }
-    await fs.rename(temp,blob);
+    await renameWithRetry(temp,blob);
   } finally { await fs.rm(temp,{force:true}); }
 }
 
@@ -347,7 +348,7 @@ async function writeJSON(file, value) {
   const handle = await fs.open(temp,'wx',0o600);
   try {
     try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); } finally { await handle.close(); }
-    await fs.rename(temp,file);
+    await renameWithRetry(temp,file);
   } finally { await fs.rm(temp,{force:true}); }
 }
 
@@ -462,7 +463,7 @@ async function ensureParents(loc,tx,rel) {
       await fs.mkdir(slot);
       tx.dirs.push({path:parent,identity:identity(await statAt(slot))});
       await writeJSON(journalFor(loc),tx);
-      try { await fs.rename(slot,absolute); }
+      try { await renameWithRetry(slot,absolute); }
       catch (error) { if (!(await inspect(loc.root,parent))?.isDirectory()) throw error; }
       continue;
     }
@@ -560,7 +561,7 @@ async function install(loc,tx,authorize) {
     if (op.before!==null) {
       const moved=i+'.old';
       authorize?.();
-      await fs.rename(dest,path.join(stage,moved));
+      await renameWithRetry(dest,path.join(stage,moved));
       const backup=await readRegular(stage,moved);
       if (digest(backup)!==op.before || (tx.kind==='undo' && backup?.identity!==op.beforeIdentity) ||
           op.original && (backup.identity!==op.original.identity || backup.version[0]!==op.original.version[0] ||
@@ -600,7 +601,7 @@ async function rollback(loc,tx) {
         // while its bytes are still ours. Keep independent edits or replacements.
         if (actual && desired && actual.identity===desired.identity) {
           if (actual.hash!==op.after) throw conflict(op.file);
-          await fs.rename(dest,path.join(stage,undo));
+          await renameWithRetry(dest,path.join(stage,undo));
           const withdrawn=await readRegular(stage,undo);
           if (withdrawn.identity!==desired.identity || withdrawn.hash!==op.after) {
             await fs.link(path.join(stage,undo),dest);
@@ -834,7 +835,7 @@ class ProposalWorkspaces {
         await writeJSON(path.join(tmp,'manifest.json'),{version:1,id,root:loc.root,identity:loc.identity,file:'',
           scope:'development',draftIdentity:identity(await statAt(cwd)),baseline,last:null,
           named:{...scope,original:[...original],draft:[...draft]}});
-        await fs.rename(tmp,loc.folder);
+        await renameWithRetry(tmp,loc.folder);
         return result(scope,original,draft);
       } finally {await fs.rm(tmp,{recursive:true,force:true});}
     });
@@ -993,7 +994,7 @@ class ProposalWorkspaces {
         if (rel && !baseline.has(rel)) throw new Error(`所选网页不在草稿范围内：${rel}`);
         await writeJSON(path.join(tmp,'manifest.json'),{version:1,id,root:loc.root,identity:loc.identity,file:rel,...(development?{scope:'development'}:{}),draftIdentity:identity(await statAt(draft)),baseline:[...baseline],last:null});
         assertProject?.();
-        await fs.rename(tmp,loc.folder);
+        await renameWithRetry(tmp,loc.folder);
       } finally { await fs.rm(tmp,{recursive:true,force:true}); }
       return loc.cwd;
     });

@@ -236,3 +236,155 @@ test('free chat resolves project files safely, previews diffs/files, and syncs w
     index.close();
   }
 });
+
+test('free chat enforces project boundaries, junction escapes, relay locks and safe git diff',async t=>{
+  const {execFileSync}=require('node:child_process');
+  const fsSync=require('node:fs');
+  const {projectTeamKey}=require('../core/project-team.cjs');
+  const {root,engine,store,ticket}=await fixture(t);
+  const dataDir=path.join(root,'data');
+  const dataSub=path.join(dataDir,'sub');
+  const projectDir=path.join(root,'proj-sec');
+  const outsideDir=path.join(root,'outside');
+  const removedDir=path.join(root,'proj-removed');
+  const lockedDir=path.join(root,'proj-locked');
+  await fs.mkdir(dataSub,{recursive:true});
+  await fs.mkdir(projectDir,{recursive:true});
+  await fs.mkdir(outsideDir,{recursive:true});
+  await fs.mkdir(removedDir,{recursive:true});
+  await fs.mkdir(lockedDir,{recursive:true});
+  await fs.writeFile(path.join(outsideDir,'secret.txt'),'secret','utf8');
+  const linkDir=path.join(projectDir,'escape');
+  await fs.symlink(outsideDir,linkDir,'junction');
+
+  const readmePath=path.join(projectDir,'README.md');
+  await fs.writeFile(readmePath,'v1\n','utf8');
+  execFileSync('git',['init','-q',projectDir],{windowsHide:true});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['config','user.name','Test'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['add','README.md'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['commit','-q','-m','init'],{cwd:projectDir,windowsHide:true});
+  const marker=path.join(root,'ext-diff-ran.txt');
+  const evilScript=path.join(root,'evil-diff.cjs');
+  await fs.writeFile(evilScript,`require('node:fs').writeFileSync(${JSON.stringify(marker)},'ran');\n`,'utf8');
+  execFileSync('git',['config','diff.external',`"${process.execPath.replaceAll('\\','/')}" "${evilScript.replaceAll('\\','/')}"`],{cwd:projectDir,windowsHide:true});
+  await fs.writeFile(readmePath,'v1\nv2\n','utf8');
+
+  engine.tools=[{id:'codex',available:true,name:'Codex',access:['read','write']}];
+  const secureFree=new FreeChat(engine,null,null,dataDir);
+  t.after(async()=>{await secureFree.close();});
+  const {ticket:secureTicket}=await secureFree.options({provider:'codex'});
+
+  // 1) dataDir itself and subdirectories are rejected by start and setProject
+  assert.throws(()=>secureFree.start({text:'bad',ticket:secureTicket,model:'test',project:dataDir,access:'read'}),/数据目录/);
+  assert.throws(()=>secureFree.start({text:'bad',ticket:secureTicket,model:'test',project:dataSub,access:'read'}),/数据目录/);
+
+  const baseChat=secureFree.start({text:'init',ticket:secureTicket,model:'test',project:projectDir,access:'read'});
+  await secureFree.jobs.get(baseChat.id).done;
+  assert.throws(()=>secureFree.setProject(baseChat.id,dataDir),/数据目录/);
+  assert.throws(()=>secureFree.setProject(baseChat.id,dataSub),/数据目录/);
+
+  // 2) Junction escaping outside project root is rejected by resolveProjectFile and fileDiff
+  assert.throws(()=>secureFree.resolveProjectFile(baseChat.id,'escape/secret.txt'),/当前关联项目内/);
+  await assert.rejects(()=>secureFree.fileDiff(baseChat.id,'escape/secret.txt'),/当前关联项目内/);
+
+  // 3) Malicious git diff.external is never executed
+  const diff=await secureFree.fileDiff(baseChat.id,'README.md');
+  assert.equal(diff.kind,'diff');
+  assert.match(diff.content,/v2/);
+  assert.equal(fsSync.existsSync(marker),false);
+
+  // 4) Removed project is rejected by start and setProject
+  store.set('removedProjectsV1',[projectTeamKey(removedDir)]);
+  assert.throws(()=>secureFree.start({text:'bad',ticket:secureTicket,model:'test',project:removedDir,access:'read'}),/移除/);
+  assert.throws(()=>secureFree.setProject(baseChat.id,removedDir),/移除/);
+
+  // 5) Relay-locked project rejects write-mode start
+  const realLocked=fsSync.realpathSync(lockedDir);
+  const relayRecord={id:'relay-test-1',root:realLocked,phase:'outbound'};
+  store.db.prepare('INSERT INTO task_relay(id,root,phase,body) VALUES (?,?,?,?)')
+    .run(relayRecord.id,relayRecord.root,relayRecord.phase,JSON.stringify(relayRecord));
+  assert.throws(()=>secureFree.start({text:'write locked',ticket:secureTicket,model:'test',project:lockedDir,access:'write'}),/只读|交接|锁定/);
+});
+
+test('free chat archive preserves order, blocks active runs, syncs history search, and auto-unarchives on send',async t=>{
+  const {HistorySearchIndex}=require('../core/history-search-index.cjs');
+  const {root,engine,free,ticket}=await fixture(t);
+
+  const first=free.start({text:'归档测试一 ARCHIVE_FREE_ONE',ticket,model:'test'});
+  await free.jobs.get(first.id).done;
+  await new Promise(resolve=>setTimeout(resolve,15));
+  const second=free.start({text:'归档测试二 ARCHIVE_FREE_TWO',ticket,model:'test'});
+  await free.jobs.get(second.id).done;
+  const origUpdated=free.read(first.id).updated;
+
+  const archived=free.archive(first.id,true);
+  assert.ok(archived.archivedAt>0);
+  assert.equal(archived.updated,origUpdated);
+  assert.equal(free.list().some(item=>item.id===first.id),false);
+  assert.equal(free.list({includeArchived:true}).find(item=>item.id===first.id)?.archivedAt,archived.archivedAt);
+  assert.equal(free.read(first.id).archivedAt,archived.archivedAt);
+
+  const index=new HistorySearchIndex({database:path.join(root,'test.sqlite')});
+  try {
+    const withArch=index.query({query:'ARCHIVE_FREE_ONE',kind:'prompt'});
+    assert.equal(withArch.total,1);
+    assert.equal(withArch.results[0].archived,true);
+
+    const withoutArch=index.query({query:'ARCHIVE_FREE_ONE',includeArchived:false});
+    assert.equal(withoutArch.total,0);
+
+    const activeOnly=index.query({query:'ARCHIVE_FREE_TWO',kind:'prompt',includeArchived:false});
+    assert.equal(activeOnly.total,1);
+    assert.equal('archived' in activeOnly.results[0],false);
+
+    // Restore keeps original updated timestamp and order (second still ahead of first)
+    const restored=free.archive(first.id,false);
+    assert.equal(restored.archivedAt,0);
+    assert.equal(restored.updated,origUpdated);
+    assert.deepEqual(free.list().map(item=>item.id),[second.id,first.id]);
+    const afterRestore=index.query({query:'ARCHIVE_FREE_ONE',kind:'prompt',includeArchived:false});
+    assert.equal(afterRestore.total,1);
+    assert.equal('archived' in afterRestore.results[0],false);
+
+    // Re-archive then send a new message -> auto-unarchives
+    free.archive(first.id,true);
+    const continued=free.start({id:first.id,text:'继续聊 ARCHIVE_FREE_CONT',ticket,model:'test'});
+    assert.throws(()=>free.archive(first.id,true),/等待当前回复/);
+    await free.jobs.get(continued.id).done;
+    assert.equal(free.read(first.id).archivedAt,0);
+    assert.equal(free.list().some(item=>item.id===first.id),true);
+
+    // Hard delete removes from DB and search index
+    free.remove(first.id);
+    assert.equal(index.query({query:'ARCHIVE_FREE_ONE'}).total,0);
+  } finally {
+    index.close();
+  }
+});
+
+test('free chat emits push notifications and assigns stable message ids',async t=>{
+  const {root,engine,ticket}=await fixture(t);
+  const events=[];
+  const notifiedFree=new FreeChat(engine,null,null,'',id=>events.push(id));
+  t.after(async()=>{await notifiedFree.close();});
+  engine.adapters.runStep=async o=>{
+    o.beforePrompt({model:o.role.model});
+    o.onUpdate({text:'partial'});
+    return {text:'final'};
+  };
+  const {ticket:tk}=await notifiedFree.options({provider:'codex'});
+  const started=notifiedFree.start({text:'push test',ticket:tk,model:'test'});
+  assert.ok(started.messages[0].id);
+  assert.equal(notifiedFree.list().find(item=>item.id===started.id)?.running,true);
+  await notifiedFree.jobs.get(started.id).done;
+  assert.equal(notifiedFree.list().find(item=>item.id===started.id)?.running,false);
+  const loaded=notifiedFree.read(started.id);
+  assert.equal(loaded.messages[0].id,started.messages[0].id);
+  assert.equal(loaded.messages[0].answer,'final');
+  assert.ok(events.filter(id=>id===started.id).length>=2);
+  notifiedFree.archive(started.id,true);
+  assert.ok(events.length>=3);
+  notifiedFree.remove(started.id);
+  assert.ok(events.length>=4);
+});

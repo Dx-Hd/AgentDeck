@@ -1,5 +1,5 @@
 import React, {useContext,useEffect,useId,useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {EmptyNote, Icon, RichText, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
+import {EmptyNote, Icon, RichText, SnowflakeSpinner, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
 import ModelIcon from './studio/ModelIcon.jsx';
 import {runTimingView} from './run-status-view.mjs';
 import {Badge,Button} from './affectui/index.jsx';
@@ -39,7 +39,8 @@ function VisibleReply({step,hit}) {
   const output=String(step.output || '');
   const long=output.length>2200;
   if(hit) return <div className="rich-text history-raw-output"><Origin hit={hit} record={step} anchor="step"/></div>;
-  if (!output) return <span className="step-brief">{step.detail || (step.state==='queued'?'等待调度':step.state==='running'?'正在处理…':'')}</span>;
+  if (!output && step.state==='running') return <span className="step-brief is-running" data-testid={'step-thinking-'+step.id}><SnowflakeSpinner size={14}/><span>{step.detail || '正在处理…'}</span></span>;
+  if (!output) return <span className="step-brief">{step.detail || (step.state==='queued'?'等待调度':'')}</span>;
   return <><RichText text={long && !expanded?output.slice(0,1900)+'…':output}/>
     {long && <button className="link-btn" type="button" onClick={()=>setExpanded(!expanded)}>{expanded?'收起长回复':'展开完整回复'}<Icon name={expanded?'down':'chevron'} size={13}/></button>}
   </>;
@@ -561,30 +562,7 @@ function ExperienceReferences({run,project,onOrigin,revision}) {
   </details>;
 }
 
-export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
-  const providerName=useProviderName();
-  const scroll=useRef(null);
-  const hit=useContext(HistoryHitContext);
-  const atBottom=useRef(true);
-  const lastThread=useRef(null);
-  const lastPriority=useRef(null);
-  useLayoutEffect(()=>{
-    const el=scroll.current;
-    if (!el || !visible) return;
-    if(hit) {atBottom.current=false;lastThread.current=thread?.id;return;}
-    const changedThread=lastThread.current!==thread?.id;
-    if(changedThread) {atBottom.current=true;lastThread.current=thread?.id;}
-    const priority=el.querySelector('.transcript-inner > .run-block:last-child > [data-run-priority]');
-    const changedPriority=lastPriority.current!==priority;
-    lastPriority.current=priority;
-    if(atBottom.current) {
-      if(priority && (changedThread || changedPriority)) el.scrollTop+=priority.getBoundingClientRect().top-el.getBoundingClientRect().top;
-      else el.scrollTop=el.scrollHeight;
-    }
-  },[thread,visible,hit]);
-  return <div ref={scroll} className={'transcript'+(!thread?.runs?.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
-    {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
-    {!thread?.runs?.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}</div>:<div className="transcript-inner">{thread.runs.map(run=>{
+const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLatest,providerName,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending}) {
       const steps=run.steps || [];
       const namedReview=steps.find(step=>pendingNamedReview(run,step) && retryable(thread,run,step));
       const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
@@ -599,7 +577,7 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
       const singleVerificationFailure=!run.parallel && !run.proposalId && !collaboration
         ?completedVerificationFailure(run):undefined;
       const singleAutomationFailure=run.source?.kind==='automation'?singleVerificationFailure:undefined;
-      const verificationReview=run===thread.runs.at(-1) && run.state!=='cancelled' &&
+      const verificationReview=isLatest && run.state!=='cancelled' &&
         issues?.findLast(step=>step.kind==='review' && step.verdict==='unverified' &&
           ['failed','completed'].includes(step.state));
       const reviewVerification=Number.isFinite(verificationReview?.finishedAt) && run.verifications?.reduce((latest,record)=>{
@@ -617,7 +595,7 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
           '交接前已暂停，原步骤和文件记录保留。请按当前交接状态处理。':run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}
         onVerification={onVerification} onInspect={onInspect} onFile={onArtifact && (path=>onArtifact(thread.id,path,run.proposalId))}
-        pending={pending} isLatest={run.id===thread.runs.at(-1)?.id}/>;
+        pending={pending} isLatest={isLatest}/>;
       const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
       const gitInHeading=Boolean(result && !ciRepair && run.gitDelivery);
       const gitReadTime=gitInHeading && timeText(run.gitDelivery.pr?.checkedAt || run.gitDelivery.prCheckedAt);
@@ -644,10 +622,12 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
         data-testid={'save-delivery-'+run.id}
         onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
         <Icon name="file" size={13}/>保存交付记录</button>;
-      const reply=step=><article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
+      const reply=step=>{
+        const stepFailure=resolveStepFailureDisplay(step);
+        return <article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
           <ModelIcon provider={step.provider} model={step.confirmedModel || step.model} size={22}/>
           <div className="response-content">
-            <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
+            <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button type="button" className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
               {!result && step===saveableReply && copyDelivery}
               {!result && !issues && step===saveableReply && saveDelivery}
             </div>
@@ -656,9 +636,9 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
             <UnverifiedFileChanges records={step.unverifiedFileChanges}/>
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
             {step.error && <div className="inline-error">{step.error}</div>}
-            {step.error && <FailureHint failure={resolveStepFailureDisplay(step)} testId={'step-failure-hint-'+step.id}/>}
+            {step.error && <FailureHint failure={stepFailure} testId={'step-failure-hint-'+step.id}/>}
             <RecoveryStopNote run={run} step={step} testId={'recovery-stop-'+step.id}/>
-            <PermissionDenialReasons failure={resolveStepFailureDisplay(step)} records={step.unverifiedFileChanges}/>
+            <PermissionDenialReasons failure={stepFailure} records={step.unverifiedFileChanges}/>
             <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'review-session-recovery-'+step.id}/>
             <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'summary-session-recovery-'+step.id}/>
             <AttemptHistory step={step} run={run} onVerification={onVerification}/>
@@ -671,7 +651,8 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
             {step!==namedReview && retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} repairTarget={repairDraftFor?.(run,step)} conflictFallback={conflictFallbackFor?.(run,step)} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} pending={pending}/>}
           </div>
         </article>;
-      return <section key={run.id} className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
+      };
+      return <section className="run-block" data-testid={'run-'+run.id} aria-label="任务对话">
         <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
         <AsideSource run={run} onOrigin={onOrigin}/>
         {run.parallel && run.source?.trialRunId && <div className="run-source">
@@ -756,16 +737,51 @@ export function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,
             onClick={()=>onDiscuss(run)}>{isActive(run.state)?'停止并重排':'分叉讨论'}</button>}
           {canTrial && onDiscuss && run.source?.kind==='aside' && run.state==='completed' && <button type="button" className="link-btn"
             data-testid={'trial-run-'+run.id} disabled={pending} onClick={()=>onDiscuss(run,{trial:true})}>试改此方案</button>}
-          <button className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
+          <button type="button" className="run-inspect" onClick={()=>onInspect(run.id,null)}>执行详情<Icon name="chevron" size={12}/></button></div>
         {process.length>0 && <details className="text-fold collaboration-process" data-testid={'collaboration-process-'+run.id}
           open={process.some(step=>step.id===selected?.stepId)?true:undefined}>
           <summary>查看协作过程</summary>
           <div className="responses">{process.map(reply)}</div>
         </details>}
       </section>;
-    })}</div>}
+});
+
+export const Transcript=React.memo(function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
+  const providerName=useProviderName();
+  const scroll=useRef(null);
+  const hit=useContext(HistoryHitContext);
+  const atBottom=useRef(true);
+  const lastThread=useRef(null);
+  const lastPriority=useRef(null);
+  useLayoutEffect(()=>{
+    const el=scroll.current;
+    if (!el || !visible) return;
+    if(hit) {atBottom.current=false;lastThread.current=thread?.id;return;}
+    const changedThread=lastThread.current!==thread?.id;
+    if(changedThread) {atBottom.current=true;lastThread.current=thread?.id;}
+    const priority=el.querySelector('.transcript-inner > .run-block:last-child > [data-run-priority]');
+    const changedPriority=lastPriority.current!==priority;
+    lastPriority.current=priority;
+    if(atBottom.current) {
+      if(priority && (changedThread || changedPriority)) el.scrollTop+=priority.getBoundingClientRect().top-el.getBoundingClientRect().top;
+      else el.scrollTop=el.scrollHeight;
+    }
+  },[thread,visible,hit]);
+  const runs=thread?.runs || [];
+  return <div ref={scroll} className={'transcript'+(!runs.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
+    {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
+    {!runs.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}</div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>{runs.map((run,index)=>
+      <RunBlock key={run.id} run={run} thread={thread} hit={hit?.runId===run.id?hit:null} relayReadOnly={relayReadOnly} isLatest={index===runs.length-1} providerName={providerName}
+        onInspect={onInspect} onVisual={onVisual} onSource={onSource} onOrigin={onOrigin} onDiscuss={onDiscuss} canTrial={canTrial}
+        onCapture={onCapture} onArtifact={onArtifact} onRecheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}
+        onVerification={onVerification} onFileDiff={onFileDiff} onParallel={onParallel} onRetry={onRetry}
+        repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair}
+        onReuseSupplement={onReuseSupplement} onReviseSupplement={onReviseSupplement} onSendQueuedSupplement={onSendQueuedSupplement}
+        canTransfer={canTransfer} onGitDelivery={onGitDelivery} onCopyDelivery={onCopyDelivery} onSaveDelivery={onSaveDelivery}
+        onAcceptNamed={onAcceptNamed} onExperience={onExperience} experienceRevision={experienceRevision} pending={pending}/>
+    )}</div>}
   </div>;
-}
+});
 
 function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onVerification,pending,revealOriginalReview,openSupplementReview=false}) {
   const providerName=useProviderName();
@@ -787,6 +803,7 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
   const diffSource=evidence?.source==='workspace'?'工作台写前写后采集':evidence?.source==='cli'?'CLI 自报差异':
     !run.parallel && !run.proposalId && !run.workflow && step.state!=='running'?'来源未标记':'';
   const modelInfo=stepModelDisplay(step,{isCurrent:true,providerName,effortName});
+  const stepFailure=resolveStepFailureDisplay(step);
   return <div className="timeline-detail">
     <div className="step-connection" data-testid={'step-model-'+step.id}>
       <Icon name="terminal" size={13}/>
@@ -816,9 +833,9 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
     {evidence?.captureComplete===false && <p>工作区采集不完整</p>}
     {step.sessionId && <details className="text-fold session"><summary>会话编号</summary><code>{step.sessionId}</code></details>}
     {step.error && <p className="inline-error">{key==='error'?origin:step.error}</p>}
-    {step.error && <FailureHint failure={resolveStepFailureDisplay(step)} testId={'detail-step-failure-hint-'+step.id}/>}
+    {step.error && <FailureHint failure={stepFailure} testId={'detail-step-failure-hint-'+step.id}/>}
     <RecoveryStopNote run={run} step={step} testId={'detail-recovery-stop-'+step.id} details/>
-    <PermissionDenialReasons failure={resolveStepFailureDisplay(step)} records={step.unverifiedFileChanges}/>
+    <PermissionDenialReasons failure={stepFailure} records={step.unverifiedFileChanges}/>
     <ReviewSessionRecovery record={step.reviewSessionRecovery} state={step.state} error={step.error} testId={'detail-review-session-recovery-'+step.id}/>
     <SummarySessionRecovery record={step.summarySessionRecovery} state={step.state} error={step.error} testId={'detail-summary-session-recovery-'+step.id} hit={key==='summarySessionRecovery'?hit:null} hostRecord={step} anchor="step"/>
     <OriginalReviewContinuation step={step} run={run} onVerification={onVerification} details reveal={revealOriginalReview}/>
@@ -829,11 +846,7 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
   </div>;
 }
 
-export function Inspector({project,thread,runId,stepId,originalReview,openSupplementReview=false,onInspect,onOpenProject,onArtifact,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onVerification,onClose,pending}) {
-  const runs=thread?.runs || [];
-  const run=runs.find(r=>r.id===runId) || (originalReview?undefined:runs.at(-1));
-  const steps=run?.steps || [];
-  const done=steps.filter(s=>s.state==='completed').length;
+function InspectorTiming({run}) {
   const [timingOpen,setTimingOpen]=useState(false);
   const [now,setNow]=useState(()=>Date.now());
   const timingToggleRef=useRef(null);
@@ -846,6 +859,60 @@ export function Inspector({project,thread,runId,stepId,originalReview,openSupple
     const timer=setInterval(()=>setNow(Date.now()),1000);
     return ()=>clearInterval(timer);
   },[live,run?.id]);
+  if(!timing) return null;
+  return <div className="inspector-timing" data-testid="inspector-timing"
+    onKeyDown={event=>{
+      if(timingOpen && event.key==='Escape' && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        setTimingOpen(false);
+        timingToggleRef.current?.focus();
+      }
+    }}>
+    <button type="button" ref={timingToggleRef} className="inspector-timing-toggle"
+      data-testid="inspector-timing-toggle" aria-expanded={timingOpen} aria-controls={timingPanelId}
+      title={timing.total.durationMs!=null?(timing.total.isElapsedFromCreated?'整轮经过时间（含排队） ':'整轮耗时 ')+timing.total.durationMs+' ms · 点击展开各阶段耗时':'展开本轮各阶段耗时'}
+      onClick={()=>setTimingOpen(open=>!open)}>
+      <Icon name="clock" size={12}/>
+      <span>{timing.total.isElapsedFromCreated?'整轮经过':'本轮耗时'}</span>
+      <strong data-testid="inspector-timing-total">{timing.total.label}</strong>
+      <Icon name={timingOpen?'down':'chevron'} size={11}/>
+    </button>
+    {timingOpen && <div id={timingPanelId} className="inspector-timing-panel" data-testid="inspector-timing-panel">
+      {timing.entries.length>0 ? <ol className="run-timing-list inspector-timing-list" data-testid="inspector-timing-list">
+        {timing.entries.map(entry=><li key={entry.id} className={'run-timing-item is-'+entry.status} data-testid={'inspector-timing-entry-'+entry.id}>
+          <span className="run-timing-phase">{entry.phaseLabel}</span>
+          <span className="run-timing-source">{entry.sourceLabel}</span>
+          {entry.parallel && <span className="run-timing-tag">并行</span>}
+          {entry.reused && <span className="run-timing-tag">复用 {entry.reuseCount-1} 次</span>}
+          <span className="run-timing-duration" title={entry.durationMs!=null?entry.durationMs+' ms':undefined}>{entry.label}</span>
+        </li>)}
+      </ol> : <p className="run-timing-empty">暂无阶段计时记录</p>}
+    </div>}
+  </div>;
+}
+
+function StepDuration({run,stepId}) {
+  const [now,setNow]=useState(()=>Date.now());
+  const timing=useMemo(()=>runTimingView(run,{now}),[run,now]);
+  const stepTiming=timing?.stepTimings?.[stepId];
+  const live=stepTiming?.status==='running';
+  useEffect(()=>{
+    if(!live) return;
+    setNow(Date.now());
+    const timer=setInterval(()=>setNow(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  },[live,run?.id,stepId]);
+  if(!stepTiming) return null;
+  return <span className={'timeline-duration is-'+stepTiming.status} data-testid={'step-duration-'+stepId}
+    title={stepTiming.durationMs!=null?stepTiming.durationMs+' ms':undefined}>{stepTiming.label}</span>;
+}
+
+export const Inspector=React.memo(function Inspector({project,thread,runId,stepId,originalReview,openSupplementReview=false,onInspect,onOpenProject,onArtifact,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onVerification,onClose,pending}) {
+  const runs=thread?.runs || [];
+  const run=runs.find(r=>r.id===runId) || (originalReview?undefined:runs.at(-1));
+  const steps=run?.steps || [];
+  const done=steps.filter(s=>s.state==='completed').length;
   const originalStep=originalReview?.stepId && Number.isSafeInteger(originalReview.attempt) && steps.find(step=>step.id===originalReview.stepId &&
     originalReviewTarget(step)?.attempt===originalReview.attempt);
   const expanded=originalReview?originalStep?.id:stepId;
@@ -855,51 +922,20 @@ export function Inspector({project,thread,runId,stepId,originalReview,openSupple
   return <aside className="inspector" aria-label="执行详情" data-testid="inspector">
     <div className="inspector-top"><h2>任务详情</h2><button type="button" className="icon-btn" title="收起任务详情" aria-label="收起任务详情" onClick={onClose}><Icon name="close" size={15}/></button></div>
     <div className="inspector-body">
-      <div className="project-info"><div className="section-kicker">当前项目</div><div className="project-heading"><Icon name="folder" size={17}/><strong>{projectName(project)}</strong>{project && <button className="icon-btn" title="打开项目文件夹" aria-label="打开项目文件夹" onClick={()=>onOpenProject(thread?.id || '')} data-testid="open-project"><Icon name="open" size={13}/></button>}</div>{project && <p className="project-path" title={project}>{project}</p>}</div>
+      <div className="project-info"><div className="section-kicker">当前项目</div><div className="project-heading"><Icon name="folder" size={17}/><strong>{projectName(project)}</strong>{project && <button type="button" className="icon-btn" title="打开项目文件夹" aria-label="打开项目文件夹" onClick={()=>onOpenProject(thread?.id || '')} data-testid="open-project"><Icon name="open" size={13}/></button>}</div>{project && <p className="project-path" title={project}>{project}</p>}</div>
       <div className="rail-rule"/>
       <div className="progress-heading"><h3>执行进度</h3>{steps.length>0 && <span>{done} / {steps.length}</span>}</div>
-      {timing && <div className="inspector-timing" data-testid="inspector-timing"
-        onKeyDown={event=>{
-          if(timingOpen && event.key==='Escape' && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            event.stopPropagation();
-            setTimingOpen(false);
-            timingToggleRef.current?.focus();
-          }
-        }}>
-        <button type="button" ref={timingToggleRef} className="inspector-timing-toggle"
-          data-testid="inspector-timing-toggle" aria-expanded={timingOpen} aria-controls={timingPanelId}
-          title={timing.total.durationMs!=null?(timing.total.isElapsedFromCreated?'整轮经过时间（含排队） ':'整轮耗时 ')+timing.total.durationMs+' ms · 点击展开各阶段耗时':'展开本轮各阶段耗时'}
-          onClick={()=>setTimingOpen(open=>!open)}>
-          <Icon name="clock" size={12}/>
-          <span>{timing.total.isElapsedFromCreated?'整轮经过':'本轮耗时'}</span>
-          <strong data-testid="inspector-timing-total">{timing.total.label}</strong>
-          <Icon name={timingOpen?'down':'chevron'} size={11}/>
-        </button>
-        {timingOpen && <div id={timingPanelId} className="inspector-timing-panel" data-testid="inspector-timing-panel">
-          {timing.entries.length>0 ? <ol className="run-timing-list inspector-timing-list" data-testid="inspector-timing-list">
-            {timing.entries.map(entry=><li key={entry.id} className={'run-timing-item is-'+entry.status} data-testid={'inspector-timing-entry-'+entry.id}>
-              <span className="run-timing-phase">{entry.phaseLabel}</span>
-              <span className="run-timing-source">{entry.sourceLabel}</span>
-              {entry.parallel && <span className="run-timing-tag">并行</span>}
-              {entry.reused && <span className="run-timing-tag">复用 {entry.reuseCount-1} 次</span>}
-              <span className="run-timing-duration" title={entry.durationMs!=null?entry.durationMs+' ms':undefined}>{entry.label}</span>
-            </li>)}
-          </ol> : <p className="run-timing-empty">暂无阶段计时记录</p>}
-        </div>}
-      </div>}
+      <InspectorTiming run={run}/>
       {originalReview && !originalStep && <p role="status" data-testid="original-review-unavailable">原审查记录已不可用。</p>}
       {!steps.length?(originalReview && !run?null:<EmptyNote icon="clock" title={run?'正在准备任务':'等待任务'}>{run?'任务产生的步骤会显示在这里。':'发送任务后，可以在这里查看职位分工和交付文件。'}</EmptyNote>):
         <ol className="timeline">{steps.map(step=>{
           const open=Boolean(expanded) && expanded===step.id;
-          const stepTiming=timing?.stepTimings?.[step.id];
           return <li key={step.id} className={'timeline-item '+(open?'expanded ':'')+'timeline-'+step.state}>
             <button type="button" className="timeline-toggle" data-testid={'step-'+step.id} aria-expanded={open} onClick={()=>toggle(step)}>
               <span className="timeline-node"/><span className="timeline-content"><strong>{step.roleName}</strong>
                 {(step.handoff || step.relation) && <small>{step.handoff ? (step.handoff.kind==='review'?'请人验收':'委托给')+' · '+step.handoff.targetRoleName : relationLabel(step,steps)}</small>}
                 <span className="timeline-state-row"><StateLabel state={step.state}/>
-                  {stepTiming && <span className={'timeline-duration is-'+stepTiming.status} data-testid={'step-duration-'+step.id}
-                    title={stepTiming.durationMs!=null?stepTiming.durationMs+' ms':undefined}>{stepTiming.label}</span>}
+                  <StepDuration run={run} stepId={step.id}/>
                 </span></span><Icon name={open?'down':'chevron'} size={13}/>
             </button>
             {open && <StepDetail step={step} run={run} thread={thread} onInspect={onInspect} onArtifact={onArtifact} onRetry={onRetry} repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} onVerification={onVerification} pending={pending} revealOriginalReview={step===originalStep} openSupplementReview={Boolean(openSupplementReview)}/>}
@@ -907,4 +943,4 @@ export function Inspector({project,thread,runId,stepId,originalReview,openSupple
         })}</ol>}
     </div>
   </aside>;
-}
+});

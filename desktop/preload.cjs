@@ -32,7 +32,7 @@ if (process.isMainFrame) {
   ipcRenderer.on('deck:workspace',(_event,frame)=>updateAppearance(frame?.globals?.appearance));
   ipcRenderer.on('deck:snapshot',(_event,state)=>updateAppearance(state?.appearance));
 }
-for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','acceptNamedDraft','visualDiff','visualDiscard','cancel','retry',
+for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail','threadArchive','threadDelete','searchHistory','setAppearance','environment','readContext','compactContext','selectProject','useSample','listModels','connectionModels','refreshTools','checkConnection','cancelConnection','setBinary','login','openProject','openArtifact','previewInfo','previewOpen','saveRole','createRole','setRoleEnabled','send','addRunSupplement','visualSubmit','visualAccept','acceptNamedDraft','visualDiff','visualDiscard','cancel','retry',
   'chooseDirectory','selectProjectFiles','switchProject','pinProject','removeProject','taskBoard','saveProjectTeam','projectTeamVerification','projectModelStatus','projectTeamDraft','adoptionUndoPreview','adoptionUndoApply','saveAutomation','toggleAutomation','runAutomation','removeAutomation','setStartupPreference','recheckDelivery','remediateDelivery',
   'reviseRunSupplement','sendQueuedSupplement','steerRunSupplement','askAside','transferRunStep','recheckRequiredTest',
   'experienceInfo','changeExperience','previewModelStrategy',
@@ -41,7 +41,7 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow','goalOverview','changeGoal','saveGoalReport',
   'teamActivity','activityLog','efficiency','eventInbox','eventPolicy','refreshInbox','decideInbox',
   'deviceStatus','deviceControl',
-  'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvert','chatRename','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
+  'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvert','chatRename','chatArchive','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
   'globalAgentRead','globalAgentSave','globalExperienceList','globalExperienceSave','globalExperienceRemove','openDataDir',
   'automationOverview','changeNightPower','reviewAutomationProject','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus','readAccountQuota','agyAccount',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verifyCriteria','suggestCriteria','verificationCancel','verificationImage','verificationRecord','verificationContinueReview','verificationReReview',
@@ -78,6 +78,12 @@ api.subscribe=callback=>{
   const listener=(_event,state)=>callback(state);
   ipcRenderer.on('deck:snapshot',listener);
   return ()=>{watching=false;unsubscribe();ipcRenderer.removeListener('deck:snapshot',listener);};
+};
+api.subscribeFreeChat=callback=>{
+  if(typeof callback!=='function') return ()=>{};
+  const listener=(_event,payload)=>callback(payload);
+  ipcRenderer.on('deck:freeChat',listener);
+  return ()=>ipcRenderer.removeListener('deck:freeChat',listener);
 };
 api.subscribeNavigation=callback=>{
   if(typeof callback!=='function') return ()=>{};

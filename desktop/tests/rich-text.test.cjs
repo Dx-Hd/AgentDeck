@@ -54,3 +54,39 @@ test('网址、不完整引用和代码中的文件引用保留原来的展示',
   assert.ok(html.includes(`<code>${escapedReference}</code>`));
   assert.ok(html.includes(`<pre class="code-block" aria-label="md">${escapedReference}</pre>`));
 });
+
+test('支持列表、引用、表格、分割线、斜体与代码块头栏复制按钮，且不误伤标识符', () => {
+  const html = render([
+    '变量 foo_bar_baz 和 *斜体* 以及 **加粗**。',
+    '',
+    '> 第一行引用',
+    '> 第二行引用',
+    '',
+    '- 苹果',
+    '- 香蕉',
+    '',
+    '1. 步骤一',
+    '2. 步骤二',
+    '',
+    '---',
+    '',
+    '| 名称 | 说明 |',
+    '| --- | --- |',
+    '| A | 内容 A |',
+    '',
+    '```js',
+    'console.log(1);',
+    '```',
+  ].join('\n'));
+
+  assert.ok(html.includes('foo_bar_baz'));
+  assert.ok(html.includes('<em>斜体</em>'));
+  assert.ok(html.includes('<strong>加粗</strong>'));
+  assert.ok(html.includes('<blockquote><p>第一行引用\n第二行引用</p></blockquote>'));
+  assert.ok(html.includes('<ul><li>苹果</li><li>香蕉</li></ul>'));
+  assert.ok(html.includes('<ol><li>步骤一</li><li>步骤二</li></ol>'));
+  assert.ok(html.includes('<hr/>'));
+  assert.ok(html.includes('<div class="rich-table-wrap"><table><thead><tr><th>名称</th><th>说明</th></tr></thead><tbody><tr><td>A</td><td>内容 A</td></tr></tbody></table></div>'));
+  assert.ok(html.includes('<div class="code-block-head"><span class="code-block-lang">js</span><button type="button" class="code-copy-btn"'));
+  assert.ok(html.includes('<pre class="code-block" aria-label="js">console.log(1);</pre>'));
+});

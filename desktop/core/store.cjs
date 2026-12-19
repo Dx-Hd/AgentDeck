@@ -235,6 +235,9 @@ class ThreadRecords extends Map {
     return thread;
   }
   *loaded() {for(const [id,thread] of super.entries()) if(!this.cold.has(id)) yield thread;}
+  *detachedValues() {
+    for(const id of this.keys()) yield this.cold.has(id)?this.read(id):super.get(id);
+  }
   *values() {for(const id of this.keys()) yield this.get(id);}
   *entries() {for(const id of this.keys()) yield [id,this.get(id)];}
   [Symbol.iterator]() {return this.entries();}
@@ -433,6 +436,24 @@ class Store {
         if(current) this.threads.set(thread.id,current);
         else this.threads.delete(thread.id);
       }
+      throw error;
+    }
+  }
+  deleteThread(id) {
+    if(this.conflicts.has(id)) throw this.conflicts.get(id);
+    if(!this.threads.has(id)) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result=this.db.prepare('DELETE FROM threads WHERE id=?').run(id);
+      this.db.exec('COMMIT');
+      this.headers.queue.delete(id);
+      this.journal.large.delete(id);
+      this.journal.known.delete(id);
+      this.threads.delete(id);
+      this.conflicts.delete(id);
+      return result.changes>0;
+    } catch(error) {
+      if(this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
   }

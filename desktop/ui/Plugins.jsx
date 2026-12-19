@@ -2,10 +2,11 @@ import React, {useEffect, useRef, useState} from 'react';
 import {Icon,projectName} from './components.jsx';
 import PluginDialog from './PluginDialog.jsx';
 import Packs, {PackIssues, PackOrigin} from './Packs.jsx';
+import {formatIpcError} from './errors.mjs';
 import './plugins.css';
 
 function errorMessage(error) {
-  return String(error?.message || error || '操作失败。').replace(/^Error invoking remote method '[^']+':\s*/,'').replace(/^Error:\s*/,'');
+  return formatIpcError(error,'操作失败。');
 }
 
 function CommandForm({plugin,command,roles,project,busy,run,api,onCompose,onAutomate}) {

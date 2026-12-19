@@ -556,6 +556,7 @@ async function main(suites) {
         for (const file of files) await cp(path.join(directory, file), path.join(destination, file));
         const relative = path.relative(repository, destination).split(path.sep).join('/');
         console.log(`PASS · ${label}：${relative}/（${files.join('、')}）`);
+        await pruneOverviewRuns(evidenceRoot, 20).catch(() => {});
       }
       return result;
     };
@@ -591,6 +592,21 @@ async function main(suites) {
       throw new Error('临时目录的位置发生变化：' + scratch);
     }
     await rm(scratch, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+  }
+}
+
+async function pruneOverviewRuns(evidenceRoot, keep = 20) {
+  const entries = await readdir(evidenceRoot, { withFileTypes: true });
+  const runs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^run-/.test(entry.name)) continue;
+    const full = path.join(evidenceRoot, entry.name);
+    const info = await stat(full);
+    runs.push({ name: entry.name, path: full, mtimeMs: info.mtimeMs });
+  }
+  runs.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+  for (const old of runs.slice(keep)) {
+    await rm(old.path, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
   }
 }
 

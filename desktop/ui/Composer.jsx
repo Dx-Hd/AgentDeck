@@ -91,45 +91,49 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const mention=supplementing?null:mentionAt(text,caret);
   const anchor=mention ? mention.start+'|'+mention.query : '';
   const query=mention?.query.toLocaleLowerCase();
-  const choices=mention ? roles.filter(role=>role.name.toLocaleLowerCase().includes(query))
-    .map(role=>({id:role.id,label:role.name,role})) : [];
-  const isToolAvailable=role=>Boolean(role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available));
-  const developerRole=roles.find(role=>role.id==='developer');
-  const availableReviewers=roles.filter(role=>isReviewRole(role) && isToolAvailable(role));
-  const draftMentionIds=mention?draftContext(text.slice(0,mention.start)+text.slice(caret),mentionRoles).ids:new Set();
-  const mentionedAllReviewers=(mentionRoles || roles).filter(role=>isReviewRole(role) && draftMentionIds.has(role.id));
-  const unavailableMentionedReviewers=mentionedAllReviewers.filter(role=>{
-    const teamRole=roles.find(item=>item.id===role.id);
-    return !teamRole || !isToolAvailable(teamRole);
-  });
-  const mentionedReviewers=availableReviewers.filter(role=>draftMentionIds.has(role.id));
-  const builtInReviewer=availableReviewers.find(role=>role.id==='reviewer');
-  const selectedReviewers=unavailableMentionedReviewers.length?[]
-    :mentionedReviewers.length?mentionedReviewers
-    :availableReviewers.length===1?availableReviewers
-    :builtInReviewer?[builtInReviewer]
-    :[];
-  const ambiguousReviewers=!unavailableMentionedReviewers.length && !mentionedReviewers.length && availableReviewers.length>1 && !builtInReviewer;
-  const members=selectedReviewers.length && developerRole?[developerRole,...selectedReviewers]:[];
-  const allowedQuickIds=new Set([developerRole?.id,...selectedReviewers.map(role=>role.id)].filter(Boolean));
-  const extraQuickMentions=[...draftMentionIds].filter(id=>!allowedQuickIds.has(id));
-  const quickMatchesQuery=!query || quickDevelopReviewChoice.label.toLocaleLowerCase().startsWith(query);
-  if(project && mention && quickMatchesQuery && isToolAvailable(developerRole) &&
-      (availableReviewers.length || unavailableMentionedReviewers.length)) {
-    if(hasPluginCommands) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'草稿含插件命令，请用普通入口'});
-    else if(unavailableMentionedReviewers.length) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'所选审查职位不可用'});
-    else if(ambiguousReviewers) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'请先 @ 点名审查职位'});
-    else if(developerRole.access!=='write') choices.push({...quickDevelopReviewChoice,disabled:true,hint:'需要开发职位具备写入权限'});
-    else if(selectedReviewers.length!==1) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'请仅选择一个审查职位'});
-    else if(extraQuickMentions.length) choices.push({...quickDevelopReviewChoice,disabled:true,hint:'仅支持开发与单个审查职位'});
-    else choices.push({...quickDevelopReviewChoice,members,quick:true});
-  }
-  if(project && mention && developThenReview.label.includes(query) && isToolAvailable(developerRole) &&
-      (availableReviewers.length || unavailableMentionedReviewers.length)) {
-    if(unavailableMentionedReviewers.length) choices.push({...developThenReview,disabled:true,hint:'所选审查职位不可用'});
-    else if(ambiguousReviewers) choices.push({...developThenReview,disabled:true,hint:'请先 @ 点名审查职位'});
-    else choices.push({...developThenReview,members});
-  }
+  const {choices,members}=useMemo(()=>{
+    if(!mention) return {choices:[],members:[]};
+    const nextChoices=roles.filter(role=>role.name.toLocaleLowerCase().includes(query))
+      .map(role=>({id:role.id,label:role.name,role}));
+    const isToolAvailable=role=>Boolean(role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available));
+    const developerRole=roles.find(role=>role.id==='developer');
+    const availableReviewers=roles.filter(role=>isReviewRole(role) && isToolAvailable(role));
+    const draftMentionIds=draftContext(text.slice(0,mention.start)+text.slice(caret),mentionRoles).ids;
+    const mentionedAllReviewers=(mentionRoles || roles).filter(role=>isReviewRole(role) && draftMentionIds.has(role.id));
+    const unavailableMentionedReviewers=mentionedAllReviewers.filter(role=>{
+      const teamRole=roles.find(item=>item.id===role.id);
+      return !teamRole || !isToolAvailable(teamRole);
+    });
+    const mentionedReviewers=availableReviewers.filter(role=>draftMentionIds.has(role.id));
+    const builtInReviewer=availableReviewers.find(role=>role.id==='reviewer');
+    const selectedReviewers=unavailableMentionedReviewers.length?[]
+      :mentionedReviewers.length?mentionedReviewers
+      :availableReviewers.length===1?availableReviewers
+      :builtInReviewer?[builtInReviewer]
+      :[];
+    const ambiguousReviewers=!unavailableMentionedReviewers.length && !mentionedReviewers.length && availableReviewers.length>1 && !builtInReviewer;
+    const nextMembers=selectedReviewers.length && developerRole?[developerRole,...selectedReviewers]:[];
+    const allowedQuickIds=new Set([developerRole?.id,...selectedReviewers.map(role=>role.id)].filter(Boolean));
+    const extraQuickMentions=[...draftMentionIds].filter(id=>!allowedQuickIds.has(id));
+    const quickMatchesQuery=!query || quickDevelopReviewChoice.label.toLocaleLowerCase().startsWith(query);
+    if(project && quickMatchesQuery && isToolAvailable(developerRole) &&
+        (availableReviewers.length || unavailableMentionedReviewers.length)) {
+      if(hasPluginCommands) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'草稿含插件命令，请用普通入口'});
+      else if(unavailableMentionedReviewers.length) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'所选审查职位不可用'});
+      else if(ambiguousReviewers) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'请先 @ 点名审查职位'});
+      else if(developerRole.access!=='write') nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'需要开发职位具备写入权限'});
+      else if(selectedReviewers.length!==1) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'请仅选择一个审查职位'});
+      else if(extraQuickMentions.length) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'仅支持开发与单个审查职位'});
+      else nextChoices.push({...quickDevelopReviewChoice,members:nextMembers,quick:true});
+    }
+    if(project && developThenReview.label.includes(query) && isToolAvailable(developerRole) &&
+        (availableReviewers.length || unavailableMentionedReviewers.length)) {
+      if(unavailableMentionedReviewers.length) nextChoices.push({...developThenReview,disabled:true,hint:'所选审查职位不可用'});
+      else if(ambiguousReviewers) nextChoices.push({...developThenReview,disabled:true,hint:'请先 @ 点名审查职位'});
+      else nextChoices.push({...developThenReview,members:nextMembers});
+    }
+    return {choices:nextChoices,members:nextMembers};
+  },[Boolean(mention),mention?.start,query,roles,tools,overrides,text,caret,mentionRoles,project,hasPluginCommands]);
   const showMenu=Boolean(focused && mention && dismissed!==anchor && choices.length);
   useVisibleCatalogs(catalogs,showMenu?choices.filter(choice=>choice.role).map(choice=>roleProfile(choice.role,overrides).provider):[]);
   const index=Math.min(selected,Math.max(0,choices.length-1));
@@ -173,8 +177,14 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     }
   },[text,resetKey]);
   useEffect(()=>{
-    if(showMenu) document.getElementById('mention-item-'+index)?.scrollIntoView({block:'nearest'});
+    if(showMenu) {
+      positionPickers();
+      document.getElementById('mention-item-'+index)?.scrollIntoView({block:'nearest'});
+    }
   },[index,showMenu]);
+  useEffect(()=>{
+    if(parallelOpen) positionPickers();
+  },[parallelOpen]);
 
   function edit(value,next,ordered=false) {
     caretAfterEdit.current=next;
@@ -263,7 +273,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     }
   }
   return <div className="composer-wrap">
-    <div className="composer" ref={composer} onFocusCapture={positionPickers} onPointerDownCapture={positionPickers}>
+    <div className="composer" ref={composer}>
       {showMenu && <div className="mention-picker" id="role-picker" role="listbox" aria-label="选择职位" data-testid="mention-picker">
         {choices.map((choice,i)=>{
           const profile=choice.role && roleProfile(choice.role,overrides);

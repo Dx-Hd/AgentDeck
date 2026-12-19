@@ -2,6 +2,7 @@
 
 const fs=require('node:fs');
 const path=require('node:path');
+const {atomicWriteFileSync,readBoundedTextSync}=require('./fs-atomic.cjs');
 
 const SETTING_KEY='globalAgentV1';
 const MAX_CONTENT=24000;
@@ -30,10 +31,8 @@ function createGlobalInstructions(store, dataDir) {
   }
   function readFile() {
     try {
-      if(!fs.existsSync(filePath)) return {exists:false,content:''};
-      const stat=fs.statSync(filePath);
-      if(!stat.isFile()) return {exists:false,content:''};
-      return {exists:true,content:fs.readFileSync(filePath,'utf8').slice(0,MAX_CONTENT)};
+      const {text}=readBoundedTextSync(filePath,MAX_CONTENT*4+64);
+      return {exists:true,content:text.slice(0,MAX_CONTENT)};
     } catch {
       return {exists:false,content:''};
     }
@@ -55,7 +54,12 @@ function createGlobalInstructions(store, dataDir) {
       if(typeof input.content!=='string') throw new Error('全局指令内容必须是文本。');
       if(input.content.length>MAX_CONTENT) throw new Error('全局指令不能超过 '+MAX_CONTENT+' 字。');
       fs.mkdirSync(path.dirname(filePath),{recursive:true});
-      fs.writeFileSync(filePath,input.content,'utf8');
+      try {
+        if(fs.lstatSync(filePath).isSymbolicLink()) throw new Error('全局指令文件不能是符号链接。');
+      } catch(error) {
+        if(error?.code!=='ENOENT') throw error;
+      }
+      atomicWriteFileSync(filePath,input.content,{encoding:'utf8',mode:0o600});
     }
     store.set(SETTING_KEY,nextPrefs);
     return read();
@@ -65,11 +69,10 @@ function createGlobalInstructions(store, dataDir) {
     for(const name of ['AGENTS.md','AGENT.md']) {
       const candidate=path.join(projectDir,name);
       try {
-        const stat=fs.lstatSync(candidate);
-        if(!stat.isFile() || stat.isSymbolicLink()) continue;
-        const raw=fs.readFileSync(candidate,'utf8').trim();
+        const {text,truncated}=readBoundedTextSync(candidate,MAX_PROJECT_PROMPT*4+64);
+        const raw=text.trim();
         if(!raw) continue;
-        return {name,text:raw.length>MAX_PROJECT_PROMPT?raw.slice(0,MAX_PROJECT_PROMPT)+'…（已截断）':raw};
+        return {name,text:(raw.length>MAX_PROJECT_PROMPT || truncated)?raw.slice(0,MAX_PROJECT_PROMPT)+'…（已截断）':raw};
       } catch {
         // Ignore missing or unreadable project instruction files.
       }

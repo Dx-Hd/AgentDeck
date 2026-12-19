@@ -8,7 +8,7 @@ const {historyProjectKey}=require('./history-project-key.cjs');
 
 const kinds=new Set(['all','title','prompt','reply','file','diff','verification','error']);
 const applicationId=0x41444853;
-const contentVersion='v8:';
+const contentVersion='v9:';
 const shortContext=56;
 
 function folded(value,field) {
@@ -58,7 +58,7 @@ function openCache(filename,fresh) {
     db.exec('PRAGMA busy_timeout=5000');
     if(fresh) {
       db.exec('BEGIN IMMEDIATE');
-      db.exec("CREATE TABLE indexed_threads(id TEXT PRIMARY KEY, revision TEXT NOT NULL, title TEXT NOT NULL, project TEXT NOT NULL, project_key TEXT NOT NULL, updated INTEGER NOT NULL);"+
+      db.exec("CREATE TABLE indexed_threads(id TEXT PRIMARY KEY, revision TEXT NOT NULL, title TEXT NOT NULL, project TEXT NOT NULL, project_key TEXT NOT NULL, updated INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0);"+
         "CREATE INDEX by_project ON indexed_threads(project_key,updated DESC,id);"+
         "CREATE TABLE entries(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, field TEXT NOT NULL, location TEXT NOT NULL, body TEXT NOT NULL, folded TEXT);"+
         "CREATE UNIQUE INDEX by_thread ON entries(thread_id,ordinal); CREATE INDEX by_field ON entries(field,thread_id);");
@@ -76,6 +76,8 @@ function openCache(filename,fresh) {
     } else if(db.prepare('PRAGMA application_id').get().application_id!==applicationId ||
       db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN('indexed_threads','entries')").get().n!==2) {
       throw new Error('历史搜索的缓存文件不是此工作台的索引。');
+    } else if(!db.prepare('PRAGMA table_info(indexed_threads)').all().some(col=>col.name==='archived')) {
+      db.exec('ALTER TABLE indexed_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
     }
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
     return db;
@@ -151,7 +153,7 @@ class HistorySearchIndex {
     this.indexedRevisions=this.cache.prepare('SELECT id,revision FROM indexed_threads');
     this.removeThread=this.cache.prepare('DELETE FROM indexed_threads WHERE id=?');
     this.removeEntries=this.cache.prepare('DELETE FROM entries WHERE thread_id=?');
-    this.saveThread=this.cache.prepare('INSERT INTO indexed_threads(id,revision,title,project,project_key,updated) VALUES(?,?,?,?,?,?)');
+    this.saveThread=this.cache.prepare('INSERT INTO indexed_threads(id,revision,title,project,project_key,updated,archived) VALUES(?,?,?,?,?,?,?)');
     this.saveEntry=this.cache.prepare('INSERT INTO entries(thread_id,ordinal,field,location,body,folded) VALUES(?,?,?,?,?,?)');
     this.removeGrams=this.trigrams?this.cache.prepare('DELETE FROM grams WHERE rowid IN(SELECT id FROM entries WHERE thread_id=?)'):null;
     this.saveGrams=this.trigrams?this.cache.prepare('INSERT INTO grams(rowid,value) VALUES(?,?)'):null;
@@ -175,7 +177,8 @@ class HistorySearchIndex {
     const project=typeof thread.project==='string'?thread.project:'';
     const updated=Number(thread.updatedAt ?? thread.createdAt) || 0;
     const title=typeof thread.title==='string'?thread.title:'';
-    this.saveThread.run(id,revision,title,project,historyProjectKey(project),updated);
+    const archived=thread.archivedAt?1:0;
+    this.saveThread.run(id,revision,title,project,historyProjectKey(project),updated,archived);
     for(const [i,{field,location,value}] of searchContent(thread).entries()) {
       const lower=folded(value,field);
       const {lastInsertRowid}=this.saveEntry.run(id,i,field,JSON.stringify(location),value,lower===value?null:lower);
@@ -191,7 +194,8 @@ class HistorySearchIndex {
     const project=typeof row.project==='string'?row.project:(typeof chat?.project==='string'?chat.project:'');
     const updated=Number(row.updated) || 0;
     const title=typeof chat?.title==='string'?chat.title:(typeof row.title==='string'?row.title:'自由对话');
-    this.saveThread.run(key,revision,title,project,historyProjectKey(project),updated);
+    const archived=Number(row.archived_at)>0 || Number(chat?.archivedAt)>0?1:0;
+    this.saveThread.run(key,revision,title,project,historyProjectKey(project),updated,archived);
     for(const [i,{field,location,value}] of freeChatContent(chat,id).entries()) {
       const lower=folded(value,field);
       const {lastInsertRowid}=this.saveEntry.run(key,i,field,JSON.stringify(location),value,lower===value?null:lower);
@@ -217,13 +221,15 @@ class HistorySearchIndex {
           if(item) this.indexThread(id,expected,item);
         }
         if(this.source.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='free_chats'").get()) {
-          const hasProject=this.source.prepare('PRAGMA table_info(free_chats)').all().some(col=>col.name==='project');
-          const readFull=this.source.prepare(hasProject
-            ?'SELECT id,title,updated,project,body FROM free_chats WHERE id=?'
-            :'SELECT id,title,updated,\'\' AS project,body FROM free_chats WHERE id=?');
-          for(const row of this.source.prepare('SELECT id,updated FROM free_chats').iterate()) {
+          const cols=this.source.prepare('PRAGMA table_info(free_chats)').all();
+          const hasProject=cols.some(col=>col.name==='project');
+          const hasArchived=cols.some(col=>col.name==='archived_at');
+          const projExpr=hasProject?'project':"'' AS project";
+          const archExpr=hasArchived?'archived_at':'0 AS archived_at';
+          const readFull=this.source.prepare('SELECT id,title,updated,'+projExpr+','+archExpr+',body FROM free_chats WHERE id=?');
+          for(const row of this.source.prepare('SELECT id,updated,'+archExpr+' FROM free_chats').iterate()) {
             const key='free:'+row.id;
-            const expected='free:'+contentVersion+String(row.updated ?? 0);
+            const expected='free:'+contentVersion+String(row.updated ?? 0)+':'+String(row.archived_at ?? 0);
             const old=known.get(key);
             known.delete(key);
             if(old===expected) continue;
@@ -251,10 +257,10 @@ class HistorySearchIndex {
     }
   }
 
-  find({query,kind='all',project='',offset=0,limit=30}={}) {
+  find({query,kind='all',project='',offset=0,limit=30,includeArchived=true}={}) {
     if(typeof query!=='string' || query.length>256 || query.includes('\0')) throw new Error('搜索词须在 256 个字符以内。');
     if(!kinds.has(kind) || typeof project!=='string' || project.length>32767 || !Number.isSafeInteger(offset) || offset<0 ||
-       !Number.isInteger(limit) || limit<1 || limit>50) throw new Error('搜索范围或页码无效。');
+       !Number.isInteger(limit) || limit<1 || limit>50 || typeof includeArchived!=='boolean') throw new Error('搜索范围或页码无效。');
     const results=[],empty={results,total:0,offset,limit,hasMore:false};
     if(!query.trim()) return empty;
     this.synchronize();
@@ -271,6 +277,7 @@ class HistorySearchIndex {
       parameters.push(split?'('+grams+') OR ('+fileGrams+')':grams);
     }
     if(project) {where.push('t.project_key=?');parameters.push(historyProjectKey(project));}
+    if(!includeArchived) {where.push('t.archived=0');}
     if(kind!=='all') {where.push('e.field=?');parameters.push(kind);}
     where.push("instr(COALESCE(e.folded,e.body),"+(split?"CASE WHEN e.field='file' THEN ? ELSE ? END":"?")+")>0");
     if(split) parameters.push(fileNeedle);
@@ -280,12 +287,12 @@ class HistorySearchIndex {
     try {
       const {total}=this.cache.prepare('SELECT count(*) AS total'+from).get(...parameters);
       if(offset<total) {
-        const statement=this.cache.prepare('SELECT t.id AS threadId,t.title AS threadTitle,t.project,t.project_key AS searchProjectKey,e.field,e.location,CAST(e.body AS BLOB) AS value'+
+        const statement=this.cache.prepare('SELECT t.id AS threadId,t.title AS threadTitle,t.project,t.project_key AS searchProjectKey,t.archived AS archived,e.field,e.location,CAST(e.body AS BLOB) AS value'+
           from+' ORDER BY t.updated DESC,t.id,e.ordinal LIMIT ? OFFSET ?');
         for(const row of statement.iterate(...parameters,limit,offset)) {
-          const {location,value,...header}=row;
+          const {location,value,archived,...header}=row;
           const original=Buffer.from(value.buffer,value.byteOffset,value.byteLength).toString('utf8');
-          results.push({...header,...JSON.parse(location),...excerpt(original,header.field==='file'?fileNeedle:needle,header.field)});
+          results.push({...header,...(archived?{archived:true}:{}),...JSON.parse(location),...excerpt(original,header.field==='file'?fileNeedle:needle,header.field)});
         }
       }
       this.cache.exec('COMMIT');

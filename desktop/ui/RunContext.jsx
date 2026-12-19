@@ -4,6 +4,7 @@ import {effortName} from './ModelChoices.jsx';
 import {stepModelDisplay} from './step-model-display.mjs';
 import {excerpt,executionScope,transferCheck,verificationRef} from '../core/run-context.cjs';
 import {verificationStatus} from '../core/final-delivery-view.cjs';
+import {formatIpcError} from './errors.mjs';
 
 function verificationText(reference) {
   if(!reference) return '未记录';
@@ -119,7 +120,7 @@ export function RoundQuestionDialog({run,replan,onStop,onAsk,onClose}) {
         onClose();
       }
     } catch(err) {
-      setError(String(err?.message || err).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,''));
+      setError(formatIpcError(err));
     } finally {setSending(false);}
   }
   return <dialog className="editor-dialog" ref={ref} aria-labelledby="round-question-title" data-testid="round-question-dialog"
