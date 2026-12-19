@@ -88,6 +88,13 @@ async function assemble(stage) {
     buildUI(path.join(appDesktop, 'compiled')),
   ]);
 
+  const ptySource=path.join(root,'node_modules','node-pty');
+  const ptyTarget=path.join(appDir,'node_modules','node-pty');
+  const arch='win32-'+process.arch;
+  await mkdir(path.join(ptyTarget,'prebuilds',arch),{recursive:true});
+  for(const name of ['lib','package.json','LICENSE',...['conpty.node','conpty_console_list.node'].map(n=>path.join('prebuilds',arch,n))]){
+    await cp(path.join(ptySource,name),path.join(ptyTarget,name),{recursive:true});
+  }
   const licenses = path.join(stage, 'resources', 'licenses');
   await mkdir(licenses, { recursive: true });
   for (const name of ['react', 'react-dom', 'scheduler', 'uqr']) {

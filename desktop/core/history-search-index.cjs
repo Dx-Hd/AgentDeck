@@ -103,6 +103,27 @@ function diskCache(filename) {
   return openCache(filename,false);
 }
 
+function freeChatContent(chat,id) {
+  const entries=[];
+  const push=(field,location,value)=>{
+    if(typeof value==='string' && value.trim()) entries.push({field,location,value});
+  };
+  push('title',{scope:'free-chat',freeChatId:id,valuePath:['title']},chat?.title);
+  const messages=Array.isArray(chat?.messages)?chat.messages:[];
+  for(let idx=0;idx<messages.length;idx++) {
+    const m=messages[idx];
+    if(!m) continue;
+    const roleName=m.model || '自由对话';
+    push('prompt',{scope:'free-chat',freeChatId:id,turnIndex:idx,roleName:'自由对话',valuePath:['messages',idx,'question']},m.question);
+    push('reply',{scope:'free-chat',freeChatId:id,turnIndex:idx,roleName,valuePath:['messages',idx,'answer']},m.answer);
+    push('error',{scope:'free-chat',freeChatId:id,turnIndex:idx,roleName,valuePath:['messages',idx,'error']},m.error);
+    if(Array.isArray(m.files)) {
+      for(const file of m.files) push('file',{scope:'free-chat',freeChatId:id,turnIndex:idx,roleName,valuePath:['messages',idx,'files']},file);
+    }
+  }
+  return entries;
+}
+
 class HistorySearchIndex {
   constructor({database}) {
     if(typeof database!=='string' || !path.isAbsolute(database)) throw new Error('找不到历史数据库。');
@@ -162,6 +183,22 @@ class HistorySearchIndex {
     }
   }
 
+  indexFreeChat(id,revision,row) {
+    let chat;
+    try {chat=JSON.parse(row.body);}
+    catch {return;}
+    const key='free:'+id;
+    const project=typeof row.project==='string'?row.project:(typeof chat?.project==='string'?chat.project:'');
+    const updated=Number(row.updated) || 0;
+    const title=typeof chat?.title==='string'?chat.title:(typeof row.title==='string'?row.title:'自由对话');
+    this.saveThread.run(key,revision,title,project,historyProjectKey(project),updated);
+    for(const [i,{field,location,value}] of freeChatContent(chat,id).entries()) {
+      const lower=folded(value,field);
+      const {lastInsertRowid}=this.saveEntry.run(key,i,field,JSON.stringify(location),value,lower===value?null:lower);
+      this.saveGrams?.run(lastInsertRowid,lower.replaceAll('\0',' '));
+    }
+  }
+
   synchronize() {
     const stamp=this.readVersion.get().data_version;
     if(stamp===this.lastStamp) return;
@@ -178,6 +215,22 @@ class HistorySearchIndex {
           if(old!==undefined) this.dropThread(id);
           const item=this.readThread.get(id);
           if(item) this.indexThread(id,expected,item);
+        }
+        if(this.source.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='free_chats'").get()) {
+          const hasProject=this.source.prepare('PRAGMA table_info(free_chats)').all().some(col=>col.name==='project');
+          const readFull=this.source.prepare(hasProject
+            ?'SELECT id,title,updated,project,body FROM free_chats WHERE id=?'
+            :'SELECT id,title,updated,\'\' AS project,body FROM free_chats WHERE id=?');
+          for(const row of this.source.prepare('SELECT id,updated FROM free_chats').iterate()) {
+            const key='free:'+row.id;
+            const expected='free:'+contentVersion+String(row.updated ?? 0);
+            const old=known.get(key);
+            known.delete(key);
+            if(old===expected) continue;
+            if(old!==undefined) this.dropThread(key);
+            const full=readFull.get(row.id);
+            if(full) this.indexFreeChat(row.id,expected,full);
+          }
         }
         for(const id of known.keys()) this.dropThread(id);
         this.source.exec('COMMIT');

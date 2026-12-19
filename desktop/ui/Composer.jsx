@@ -66,7 +66,7 @@ function mentionAt(text,caret) {
 }
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false}) {
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter'}) {
   const providerName=useProviderName();
   const permissionPreview=useMemo(()=>project && !activeRun?
     draftPermissions(text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft):null,
@@ -253,7 +253,9 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       }
       if (e.key==='Escape') { e.preventDefault(); setDismissed(anchor); return; }
     }
-    if (e.key==='Enter' && !e.shiftKey) {
+    const ctrlSend=sendShortcut==='ctrl+enter';
+    const isSendKey=ctrlSend?(e.key==='Enter' && (e.ctrlKey || e.metaKey) && !e.shiftKey):(e.key==='Enter' && !e.shiftKey);
+    if (isSendKey) {
       e.preventDefault();
       if(disabled) return;
       if(supplementing) onSupplement();
@@ -296,7 +298,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       </div>}
       <div className={'composer-tools'+(supplementing?' composer-tools-supplement':'')}>
         {supplementing ? <>
-          <span className="compose-supplement-hint">Enter 发给本轮后续步骤</span>
+          <span className="compose-supplement-hint">{sendShortcut==='ctrl+enter'?'Ctrl+Enter 发给本轮后续步骤':'Enter 发给本轮后续步骤'}</span>
           {target && steerSteps.length>1 && <select className="supplement-target" aria-label="选择当前执行步骤" value={target.id} onChange={e=>setSteerTarget(e.target.value)}>{steerSteps.map(item=><option value={item.id} key={item.id}>{item.roleName}</option>)}</select>}
           {target && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="steer-supplement" title={`即时发给${target.roleName}的第 ${target.attempt || 1} 次执行，等待工具确认`} disabled={disabled} onClick={()=>onSteer(target.id,target.attempt)}>发给当前步骤</Button>}
           {onAskAside && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="ask-aside" title="让项目经理在新对话中只读回答，不补充给主任务。同项目忙时排队。" disabled={disabled} onClick={onAskAside}>单独提问</Button>}
@@ -322,7 +324,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       {onFiles && <button className="studio-files" type="button" data-testid="composer-files" disabled={!project || pending}
         title={project?'在输入框插入项目文件相对路径，不上传文件':'请先选择项目'}
         onMouseDown={e=>e.preventDefault()} onClick={insertFiles}><Icon name="attach" size={15}/>引用文件</button>}
-      <div className="composer-hint"><span>{supplementing?'Enter 补充':activeRun?'任务正在执行':'Enter 发送'}</span><i/>Shift + Enter 换行</div>
+      <div className="composer-hint"><span>{supplementing?(sendShortcut==='ctrl+enter'?'Ctrl+Enter 补充':'Enter 补充'):activeRun?'任务正在执行':(sendShortcut==='ctrl+enter'?'Ctrl+Enter 发送':'Enter 发送')}</span><i/>{sendShortcut==='ctrl+enter'?'Enter 换行':'Shift + Enter 换行'}</div>
     </div>
     {project && <div className="studio-directory" title={project}>工作目录　{project}</div>}
     {parallelOpen && parallelDraft && <ParallelStart key={resetKey} value={parallelDraft} onChange={onParallelDraft} roles={roles} tools={tools} project={project} catalogs={catalogs} onProject={onProject} onStart={onParallelStart} onClose={()=>setParallelOpen(false)}/>}

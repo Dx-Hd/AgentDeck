@@ -20,6 +20,10 @@ npm start
 运行 npm run package:win 可构建便携版，默认输出到 release/Windows。
 
 - [Windows 使用与开发说明](desktop/README.md)
+- [分阶段开发计划与验收标准](desktop/DEVELOPMENT-PLAN.md)
+- [阶段 8–13 开发进度与验收记录](desktop/DEVELOPMENT-PROGRESS.md)
 - [版本记录](desktop/CHANGELOG.md)
 - [CLI 适配器说明](desktop/CLI-ADAPTERS.md)
 - [发布前核对与回退](desktop/RELEASE-CHECKLIST.md)
+- [双机交接](desktop/RELAY-FIELD.md) · [手机现场](desktop/MOBILE-FIELD.md) · [GitHub 事件](desktop/PUBLIC-EVENT-TEST.md) · [跨夜运行](desktop/OVERNIGHT-TEST.md)
+- [核心性能](desktop/PERFORMANCE.md) · [Windows 实窗性能](desktop/PERFORMANCE-ELECTRON.md)

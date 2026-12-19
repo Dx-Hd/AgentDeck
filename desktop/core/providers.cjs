@@ -291,7 +291,7 @@ async function probeTools(overrides = {}) {
   }));
 }
 
-async function listModels({ provider, project, overrides = {}, signal, profile, expectedBinary, expectedFingerprint }) {
+async function listModels({ agyProfile,provider, project, overrides = {}, signal, profile, expectedBinary, expectedFingerprint }) {
   if (signal?.aborted) throw abortError();
   if (!Object.hasOwn(labels, provider)) throw new Error('请选择支持的 CLI。');
   const root = await directory(project);
@@ -301,10 +301,10 @@ async function listModels({ provider, project, overrides = {}, signal, profile, 
   if (expectedBinary !== undefined && expectedBinary !== binary) throw new Error('CLI 路径已变更，请重新读取模型。');
   if (expectedBinary !== undefined && expectedFingerprint !== resolved.fingerprint) throw new Error('CLI 文件已变更，请重新读取模型。');
   if (signal?.aborted) throw abortError();
-  return (provider === 'codex' ? listCodexModels : listAntigravityModels)({ binary, project: root, signal, profile });
+  return (provider === 'codex' ? listCodexModels : listAntigravityModels)({ agyProfile,binary, project: root, signal, profile });
 }
 
-async function runStep({ role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope }) {
+async function runStep({ agyProfile,role, project, prompt, sessionId, signal, overrides = {}, onUpdate = () => {}, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope }) {
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels, role.provider)) throw new Error('此职位尚未绑定支持的 CLI。');
   if (!['read', 'write'].includes(role.access)) throw new Error('请先设置职位的读写权限。');
@@ -316,10 +316,10 @@ async function runStep({ role, project, prompt, sessionId, signal, overrides = {
   const binary = findBinary(role.provider, overrides[role.provider]);
   if (!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请在设置中安装或选择正确的可执行文件。`);
   const runner = role.provider === 'codex' ? runCodex : runAntigravity;
-  return runner({ binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope });
+  return runner({ agyProfile,binary, role, project: root, prompt, sessionId, signal, onUpdate, schema, onLifecycle, onSteerReady, beforePrompt, quotaHandoff, persistFileReceipts, namedScope });
 }
 
-async function sessionOperation({role,project,sessionId,overrides={},signal,onUpdate=()=>{},beforeCompact},codex,antigravity) {
+async function sessionOperation({agyProfile,role,project,sessionId,overrides={},signal,onUpdate=()=>{},beforeCompact},codex,antigravity) {
   if (signal?.aborted) throw abortError();
   if (!role || !Object.hasOwn(labels,role.provider) || !['read','write'].includes(role.access) || typeof sessionId!=='string' || !sessionId) throw new Error('请选择有有效 CLI 会话的步骤。');
   const root=await directory(project);
@@ -327,7 +327,7 @@ async function sessionOperation({role,project,sessionId,overrides={},signal,onUp
   if(!binary) throw new Error(`找不到 ${labels[role.provider]} CLI，请检查工具连接。`);
   const operation=role.provider==='codex'?codex:antigravity;
   beforeCompact?.();
-  return operation({binary,role,project:root,sessionId,signal,onUpdate,beforeCompact});
+  return operation({agyProfile,binary,role,project:root,sessionId,signal,onUpdate,beforeCompact});
 }
 
 const compactContext=options=>sessionOperation(options,compactCodex,compactAntigravity);
@@ -365,7 +365,9 @@ function currentAdapter(def) {
   return bundled ? {...def,executable:process.execPath,args:[bundled.script,def.args[1]]} : def;
 }
 
-function createProviders(store,{probeBuiltins=probeTools}={}) {
+function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
+  const routed=(options,run)=>(options.role?.provider||options.provider)==='antigravity'&&agyAccounts
+    ?agyAccounts.dispatch(options,run):run(options);
   const installing=new Set();
   const definitions=()=>store.settings.get(storageKey) || [];
   const external=id=>currentAdapter(definitions().find(def=>def.id===id));
@@ -397,7 +399,7 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
   }
   async function dispatchStep(options) {
     if(options.namedScope && options.role?.provider!=='codex') throw new Error('此工具的具名草稿执行边界无法验证。');
-    return builtin(options.role?.provider)?runStep(options):bridge.run(need(options.role?.provider),options);
+    return builtin(options.role?.provider)?routed(options,runStep):bridge.run(need(options.role?.provider),options);
   }
   dispatchStep.reportsSubmission=true;
   return {
@@ -470,16 +472,16 @@ function createProviders(store,{probeBuiltins=probeTools}={}) {
         access:['read','write'],protocol:t.id==='codex'?'codex app-server':'agy acp'})),...custom];
     },
     async listModels(options) {
-      return builtin(options.provider)?listModels(options):bridge.describe(need(options.provider),options.signal);
+      return builtin(options.provider)?routed(options,listModels):bridge.describe(need(options.provider),options.signal);
     },
     runStep:dispatchStep,
     async compactContext(options) {
       if(!builtin(options.role?.provider)) throw new Error('此适配器协议未提供手动压缩。');
-      return compactContext(options);
+      return routed(options,compactContext);
     },
     async readContext(options) {
       if(!builtin(options.role?.provider)) throw new Error('此适配器只在执行期间回报上下文用量。');
-      return readContext(options);
+      return routed(options,readContext);
     },
   };
 }

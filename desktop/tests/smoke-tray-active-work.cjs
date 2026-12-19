@@ -267,6 +267,7 @@ async function verify() {
   console.log('PASS · 独立本机测试在托盘后台继续，重开后可查看同一回执的进度和通过结果。');
 
   fs.writeFileSync(idsFile,JSON.stringify({first,second,passedId:active.id}));
+  await dom(()=>window.agentDeck.setCloseBehavior('quit'));
   expectedQuit=true;
   win.close();
 }

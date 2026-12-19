@@ -1,7 +1,7 @@
 {
   "name": "agentdeck",
   "productName": "AgentDeck",
-  "version": "2.5.236",
+  "version": "2.5.237",
   "private": true,
   "description": "Windows 多 AI 职位协作工作台",
   "main": "desktop/main.cjs",
@@ -27,7 +27,8 @@
     "rcedit": "5.0.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "uqr": "0.1.2"
+    "uqr": "0.1.2",
+    "node-pty": "1.1.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true
