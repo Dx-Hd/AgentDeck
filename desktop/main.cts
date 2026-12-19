@@ -84,6 +84,7 @@ let packs: InstanceType<typeof ExtensionPacks> | null = null;
 let compatibility: InstanceType<typeof CliCompatibility> | null = null;
 let verification: InstanceType<typeof ProjectVerification> | null = null;
 let parallel: InstanceType<typeof ParallelJobs> | null = null;
+let agyAccounts: ReturnType<typeof import("./core/agy-accounts.cjs").createAccounts>;
 let adapters: ReturnType<typeof providers.createProviders> | null = null;
 let tray: InstanceType<typeof Tray> | null = null;
 let startupPreference={supported:false,enabled:false};
@@ -114,16 +115,38 @@ function relayDisplay() {
   const relayOwners:Record<string,string>={};
   return {relayStates:engine?.relayStates(relayOwners) || {},relayOwners};
 }
+function closeBehavior() {
+  return store.settings.get('closeBehavior')==='quit'?'quit':'tray';
+}
+function sendShortcut() {
+  return store.settings.get('sendShortcut')==='ctrl+enter'?'ctrl+enter':'enter';
+}
 function workspaceSettings() {
   return {appearance:appearance(),plugins:plugins?.snapshot() || [],workflows:workflows?.snapshot() || [],packs:packs?.snapshot() || [],
     ...relayDisplay(),
     compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference,
-    nightPower:nightPower?.snapshot() ?? null,
+    nightPower:nightPower?.snapshot() ?? null,closeBehavior:closeBehavior(),sendShortcut:sendShortcut(),
     userDataDir:app.getPath('userData'),executablePath:app.getPath('exe'),launchNotice,features,windowVisible:visibleWorkbench()};
 }
 function snapshot() {return {...engine.snapshot(),...workspaceSettings()};}
 function windowColor() {
-  return appearance().resolvedTheme==='dark'?'#1e1e1e':'#ffffff';
+  return appearance().resolvedTheme==='dark'?'#0c0d0f':'#fafafb';
+}
+function windowOverlay(height=68) {
+  const {accent,resolvedTheme}=appearance();
+  const colors={graphite:['#292929','#eeeef0'],blue:['#245db5','#9dc2ff'],
+    teal:['#146958','#8dd9bd'],violet:['#714ba4','#cbaef4']};
+  return {color:windowColor(),symbolColor:colors[accent][resolvedTheme==='dark'?1:0],height};
+}
+let overlayHeight=68;
+function syncCaptionSize() {
+  if(!window||window.isDestroyed()||process.platform!=='win32')return;
+  const [width,height]=window.getContentSize();
+  const next=width<=950?40:height<=720?54:68;
+  if(next!==overlayHeight){
+    overlayHeight=next;
+    window.setTitleBarOverlay(windowOverlay(next));
+  }
 }
 function broadcast(threadId?:string,refreshProject?:string,streamSteps?:{runId:string;stepId:string}[]) {
   if(window && !window.isDestroyed() && feed && !window.webContents.isDestroyed()) {
@@ -136,7 +159,10 @@ function broadcastSettings(read:()=>Record<string,unknown>) {
   }
 }
 function appearanceChanged() {
-  if(window && !window.isDestroyed()) window.setBackgroundColor(windowColor());
+  if(window && !window.isDestroyed()) {
+    window.setBackgroundColor(windowColor());
+    if(process.platform==='win32')window.setTitleBarOverlay(windowOverlay(overlayHeight));
+  }
   broadcastSettings(()=>({appearance:appearance()}));
 }
 
@@ -293,6 +319,9 @@ async function observeDraft(project:string,target:{file:string;selector:string})
   return observeVisualTarget({BrowserWindow,preview,project,target});
 }
 
+const accountQuota=require('./core/account-quota.cjs').createQuotaReader();
+let freeChat:InstanceType<typeof import('./core/free-chat.cjs').FreeChat>;
+let globalInstructions:ReturnType<typeof import('./core/global-instructions.cjs').createGlobalInstructions>;
 function registerHandlers() {
   // One in-memory read before the document is painted also covers renderer reloads.
   ipcMain.on('deck:initialAppearance',event=>{
@@ -301,6 +330,40 @@ function registerHandlers() {
   const handlers={
     snapshot:()=>snapshot(),
     workspaceState:()=>feed.state(),
+    setCloseBehavior:(value:string)=>{
+      if(value!=='tray'&&value!=='quit')throw new Error('请选择有效的关闭方式。');
+      store.set('closeBehavior',value);
+      broadcastSettings(()=>({closeBehavior:value}));
+    },
+    setSendShortcut:(value:string)=>{
+      if(value!=='enter'&&value!=='ctrl+enter')throw new Error('请选择有效的发送快捷键。');
+      store.set('sendShortcut',value);
+      broadcastSettings(()=>({sendShortcut:value}));
+    },
+    chatHistory:()=>freeChat.list(),
+    chatRead:(id:string)=>freeChat.read(id),
+    chatOptions:value=>freeChat.options(value),
+    chatStart:value=>freeChat.start(value),
+    chatStop:(id:string)=>{freeChat.jobs.get(id)?.ctrl.abort();},
+    chatConvert:value=>freeChat.convert(value),
+    chatRename:(ref:{id:string;title:string})=>freeChat.rename(ref?.id,ref?.title),
+    chatDelete:(id:string)=>freeChat.remove(id),
+    chatSetProject:(ref:{id:string;project:string})=>freeChat.setProject(ref?.id,ref?.project),
+    chatOpenFile:async(ref:{id:string;file?:string})=>{
+      const target=freeChat.resolveProjectFile(ref?.id,ref?.file||'');
+      const error=await shell.openPath(target);
+      if(error) throw new Error(error);
+    },
+    chatFileDiff:(ref:{id:string;file:string})=>freeChat.fileDiff(ref?.id,ref?.file),
+    globalAgentRead:()=>globalInstructions.read(),
+    globalAgentSave:(payload:Record<string,unknown>)=>globalInstructions.save(payload),
+    globalExperienceList:()=>store.projectExperience.listGlobal(),
+    globalExperienceSave:(payload:Record<string,unknown>)=>store.projectExperience.saveManualGlobal(payload),
+    globalExperienceRemove:(id:string)=>store.projectExperience.removeGlobal(id),
+    openDataDir:async()=>{
+      const error=await shell.openPath(dataDir);
+      if(error) throw new Error(error);
+    },
     teamActivity:query=>{
       if(query?.view==='projects' && !features.projectOverview) throw new Error('项目总览仍在隔离验收。');
       return feed.teamActivity(query);
@@ -588,6 +651,19 @@ function registerHandlers() {
     cancelConnection:(provider:Provider)=>engine.connections.cancel(provider),
     readCodexRateLimits:(request:{id:string;path:string})=>engine.readCodexRateLimits(request,dataDir),
     cancelCodexRateLimits:(id:string)=>{if(typeof id==='string') void engine.cancelCodexRateLimits(id);},
+    readAccountQuota:(id:string)=>accountQuota.read(engine,id,agyAccounts),
+    agyAccount:async(request:{op:string;id?:string})=>{
+      const tool=engine.tools.find(t=>t.id==='antigravity');
+      if(!tool?.available||!tool.path||closing)throw new Error('反重力 CLI 尚未就绪。');
+      if(request.op==='copyVerification'){
+        const link=await agyAccounts.verification(tool.path,request.id);
+        clipboard.writeText(link);
+        return {copied:true};
+      }
+      const result=await agyAccounts.action(engine,tool.path,request);
+      if(request.op!=='add')accountQuota.cancel();
+      return result;
+    },
     antigravityQuotaStatus:()=>engine.antigravityQuotaStatus(),
     setBinary:async(provider: Provider)=>{
       if(!adapters.isBuiltin(provider)) throw new Error('要更换外部 CLI 程序，请重新导入适配器清单。');
@@ -646,7 +722,7 @@ function registerHandlers() {
     retry:(value: RunRef & {stepId: string; expectedAttempt?: number; modelOverride?: ModelChoice; previewNote?: string;
       reviewEvidence?: string; verificationId?: string; useProjectConflictFallback?: boolean})=>engine.retry(value)
   };
-  const guarded=new Set(['verificationStartServer','verifyProject','verifyCriteria','verificationContinueReview','verificationReReview',
+  const guarded=new Set(['chatConvert','verificationStartServer','verifyProject','verifyCriteria','verificationContinueReview','verificationReReview',
     'recheckRequiredTest','parallelSaveConflictText','parallelRecheckBranch','parallelVerify','parallelAccept','parallelDiscard',
     'adoptionUndoApply','visualSubmit','visualAccept','visualDiscard','acceptNamedDraft','gitDeliveryCommit','gitDeliveryPush',
     'gitDeliveryPullRequest','gitDeliveryRepair','changeGoal','retry','transferRunStep','recheckDelivery','remediateDelivery',
@@ -655,7 +731,7 @@ function registerHandlers() {
     ipcMain.handle('deck:'+method,(event,...args)=>{
       if(!window || event.sender!==window.webContents || event.senderFrame!==window.webContents.mainFrame) throw new Error('无法从此窗口调用。');
       if(!guarded.has(method)) return handle(...args);
-      const project=currentProject(args[0]?.threadId);
+      const project=currentProject(method==='chatConvert'?undefined:args[0]?.threadId);
       store.relayLock.assert(project,method==='gitDeliveryCommit');
       const token=Symbol();
       guardedCalls.set(token,project);
@@ -681,8 +757,12 @@ async function open() {
   store=new Store(path.join(dataDir,'workspace.sqlite'));
   store.projectExperience.extended=features.experience;
   historySearch=new HistorySearch({database:path.join(dataDir,'workspace.sqlite')});
-  adapters=providers.createProviders(store);
+  agyAccounts=require('./core/agy-accounts.cjs').createAccounts(store,dataDir);
+  adapters=providers.createProviders(store,{agyAccounts});
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir,store.relayLock),observeDraft);
+  globalInstructions=require('./core/global-instructions.cjs').createGlobalInstructions(store,dataDir);
+  engine.globalInstructions=globalInstructions;
+  freeChat=new (require('./core/free-chat.cjs').FreeChat)(engine,agyAccounts,globalInstructions);
   engine.goalTrial=features.longGoals;
   engine.gitDelivery=new GitDelivery();
   engine.inbox=new EventInbox(engine,{trial:features.eventSync,publicOnly:features.publicEventSync && !features.eventSync,
@@ -742,9 +822,13 @@ async function open() {
   registerHandlers();
   window=new BrowserWindow({
     title:'AgentDeck · 协作工作台',width:1340,height:870,minWidth:775,minHeight:555,
+    icon:path.join(__dirname,'scripts','agentdeck.ico'),
+    ...(process.platform==='win32'?{titleBarStyle:'hidden',titleBarOverlay:windowOverlay()}:{}),
     backgroundColor:windowColor(),show:false,
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true},
   });
+  window.on('resize',syncCaptionSize);
+  syncCaptionSize();
   window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   window.webContents.on('will-navigate',event=>event.preventDefault());
   window.webContents.on('did-start-navigation',event=>{
@@ -774,18 +858,18 @@ async function open() {
     if(current.enabled!==startupPreference.enabled){startupPreference=current;broadcastSettings(()=>({startupPreference}));}
   });
   window.on('close',event=>{
+    accountQuota.cancel();
     void engine.cancelCodexRateLimits();
     if(!closing) {
-      const active=engine.hasActiveWork() || verification.active.size>0 ||
+      const active=freeChat.jobs.size>0 || engine.hasActiveWork() || verification.active.size>0 ||
         parallel.jobs.size>0 || automations.inFlight.size>0;
-      if(active || automations.hasScheduled() || nightPower?.snapshot().active) {
-        const canHide=ensureTray();
-        // Keep the window available if active work cannot be moved to the tray.
-        if(active || canHide) {
-          event.preventDefault();
-          if(canHide) window?.hide();
-          return;
-        }
+      if(active || closeBehavior()==='tray') {
+        event.preventDefault();
+        if(ensureTray()) window?.hide();
+        else if(window) void dialog.showMessageBox(window,{
+          type:'warning',message:'无法创建系统托盘图标，已保留工作台窗口。',
+          detail:active?'请等待当前任务结束后再试。':'可在设置中将「关闭窗口时」改为「退出程序」。'
+        });
       }
     }
   });
@@ -813,6 +897,7 @@ async function closePart(stop:()=>unknown) {
 }
 async function closeWorkbench() {
   const start=[
+    closePart(()=>freeChat?.close()),
     closePart(()=>engine.beginClose()),
     closePart(()=>nightPower?.close()),
     closePart(()=>lifecycle?.close()),
@@ -851,6 +936,7 @@ if(singleInstanceData?app.requestSingleInstanceLock(singleInstanceData):app.requ
     event.preventDefault();
     if(closing) return;
     closing=true;
+    agyAccounts.close();accountQuota.cancel();
     void closePart(closeWorkbench)
       .finally(()=>closePart(()=>store?.close()))
       .finally(()=>{shutdownComplete=true;app.quit();});

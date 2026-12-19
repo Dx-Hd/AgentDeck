@@ -6,7 +6,11 @@ import {filterProjectGroups, historyTime, pageHistory, visibleHistory} from './s
 import {boardProjectOptions,projectGroups} from './project-groups.mjs';
 import {WorkspaceHistory} from './workspace-history.mjs';
 import TeamStrip from './studio/TeamStrip.jsx';
+import {useAccountQuotas} from './AccountQuota.jsx';
 import ToolMeters from './studio/ToolMeters.jsx';
+import FreeChat from './FreeChat.jsx';
+import FreeSidebar from './FreeSidebar.jsx';
+import SettingsCenter from './SettingsCenter.jsx';
 import Wave from './studio/Wave.jsx';
 import {statusGroups,threadStatus} from './studio/studio-view.mjs';
 import EventReminder from './EventReminder.jsx';
@@ -119,7 +123,7 @@ function HistoryThread({thread,run,at,groupKey,chosen,rowRef,onOpen}) {
 // those rows live across midnight and timezone changes.
 const PlainHistoryThread=React.memo(HistoryThread);
 
-function Sidebar({page,relayStates,threads,selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onNewProject,onAddProject,onThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,actionButtonsRef,open,onClose,children}) {
+function Sidebar({page,relayStates,threads,selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onNewProject,onAddProject,onThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,actionButtonsRef,open,onClose,freeView,children}) {
   const [query,setQuery]=useState('');
   const [searchDraft,setSearchDraft]=useState(null);
   const searchComposing=useRef(false);
@@ -231,6 +235,7 @@ function Sidebar({page,relayStates,threads,selected,project,activeProject,select
     <aside className={'sidebar'+(open?' sidebar-open':'')} aria-label="工作空间导航" id="workspace-nav">
       <button className="icon-btn side-close" title="关闭导航" aria-label="关闭导航" onClick={onClose}><Icon name="close" size={17}/></button>
       {children}
+      {freeView ? freeView : <>
       <div className="history-head"><span>项目 <small>{groups.length}</small></span>
         <button type="button" onClick={onAddProject} data-testid="sidebar-add-project"><Icon name="plus" size={14}/>添加项目</button>
       </div>
@@ -379,6 +384,7 @@ function Sidebar({page,relayStates,threads,selected,project,activeProject,select
             onClick={()=>setPaging({filter:pagingKey,counts:{...counts,[group.key]:limit+40}})}>加载较早任务<span>{group.history.length-visible.length}</span><Icon name="down" size={12}/></button>}
         </section>;
       })}{!matches.length && <p className="history-empty" role="status">{filter || status?'没有匹配的项目或任务':'创建任务后，可在这里按项目查看。'}</p>}</div>
+      </>}
       <nav className={'side-nav'+(expandedNav?' expanded':'')} id="studio-nav" aria-label="主导航">
         {nav.map(([id,icon,label])=><button key={id} type="button" className={page===id?'active':''}
           onClick={()=>onPage(id)} title={label} aria-label={label} aria-current={page===id?'page':undefined}
@@ -412,6 +418,15 @@ function App() {
   const historyView=useSyncExternalStore(history.subscribe,history.read);
   const {workspace:snapshot,loaded}=historyView;
   const [page,setPage]=useState('chat');
+  const [free,setFree]=useState(false);
+  const [freeId,setFreeId]=useState('');
+  const [freeProject,setFreeProject]=useState('');
+  const [freeHistory,setFreeHistory]=useState([]);
+  const [freeDrafts,setFreeDrafts]=useState({});
+  const refreshFreeHistory=useCallback(()=>{
+    if(!api?.chatHistory) return;
+    api.chatHistory().then(rows=>{if(Array.isArray(rows)) setFreeHistory(rows);}).catch(()=>{});
+  },[]);
   const [overviewNavigation,setOverviewNavigation]=useState(null);
   const [automationVisit,setAutomationVisit]=useState(0);
   const [showAutomationOverview,setShowAutomationOverview]=useState(false);
@@ -454,6 +469,7 @@ function App() {
   useEffect(()=>{setPanelChoice(null);},[railOpen,inspected,visualFocus,page]);
   const [collapsed,setCollapsed]=useState(false);
   const [waves,setWaves]=useState(()=>storageRead('agentdeck:waves')!=='off');
+  const quotas=useAccountQuotas(api,snapshot.tools,loaded && snapshot.windowVisible!==false && (settingsOpen || page==='chat'||page==='tools'));
   const [reading,setReading]=useState(null);
   const codexPath=snapshot.tools.find(tool=>tool.id==='codex')?.path;
   useEffect(()=>{setReading(null);},[codexPath]);
@@ -514,6 +530,7 @@ function App() {
     button?.focus({preventScroll:true});
   },[projectModelsModal]);
   const navigate=useCallback(dest=>{
+    setFree(false);
     const openOverview=dest==='automation-overview';
     if(openOverview) dest='automations';
     setOverviewNavigation(null);
@@ -577,6 +594,12 @@ function App() {
     selectThread('');
     requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
   }
+  function composeNew(){
+    if(free&&!settingsOpen){
+      setFreeId('');
+      requestAnimationFrame(()=>document.querySelector('[data-testid=free-input]')?.focus());
+    }else newTask();
+  }
   useEffect(()=>{
     const key=e=>{
       if(e.defaultPrevented || e.isComposing || e.keyCode===229 || document.querySelector('dialog[open]')) return;
@@ -588,7 +611,7 @@ function App() {
         e.preventDefault();navigate('search');
       }else if(shortcut && e.key.toLowerCase()==='n'){
         e.preventDefault();
-        newTask();
+        composeNew();
       }else if(e.key==='Escape'){
         if(sideOpen) setSideOpen(false);
         else if(settingsOpen) closeSettings();
@@ -597,7 +620,7 @@ function App() {
     };
     window.addEventListener('keydown',key);
     return ()=>window.removeEventListener('keydown',key);
-  },[settingsOpen,sideOpen]);
+  },[settingsOpen,sideOpen,free]);
 
   async function act(key,job,{report=true}={}) {
     if(locks.current.has(key)) return {ok:false};
@@ -751,6 +774,16 @@ function App() {
     setLastSearchHit(null);
   },[]);
   function openSearchHit(hit) {
+    if(hit?.scope==='free-chat' && hit.freeChatId) {
+      setFree(true);
+      setFreeId(hit.freeChatId);
+      setFreeProject(hit.project || '');
+      navigate('chat');
+      setLastSearchHit(hit);
+      setSearchFocus(null);
+      setRailOpen(false);
+      return;
+    }
     if(!hit?.threadId)return;
     selectThread(hit.threadId);
     setLastSearchHit(hit);
@@ -1187,7 +1220,7 @@ function App() {
   const title=settingsOpen?'设置':onChat?(thread?.title || summary?.title || (selected?'任务对话':'新任务')):
     page==='board' && boardRecent?'最近完成':nav.find(item=>item[0]===page)?.[2];
   const emptyChat=!thread?.runs?.length;
-  const showPanel=onChat && railOpen && !waitingForHistory;
+  const showPanel=onChat && !free && railOpen && !waitingForHistory;
   const canReturnToOverview=onChat && !settingsOpen && overviewNavigation?.threadId===selected;
   const overviewBack=canReturnToOverview?<OverviewBack onClick={returnToOverview}/>:null;
   const overviewBackInPanel=narrow && showPanel;
@@ -1198,9 +1231,56 @@ function App() {
       putNotice('这项搜索结果的轮次、职位或验收记录已更新，请重新搜索。','info');setSearchFocus(null);
     }
   },[onChat,searchFocus,thread,validHit,putNotice]);
-  const home=onChat && !settingsOpen && !waitingForHistory && emptyChat;
-  const background=home && registeredProjectGroups.find(group=>group.key===projectTeamKey(project))?.threads.find(item=>item.active);
+  useEffect(()=>{
+    if(loaded && free) refreshFreeHistory();
+  },[loaded,free,refreshFreeHistory]);
+  const emptyFree=!freeId;
+  const home=onChat && !settingsOpen && !waitingForHistory && (free?emptyFree:emptyChat);
+  const background=!free && home && registeredProjectGroups.find(group=>group.key===projectTeamKey(project))?.threads.find(item=>item.active);
   const openModels=()=>setProjectModelsModal({source:'toolbar',view:'models'});
+  const sendShortcut=snapshot.sendShortcut==='ctrl+enter'?'ctrl+enter':'enter';
+  const toggleWaves=next=>{
+    const value=typeof next==='boolean'?next:!waves;
+    storageWrite('agentdeck:waves',value?'on':'off');
+    setWaves(value);
+  };
+  const rolesView=<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
+    onExperience={projectRemoved?undefined:openExperience}
+    teamSources={Object.keys(snapshot.projectTeams || {}).filter(key=>key!==projectTeamKey(project) && !snapshot.removedProjects?.includes(key)).sort()}
+    fetchTeamDraft={api?.projectTeamDraft}
+    onProjectTeam={api?.saveProjectTeam? (team,modelReview)=>changeRole(()=>api.saveProjectTeam({project,team,modelReview}),'项目团队已保存'):undefined}
+    fetchVerification={api?.projectTeamVerification}
+    onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}
+    onCreate={role=>changeRole(()=>api.createRole(role),'职位已创建')}
+    onSetEnabled={(id,enabled)=>changeRole(()=>api.setRoleEnabled(id,enabled),enabled?'职位已启用':'职位已停用',true)}/>;
+  const toolsView=<Tools quotas={quotas} api={api} version={snapshot.version} userDataDir={snapshot.userDataDir} executablePath={snapshot.executablePath} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')} active={true}
+    onCheck={choice=>act('connection:'+choice.provider,()=>api.checkConnection(choice))}
+    onCancelCheck={id=>act('cancel-connection:'+id,()=>api.cancelConnection(id))}
+    onReading={setReading} onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>{
+      if(id==='codex') setReading(null);
+      return toolsAction('login',id);
+    }}/>;
+  const freeSidebarView=onChat && free && !settingsOpen ? <FreeSidebar
+    items={freeHistory} projects={registeredProjectGroups}
+    selectedId={freeId} selectedProject={freeProject}
+    onSelect={(id,proj)=>{setFreeId(id);setFreeProject(proj||'');setSideOpen(false);}}
+    onSelectProject={proj=>setFreeProject(proj||'')}
+    onNew={proj=>{setFreeProject(proj||'');setFreeId('');setSideOpen(false);requestAnimationFrame(()=>document.querySelector('[data-testid=free-input]')?.focus());}}
+    onAddProject={async()=>{
+      if(!api?.selectProject) return;
+      const dir=await api.selectProject();
+      if(dir){setFreeProject(dir);await refresh();}
+    }}
+    onRename={async(id,title)=>{
+      await api.chatRename({id,title});
+      refreshFreeHistory();
+    }}
+    onDelete={async(id)=>{
+      await api.chatDelete(id);
+      if(freeId===id) setFreeId('');
+      refreshFreeHistory();
+    }}
+  /> : null;
   return <HistoryHitContext.Provider value={hit}><ProviderDirectoryContext.Provider value={snapshot.tools}><div className={'app-layout studio'+(showPanel&&!settingsOpen?' with-inspector':'')+(settingsOpen?' show-settings':'')+(collapsed?' nav-collapsed':'')+(home?' studio-home':'')}>
     <Wave visible={waves && onChat && !settingsOpen && loaded && snapshot.windowVisible!==false} still={!home}/>
     <div className="brand"><Mark/><span>AgentDeck</span>
@@ -1210,8 +1290,8 @@ function App() {
     <Sidebar relayStates={snapshot.relayStates} page={settingsOpen?'settings':page} selected={selected} project={projectRemoved?snapshot.project:project} activeProject={snapshot.project}
       selectedProjects={snapshot.selectedProjects} removedProjects={snapshot.removedProjects} pinnedProjects={snapshot.pinnedProjects} groups={registeredProjectGroups} onSwitchProject={path=>changeProject(()=>api.switchProject(path))}
       threads={snapshot.threads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onNewProject={newProjectChat} onAddProject={pickProject} onThread={selectThread} onTools={()=>navigate('tools')}
-      onSettings={openSettings} onPinProject={pinProject} onViewProjectTasks={viewProjectTasks} onViewProjectModels={viewProjectModels} onRemoveProject={setRemovingProject} actionButtonsRef={sidebarActionButtons} open={sideOpen} onClose={()=>setSideOpen(false)}>
-      {loaded && !projectRemoved && <TeamStrip roles={enabledRoles} overrides={overrides} thread={onChat && !settingsOpen?thread:null}
+      onSettings={openSettings} onPinProject={pinProject} onViewProjectTasks={viewProjectTasks} onViewProjectModels={viewProjectModels} onRemoveProject={setRemovingProject} actionButtonsRef={sidebarActionButtons} open={sideOpen} onClose={()=>setSideOpen(false)} freeView={freeSidebarView}>
+      {loaded && !free && !projectRemoved && <TeamStrip roles={enabledRoles} overrides={overrides} thread={onChat && !settingsOpen?thread:null}
         project={project} active={onChat && !settingsOpen?active:null} background={background} onThread={selectThread}
         catalogs={catalogs} onModels={onChat && !settingsOpen?openModels:null}
         onInspect={(run,step)=>{setSideOpen(false);inspect(run,step);}} onRoles={()=>navigate('roles')}/>}
@@ -1221,28 +1301,29 @@ function App() {
         <button type="button" className="icon-btn side-menu" title="打开导航" aria-label="打开导航" onClick={()=>setSideOpen(true)}><Icon name="menu"/></button>
         {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
         {!overviewBackInPanel && overviewBack}
-        <div className="top-title">{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></div>
-        <button type="button" className="icon-btn studio-new" data-testid="new-thread" onClick={newTask}
+        {onChat&&!settingsOpen&&api?.chatStart&&<div className="chat-modes" role="group" aria-label="对话模式">
+          <button type="button" data-testid="mode-free" aria-pressed={free} onClick={()=>setFree(true)}><Icon name="messages" size={15}/>自由对话</button>
+          <button type="button" data-testid="mode-team" aria-pressed={!free} onClick={()=>setFree(false)}><Icon name="roles" size={15}/>团队协作</button>
+        </div>}
+        <div className="top-title">{(!free||settingsOpen)&&<>{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></>}</div>
+        <button type="button" className="icon-btn studio-new" data-testid="new-thread" onClick={composeNew}
           title="新对话 (Ctrl+N)" aria-label="新对话" aria-keyshortcuts="Control+N"><Icon name="compose" size={17}/></button>
         {onChat && !settingsOpen && <>
-          <ToolMeters api={api} tools={snapshot.tools} reading={reading} onReading={setReading}
+          <ToolMeters roles={snapshot.roles} quotas={quotas} api={api} tools={snapshot.tools} reading={reading} onReading={setReading}
             pending={pending.has('tool')} checks={snapshot.connectionChecks} catalogs={catalogs} onTools={()=>navigate('tools')}/>
           <button type="button" className="icon-btn studio-wave-toggle" data-testid="toggle-wave" aria-pressed={waves}
-            title={waves?'关闭点阵波浪':'开启点阵波浪'} onClick={()=>{
-              storageWrite('agentdeck:waves',waves?'off':'on');
-              setWaves(!waves);
-            }}><Icon name="wave" size={17}/></button>
+            title={waves?'关闭点阵波浪':'开启点阵波浪'} onClick={()=>toggleWaves()}><Icon name="wave" size={17}/></button>
         </>}
-        {onChat && !settingsOpen && project && !projectRemoved && api?.deviceControl && <Button ref={deviceButtonRef}
+        {onChat && !free && !settingsOpen && project && !projectRemoved && api?.deviceControl && <Button ref={deviceButtonRef}
           className="inspector-btn device-shortcut" variant="secondary" size="sm" data-testid="devices-button"
           aria-label="设备协作与任务交接" title="设备协作与任务交接" aria-haspopup="dialog" aria-expanded={projectModelsModal?.view==='devices'}
           onClick={()=>setProjectModelsModal({source:'toolbar',view:'devices'})} icon={<Icon name="screen" size={16}/>}>
           <span className="device-shortcut-label">设备协作</span></Button>}
-        {onChat && !settingsOpen && <Button ref={projectModelsButtonRef} className={'inspector-btn project-models-btn'+(toolbarModelsOpen?' is-on':'')} variant="secondary" size="sm"
+        {onChat && !free && !settingsOpen && <Button ref={projectModelsButtonRef} className={'inspector-btn project-models-btn'+(toolbarModelsOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label="查看当前项目模型配置" title="查看当前项目模型配置"
           aria-haspopup="dialog" aria-expanded={toolbarModelsOpen} data-testid="project-models-button"
           onClick={openModels} icon={<Icon name="tune" size={17}/>}>项目模型</Button>}
-        {onChat && !settingsOpen && <Button className={'inspector-btn'+(railOpen?' is-on':'')} variant="secondary" size="sm"
+        {onChat && !free && !settingsOpen && <Button className={'inspector-btn'+(railOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'}
           aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)} icon={<Icon name="sidebar" size={16}/>}>项目面板</Button>}
         {page==='board' && !boardRecent && !settingsOpen && <Button className="inspector-btn" variant="secondary" size="sm"
@@ -1254,9 +1335,45 @@ function App() {
           !snapshot.removedProjects?.includes(projectTeamKey(reminderProject))}
         inbox={page==='board' && !boardRecent?visibleInbox:null}/>
       {notice && <div className={'notice '+notice.kind} role={notice.kind==='error'?'alert':'status'} data-testid="workbench-notice"><span>{notice.message}</span><button type="button" className="icon-btn" title="关闭提示" aria-label="关闭提示" data-testid="dismiss-notice" onClick={()=>setNotice(null)}><Icon name="close" size={14}/></button></div>}
-      {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><Appearance appearance={snapshot.appearance || api?.initialAppearance} onChange={changeAppearance}/></div>}
+      {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><SettingsCenter
+        api={api}
+        appearance={snapshot.appearance || api?.initialAppearance} onAppearanceChange={changeAppearance}
+        closeBehavior={snapshot.closeBehavior} onCloseBehavior={api?.setCloseBehavior?value=>act('closeBehavior',()=>api.setCloseBehavior(value)):null}
+        savingClose={pending.has('closeBehavior')}
+        sendShortcut={sendShortcut} onSendShortcut={api?.setSendShortcut?value=>act('sendShortcut',()=>api.setSendShortcut(value)):null}
+        savingShortcut={pending.has('sendShortcut')}
+        waves={waves} onWavesChange={toggleWaves}
+        startupPreference={snapshot.startupPreference}
+        onStartupChange={api?.setStartupPreference?enabled=>act('startupPreference',()=>api.setStartupPreference(enabled)):null}
+        nightPower={snapshot.nightPower}
+        version={snapshot.version} userDataDir={snapshot.userDataDir} executablePath={snapshot.executablePath}
+        projects={registeredProjectGroups}
+        onOpenProject={group=>viewProjectModels(group)}
+        onAddProject={pickProject}
+        rolesView={rolesView}
+        toolsView={toolsView}
+        onOpenDataDir={api?.openDataDir?()=>act('openDataDir',()=>api.openDataDir()):null}
+      /></div>}
       <div className="workbench-body" hidden={settingsOpen}>
       {!loaded && api ? <div className="loading" role="status">{notice?.kind==='error'?<button type="button" className="subtle small-button" onClick={()=>refresh().catch(error=>putNotice(briefError(error)))}>重新载入工作区</button>:'正在载入工作区…'}</div>
+        :onChat&&free?<FreeChat api={api} tools={snapshot.tools} id={freeId} onSelect={setFreeId}
+          drafts={freeDrafts} setDrafts={setFreeDrafts} project={snapshot.project}
+          selectedProject={freeProject} onSelectProject={setFreeProject}
+          projects={registeredProjectGroups} sendShortcut={sendShortcut}
+          quotas={quotas} codexReading={reading}
+          onHistoryChange={refreshFreeHistory}
+          onProject={async path=>{
+            const dir=await (path==='$pick'?api.selectProject():api.switchProject(path));
+            if(!dir)return '';
+            await refresh();
+            return dir;
+          }}
+          onConvert={async input=>{
+            const next=await api.chatConvert(input);
+            await refresh();
+            setFree(false);
+            selectThread(next.threadId);
+          }}/>
         :onChat && waitingForHistory?<div className="history-read-status" role={historyError?'alert':'status'} data-testid="chat-history-loading">
           <span>{historyError || (historyView.id===selected && historyView.missing?'找不到这条对话。':'正在读取对话…')}</span>
           {(historyError || historyView.missing) && <button type="button" className="subtle small-button" data-testid="chat-history-retry" onClick={()=>history.fetchDetail()}>重新读取</button>}
@@ -1291,6 +1408,7 @@ function App() {
           hasPluginCommands={Boolean(draft.pluginCommands?.length)} preReviewConfigured={Boolean(projectTeam?.autoReviewTest && projectTeam?.autoReviewTiming==='before-review')}
           tools={snapshot.tools} mentionRoles={snapshot.roles} projectTeam={projectTeam} thread={thread} continuesNamedDraft={continuesNamedDraft}
           onFiles={api?.selectProjectFiles?()=>act('pick-files',()=>api.selectProjectFiles({threadId:thread?.id,project})):null}
+          sendShortcut={sendShortcut}
           parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
         </>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={updateSearchFilters} onOpen={openSearchHit} lastOpened={lastSearchHit}
@@ -1311,16 +1429,8 @@ function App() {
           recent={boardRecent} recentProject={resolvedBoardRecentProject} onRecentProjectChange={setBoardRecentProject}
           recentSort={boardRecentSort} onRecentSortChange={changeBoardRecentSort}
           onBack={()=>setBoardRecent(false)} visible={!settingsOpen}/>
-        :page==='roles'?<Roles roles={snapshot.roles} pending={pending.has('role')} catalogs={catalogs} project={project} team={projectTeam}
-          onExperience={projectRemoved?undefined:openExperience}
-          teamSources={Object.keys(snapshot.projectTeams || {}).filter(key=>key!==projectTeamKey(project) && !snapshot.removedProjects?.includes(key)).sort()}
-          fetchTeamDraft={api?.projectTeamDraft}
-          onProjectTeam={api?.saveProjectTeam? (team,modelReview)=>changeRole(()=>api.saveProjectTeam({project,team,modelReview}),'项目团队已保存'):undefined}
-          fetchVerification={api?.projectTeamVerification}
-        onSave={role=>changeRole(()=>api.saveRole(role),'职位已保存')}
-        onCreate={role=>changeRole(()=>api.createRole(role),'职位已创建')}
-        onSetEnabled={(id,enabled)=>changeRole(()=>api.setRoleEnabled(id,enabled),enabled?'职位已启用':'职位已停用',true)}/>
-        :<Tools api={api} version={snapshot.version} userDataDir={snapshot.userDataDir} executablePath={snapshot.executablePath} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')} active={!settingsOpen}
+        :page==='roles'?rolesView
+        :<Tools quotas={quotas} api={api} version={snapshot.version} userDataDir={snapshot.userDataDir} executablePath={snapshot.executablePath} tools={snapshot.tools} roles={snapshot.roles} checks={snapshot.connectionChecks} compatibility={snapshot.compatibility} catalogs={connectionCatalogs} pending={pending.has('tool')} active={!settingsOpen}
           onCheck={choice=>act('connection:'+choice.provider,()=>api.checkConnection(choice))}
           onCancelCheck={id=>act('cancel-connection:'+id,()=>api.cancelConnection(id))}
           onReading={setReading} onRefresh={()=>toolsAction('refreshTools')} onBinary={id=>toolsAction('setBinary',id)} onLogin={id=>{

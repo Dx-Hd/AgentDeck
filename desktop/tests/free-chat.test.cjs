@@ -1,0 +1,238 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
+const {Store}=require('../core/store.cjs');
+const {Engine}=require('../core/engine.cjs');
+const {FreeChat}=require('../core/free-chat.cjs');
+const {plannerPrompt}=require('../core/planning.cjs');
+const {createAccounts}=require('../core/agy-accounts.cjs');
+
+async function fixture(t){
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-free-test-'));
+  const store=new Store(path.join(root,'test.sqlite'));
+  const requests=[];
+  const adapters={
+    listModels:async()=>({models:[{id:'test'},{id:'paid',paid:true}]}),
+    runStep:async o=>{
+      o.beforePrompt({model:o.role.model});
+      requests.push(o);
+      return {text:'reply-'+requests.length};
+    }
+  };
+  const engine=new Engine(store,adapters);
+  engine.tools=[{id:'codex',available:true,name:'Codex'}];
+  const free=new FreeChat(engine);
+  t.after(async()=>{await free.close();await engine.stop();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const {ticket}=await free.options({provider:'codex'});
+  async function talk(text,id,model='test'){
+    const chat=free.start({text,id,ticket,model});
+    await free.jobs.get(chat.id).done;
+    return free.read(chat.id);
+  }
+  return {root,engine,store,free,requests,talk,ticket};
+}
+
+test('projectless chat stays outside the team queue and hands off exactly once',async t=>{
+  const {root,engine,store,talk,requests}=await fixture(t);
+  const first=await talk('@开发工程师 只讨论');
+  const second=await talk('继续',first.id);
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].role.access,'read');
+  assert.notEqual(requests[0].project,root);
+  assert.match(requests[1].prompt,/reply-1/);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM threads').get().n,0);
+  const restored=new FreeChat(engine);
+  assert.equal(restored.read(first.id).messages.length,2);
+  const input={id:first.id,updated:second.updated,project:root,goal:'开发一个主题选择器'};
+  await assert.rejects(restored.convert(input),/目标项目/);
+  await engine.setProject(root);
+  let count=0;
+  engine.enqueue=()=>count++;
+  const result=await restored.convert(input);
+  const thread=store.threads.get(result.threadId),run=thread.runs[0];
+  assert.deepEqual(run.mentions,[]);
+  assert.match(plannerPrompt(thread,run,run.steps[0]),/reply-2/);
+  const again=await restored.convert({...input,goal:'',updated:restored.read(first.id).updated});
+  assert.equal(result.threadId,again.threadId);
+  assert.equal(count,1);
+});
+
+test('blocked models and stopped turns cannot silently enter later context',async t=>{
+  const {engine,free,talk,requests,ticket}=await fixture(t);
+  const bad=await talk('blocked','','paid');
+  assert.equal(bad.messages[0].status,'failed');
+  assert.equal(requests.length,0);
+  const next=await talk('ok',bad.id);
+  assert.doesNotMatch(requests[0].prompt,/blocked/);
+  const job=free.start({text:'stop',ticket,id:next.id,model:'test'});
+  const live=free.jobs.get(job.id);
+  live.ctrl.abort();await live.done;
+  assert.equal(free.read(job.id).messages.at(-1).status,'stopped');
+  assert.equal(engine.active.size,0);
+});
+
+test('explicit chat account is independent of team selection and fails closed after identity change',async()=>{
+  const id=require('crypto').randomUUID();
+  const cfg={rows:[{id:'local'},{id,fingerprint:'b'}],bindings:{},selected:'local'};
+  let current='b';
+  const m=createAccounts({settings:new Map([['agyAccountsV1',cfg]])},os.tmpdir(),{
+    identity:async(_,p)=>({fingerprint:p.id==='local'?'a':current})
+  });
+  const ask=()=>m.dispatch({chatAccount:{id,fingerprint:'b'}},async({agyProfile:p})=>{
+    assert.equal(p.id,id);
+    await p.validate('agy');
+  });
+  await ask();current='a';
+  await assert.rejects(ask(),/身份/);
+  assert.equal(cfg.selected,'local');
+  assert.equal((await m.chatAccounts('agy'))[1].unavailable,true);
+});
+
+test('re-login keeps the original isolated directory, account and binding even on cancel',async t=>{
+  const id=require('crypto').randomUUID();
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-login-test-'));
+  const cfg={rows:[{id:'local'},{id,fingerprint:'b'}],bindings:{design:id},selected:'local'};
+  const engine={catalogs:new Map(),hasActiveWork:()=>false};
+  let home,signed=false;
+  const m=createAccounts({settings:new Map([['agyAccountsV1',cfg]])},root,{
+    identity:async()=>signed?{fingerprint:'b'}:null,
+    beginLogin(_,p){
+      home=p.home;
+      return {link:Promise.resolve('https://accounts.google.com/'),child:{exitCode:null},stop(){},
+        done:Promise.resolve(),submit:async()=>{signed=true;return {ok:true};}};
+    }
+  });
+  await m.action(engine,'agy',{op:'add',id});
+  assert.equal(path.basename(home),id);
+  t.after(async()=>{m.close();await fs.rm(home,{recursive:true,force:true});await fs.rm(root,{recursive:true,force:true});});
+  await fs.writeFile(path.join(home,'test.txt'),'keep');
+  await m.action(engine,'agy',{op:'cancel'});
+  await m.action(engine,'agy',{op:'add',id});
+  await m.action(engine,'agy',{op:'finish',code:'4/fake-example-123'});
+  assert.equal(signed,true);
+  assert.equal(await fs.readFile(path.join(home,'test.txt'),'utf8'),'keep');
+  assert.equal(cfg.bindings.design,id);
+});
+
+test('converted task runs the team engine with a copy of the conversation',async t=>{
+  const {root,engine,talk,free,store}=await fixture(t);
+  const chat=await talk('设计一个主题菜单');
+  await engine.setProject(root);
+  let observed='';
+  engine.adapters.runStep=async o=>{
+    observed=o.prompt;
+    return {text:JSON.stringify({reply:'收到',tasks:[]})};
+  };
+  const result=await free.convert({id:chat.id,updated:chat.updated,project:root,goal:'先给出建议，先不动代码'});
+  const run=store.threads.get(result.threadId).runs[0];
+  for(let i=0;i<100&&['running','queued'].includes(run.state);i++)await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(run.state,'completed',run.error);
+  assert.match(observed,/设计一个主题菜单/);
+  assert.match(observed,/reply-1/);
+});
+
+test('free chat supports project binding, read/write access, rename and delete',async t=>{
+  const {root,engine,store,free,requests,ticket}=await fixture(t);
+  const projectDir=path.join(root,'proj-a');
+  await fs.mkdir(projectDir,{recursive:true});
+  engine.tools=[{id:'codex',available:true,name:'Codex',access:['read','write']}];
+  engine.adapters.runStep=async o=>{
+    o.beforePrompt({model:o.role.model});
+    requests.push(o);
+    if(o.role.access==='write') return {text:'updated file',files:['README.md']};
+    return {text:'read-only reply'};
+  };
+  const chat1=free.start({text:'看看项目',ticket,model:'test',project:projectDir,access:'read'});
+  await free.jobs.get(chat1.id).done;
+  assert.equal(requests[0].project,path.resolve(projectDir));
+  assert.equal(requests[0].role.access,'read');
+  assert.match(requests[0].prompt,/严禁修改/);
+  assert.equal(free.list().find(item=>item.id===chat1.id).project,path.resolve(projectDir));
+
+  const chat2=free.start({id:chat1.id,text:'改一下 README',ticket,model:'test',project:projectDir,access:'write'});
+  await free.jobs.get(chat2.id).done;
+  assert.equal(requests[1].role.access,'write');
+  assert.match(requests[1].prompt,/直接修改/);
+  const loaded=free.read(chat1.id);
+  assert.deepEqual(loaded.messages.at(-1).files,['README.md']);
+  assert.equal(loaded.messages.at(-1).access,'write');
+
+  const renamed=free.rename(chat1.id,'项目 A 讨论');
+  assert.equal(renamed.title,'项目 A 讨论');
+  assert.equal(free.list().find(item=>item.id===chat1.id).title,'项目 A 讨论');
+
+  const unbound=free.setProject(chat1.id,'');
+  assert.equal(unbound.project,'');
+  assert.equal(free.list().find(item=>item.id===chat1.id).project,'');
+
+  free.remove(chat1.id);
+  assert.equal(free.list().some(item=>item.id===chat1.id),false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM free_chats').get().n,0);
+});
+
+test('free chat resolves project files safely, previews diffs/files, and syncs with HistorySearchIndex',async t=>{
+  const {execFileSync}=require('node:child_process');
+  const {HistorySearchIndex}=require('../core/history-search-index.cjs');
+  const {root,engine,free,ticket}=await fixture(t);
+  const projectDir=path.join(root,'proj-diff');
+  const outsideFile=path.join(root,'secret.txt');
+  await fs.mkdir(projectDir,{recursive:true});
+  await fs.writeFile(outsideFile,'outside','utf8');
+  const readmePath=path.join(projectDir,'README.md');
+  await fs.writeFile(readmePath,'line 1\n','utf8');
+  execFileSync('git',['init','-q',projectDir],{windowsHide:true});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['config','user.name','Test'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['add','README.md'],{cwd:projectDir,windowsHide:true});
+  execFileSync('git',['commit','-q','-m','init'],{cwd:projectDir,windowsHide:true});
+
+  engine.tools=[{id:'codex',available:true,name:'Codex',access:['read','write']}];
+  engine.adapters.runStep=async o=>{
+    o.beforePrompt({model:o.role.model});
+    await fs.writeFile(readmePath,'line 1\nline 2 changed\n','utf8');
+    return {text:'已更新自由对话文档 UNIQUE_FREE_TOKEN',files:['README.md','notes.txt']};
+  };
+  await fs.writeFile(path.join(projectDir,'notes.txt'),'plain note body','utf8');
+
+  const chat=free.start({text:'改一下文档',ticket,model:'test',project:projectDir,access:'write'});
+  await free.jobs.get(chat.id).done;
+
+  assert.equal(free.resolveProjectFile(chat.id,''),path.resolve(projectDir));
+  assert.equal(free.resolveProjectFile(chat.id,'README.md'),path.resolve(readmePath));
+  assert.throws(()=>free.resolveProjectFile(chat.id,'../secret.txt'),/当前关联项目内/);
+
+  const diff=await free.fileDiff(chat.id,'README.md');
+  assert.equal(diff.kind,'diff');
+  assert.match(diff.content,/line 2 changed/);
+
+  const preview=await free.fileDiff(chat.id,'notes.txt');
+  assert.equal(preview.kind,'preview');
+  assert.equal(preview.content,'plain note body');
+
+  const chatNoProj=free.start({text:'无项目搜索词 NO_PROJ_TOKEN',ticket,model:'test'});
+  await free.jobs.get(chatNoProj.id).done;
+
+  const index=new HistorySearchIndex({database:path.join(root,'test.sqlite')});
+  try {
+    const byReply=index.query({query:'UNIQUE_FREE_TOKEN',kind:'reply'});
+    assert.equal(byReply.total,1);
+    assert.equal(byReply.results[0].scope,'free-chat');
+    assert.equal(byReply.results[0].freeChatId,chat.id);
+    assert.equal(byReply.results[0].project,path.resolve(projectDir));
+
+    const byProj=index.query({query:'README.md',kind:'file',project:projectDir});
+    assert.equal(byProj.total,1);
+    assert.equal(byProj.results[0].freeChatId,chat.id);
+
+    const byNoProj=index.query({query:'NO_PROJ_TOKEN',kind:'prompt'});
+    assert.equal(byNoProj.total,1);
+    assert.equal(byNoProj.results[0].freeChatId,chatNoProj.id);
+    assert.equal(byNoProj.results[0].project,'');
+
+    free.remove(chatNoProj.id);
+    assert.equal(index.query({query:'NO_PROJ_TOKEN'}).total,0);
+  } finally {
+    index.close();
+  }
+});

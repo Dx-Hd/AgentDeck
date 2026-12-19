@@ -159,14 +159,17 @@ export default function HistorySearch({api,threads,filters,onFilters,onOpen,last
       <div className="history-search-results" ref={list} aria-label="匹配结果">{rows.map((hit,i)=>{
         const label=projectLabels.get(hit.searchProjectKey ?? hit.project);
         const [source,runIndex]=hit.valuePath ?? [];
-        const round=source==='runs' && Number.isInteger(runIndex) && runIndex>=0?`第 ${runIndex+1} 轮 · `:'';
+        const isFree=hit.scope==='free-chat';
+        const round=isFree?(Number.isInteger(hit.turnIndex)?`自由对话 · 第 ${hit.turnIndex+1} 轮 · `:'自由对话 · '):
+          (source==='runs' && Number.isInteger(runIndex) && runIndex>=0?`第 ${runIndex+1} 轮 · `:'');
+        const projectDisplay=isFree && !hit.project?'无项目':(label ?? projectName(hit.project));
         return <button type="button" key={[hit.threadId,hit.runId,hit.stepId,hit.field,hit.recordId,i].join('|')}
           className={'history-search-row'+(i===index?' current':'')} data-result-index={i} data-testid={'history-search-result-'+i}
           data-thread-id={hit.threadId} data-run-id={hit.runId} data-step-id={hit.stepId} data-record-id={hit.recordId} data-field={hit.field} data-scope={hit.scope} data-attempt={hit.attempt}
           onFocus={()=>setSelected(i)} onClick={()=>onOpen(hit)}>
-          <span className="history-result-top"><strong>{hit.threadTitle || '任务对话'}</strong><small>{hit.field==='file' && hit.valuePath?.at(-4)==='unverifiedFileChanges'?'写入冲突':searchKinds[hit.field] || '历史记录'}</small></span>
+          <span className="history-result-top"><strong>{hit.threadTitle || (isFree?'自由对话':'任务对话')}</strong><small>{hit.field==='file' && hit.valuePath?.at(-4)==='unverifiedFileChanges'?'写入冲突':searchKinds[hit.field] || '历史记录'}</small></span>
           <span className="history-result-snippet"><Highlight hit={hit}/></span>
-          <span className={'history-result-origin'+(label?' disambiguated':'')} title={hit.project}>{round}{label ?? projectName(hit.project)}{hit.roleName && ' · '+hit.roleName}{hit.attempt && ' · 第 '+hit.attempt+' 次执行'}</span>
+          <span className={'history-result-origin'+(label?' disambiguated':'')} title={hit.project||undefined}>{round}{projectDisplay}{!isFree && hit.roleName && ' · '+hit.roleName}{hit.attempt && ' · 第 '+hit.attempt+' 次执行'}</span>
         </button>;
       })}</div>
       <nav className="history-search-pagination" aria-label="搜索结果翻页">

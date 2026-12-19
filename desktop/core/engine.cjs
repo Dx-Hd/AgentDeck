@@ -540,10 +540,14 @@ class Engine {
       return [...new Set(valid.map(item=>item.trim()))].slice(0,20);
     } finally {this.criteriaSuggestions.delete(root);this.deliveryJobs.delete(job);}
   }
-  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview}={},source=null) {
+  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview}={},source=null,chat=null) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
     text=text.trim();
-    const thread=await this.prepareThread(threadId,text);
+    const thread=await this.prepareThread(threadId,text,chat?.project,chat?.project);
+    if(chat){
+      if(this.project!==chat.project||threadId)throw new Error('目标项目已变化，请重新选择。');
+      thread.title='自由对话 · '+chat.title;
+    }
     const named=P.mentions(text,this.store.roles);
     const disabled=this.store.projectRoles(thread.project).find(role=>role.enabled===false && named.includes(role.id));
     if(disabled) throw new Error(`职位「${disabled.name}」已停用，请先启用或选择其他职位。`);
@@ -561,7 +565,7 @@ class Engine {
       if(!check.ok) throw new Error(check.error);
     }
     const ordered=!isQuick && developThenReview===true && named.includes('developer') && named.some(id=>P.isReviewRole(roles.find(role=>role.id===id)));
-    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides);
+    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context);
   }
   async askAside({threadId,runId,text,afterStop=false}={}) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的独立提问。');
@@ -680,7 +684,7 @@ class Engine {
     thread.title=workflow.name.slice(0,100);
     return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,{...workflow,goal:config});
   }
-  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides) {
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext) {
     this.store.assertProjectAvailable(thread.project);
     goals.assertCanAppend(thread);
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
@@ -698,6 +702,7 @@ class Engine {
     const run={id:randomUUID(),prompt:text,roles:effectiveRoles,mentions:requested,reviewOnly:permission.reviewOnly,noDelegation:aside || ciRepair || rework || source?.kind==='relay' || P.noDelegation(text),handoffVersion:aside || source?.kind==='relay'?0:1,
       ...(permission.restrictedRoleIds.length?{restrictedRoleIds:permission.restrictedRoleIds}:{}),
       createdAt:now(),state:'queued',error:'',steps:[]};
+    if(chatContext)run.chatContext=chatContext;
     if(quickDevelopReview) {
       if(edit || workflow || parallel || namedRequest || permission.reviewOnly ||
           permission.restrictedRoleIds.includes('developer') || P.noDelegation(text) ||
@@ -2330,8 +2335,8 @@ class Engine {
       const direct=directBinding?await routing.prepareDirectCall(this,thread,run,step,effectiveRole,signal,directBinding,goalCall):null;
       const options={
         role:effectiveRole,project,
-        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements,experience.entries,experience.historyText):
-          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText)+
+        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements,experience.entries,experience.historyText,this.globalInstructions?.promptText?.('team',context?.project || project) || ''):
+          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText,this.globalInstructions?.promptText?.('team',context?.project || project) || '')+
           (preReviewReceipt?.reReview?'\n本次为原任务的只读复审。项目测试由工作台执行，请核对绑定回执与当前源码。':'')+
           (original?'\n\n这是原审查的唯一一次自动继续。上一请求正常结束且无正文，工作台观察到工具权限拒绝。请结合上面同一份工作台审查前测试回执，只使用读取和搜索完成审查。不要运行命令、再次测试或写入文件。证据不足时报告 unverified。':'')+
           (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):'')+

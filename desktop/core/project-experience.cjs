@@ -200,6 +200,7 @@ class ProjectExperience {
     };
     return (row,origins)=>{
       if(row.scope!=='global') return check(row);
+      if(typeof row.originId==='string' && row.originId.startsWith('manual:')) return true;
       const origin=row.origin || this.localById(row.originId);
       if(!origin?.sourceRevision || !origin.directoryIdentity || origin.version!==row.originVersion ||
           !available(origin,this.expiry) || !safeItem(origin)) return false;
@@ -240,6 +241,61 @@ class ProjectExperience {
     const visible=this.globals().filter(row=>row.originKey===current.key?sameOrigin(this.localById(row.originId)):
       available(row,this.expiry) && check(row) && !this.expiry.expired(row));
     return [...this.rows(current.key).filter(sameOrigin),...visible].filter(safeItem).map(experienceItem);
+  }
+  listGlobal() {
+    if(!this.extended) return [];
+    return this.expiry.collect(()=>{
+      return this.store.db.prepare(`SELECT *, 'global' AS scope FROM ${globalTable}
+        WHERE retiredAt IS NULL ORDER BY confirmedAt DESC,id`).all()
+        .map(row=>this.expiry.inspect(row))
+        .filter(row=>!this.expiry.expired(row) && available(row,this.expiry))
+        .map(row=>({...experienceItem(row),manual:typeof row.originId==='string' && row.originId.startsWith('manual:')}));
+    });
+  }
+  activeGlobalForChat(limit=8) {
+    const max=Math.max(0,Number.isFinite(limit)?Math.floor(limit):8);
+    if(!max) return [];
+    return this.listGlobal().filter(item=>safeItem({...item,scope:'global'})).slice(0,max);
+  }
+  saveManualGlobal(input={}) {
+    if(!this.extended) throw new Error('当前工作台版本不支持全局经验。');
+    const topic=shortText(input.topic,60,true),body=shortText(input.body,400,true);
+    const tKey=topicKey(topic);
+    const now=Date.now();
+    const db=this.store.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if(input.id) {
+        if(typeof input.id!=='string') throw new Error(stale);
+        const existing=db.prepare(`SELECT * FROM ${globalTable} WHERE id=?`).get(input.id);
+        if(!existing) throw new Error('该条全局经验不存在或已删除。');
+        if(typeof existing.originId!=='string' || !existing.originId.startsWith('manual:'))
+          throw new Error('该条经验来自项目提升，请在原项目中修改，或在此删除。');
+        const conflict=db.prepare(`SELECT id FROM ${globalTable} WHERE topicKey=? AND id<>?`).get(tKey,input.id);
+        if(conflict) throw new Error('全局已有同主题经验，请直接编辑现有条目。');
+        db.prepare(`UPDATE ${globalTable} SET topic=?,topicKey=?,body=?,confirmedAt=?,retiredAt=NULL,version=version+1 WHERE id=?`)
+          .run(topic,tKey,body,now,input.id);
+      } else {
+        const id=randomUUID();
+        const result=db.prepare(`INSERT INTO ${globalTable}
+          (id,originId,originVersion,topic,topicKey,body,confirmedAt,version,expiresAt,retiredAt,relatedOnly)
+          VALUES(?,?,1,?,?,?,?,1,NULL,NULL,0) ON CONFLICT DO NOTHING`)
+          .run(id,'manual:'+id,topic,tKey,body,now);
+        if(!result.changes) throw new Error('全局已有同主题经验，请直接编辑现有条目。');
+      }
+      db.exec('COMMIT');
+    } catch(error) {
+      if(db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+    return this.listGlobal();
+  }
+  removeGlobal(id) {
+    if(!this.extended) throw new Error('当前工作台版本不支持全局经验。');
+    if(typeof id!=='string' || !id) throw new Error('请选择要删除的全局经验。');
+    const result=this.store.db.prepare(`DELETE FROM ${globalTable} WHERE id=?`).run(id);
+    if(!result.changes) throw new Error('该条全局经验不存在或已删除。');
+    return this.listGlobal();
   }
   info(ref) {
     return this.expiry.collect(()=>this.#info(ref));

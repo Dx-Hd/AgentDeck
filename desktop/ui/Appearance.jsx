@@ -51,7 +51,7 @@ function ThemeChoice({choice, name, selected, onChange}) {
   </label>;
 }
 
-export default function Appearance({appearance, onChange}) {
+export default function Appearance({appearance, onChange,closeBehavior='tray',onCloseBehavior,savingClose}) {
   const group = useId();
   const {mode = defaults.mode, accent = defaults.accent, fontSize = defaults.fontSize} = appearance || defaults;
   const accentLabel = accents.find(choice=>choice.id===accent)?.label;
@@ -105,6 +105,17 @@ export default function Appearance({appearance, onChange}) {
         <figcaption>字号预览</figcaption>
         <p>先看一下 <code>README.md</code>，再继续这个任务。</p>
       </figure>
+      {onCloseBehavior&&<div className="appearance-row close-preference">
+        <div className="appearance-row-text">
+          <h3 id={group+'-close'}>关闭窗口时</h3>
+          <p>{closeBehavior==='tray'?'点击托盘雪花图标可恢复窗口，右键可退出工作台。':'空闲时退出，定时任务将暂停。有任务运行时仍会隐藏到托盘。'}</p>
+        </div>
+        <select aria-labelledby={group+'-close'} data-testid="close-behavior" value={closeBehavior}
+          disabled={savingClose} onChange={event=>onCloseBehavior(event.target.value)}>
+          <option value="tray">隐藏到系统托盘</option>
+          <option value="quit">退出程序</option>
+        </select>
+      </div>}
     </div>
   </section>;
 }

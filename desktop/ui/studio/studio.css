@@ -69,10 +69,37 @@
   font-weight: 620;
   letter-spacing: -.6px;
 }
-.studio .brand .deck-mark { background: none; box-shadow: none; color: var(--text); }
-.studio .deck-mark .icon { width: 29px; height: 29px; stroke-width: 2.1; }
-.studio .deck-mark .icon path:first-child { fill: currentColor; }
+.studio .brand .deck-mark { width:34px; height:34px; background:none; box-shadow:none; }
+.studio .deck-mark img { display:block; width:100%; height:100%; object-fit:contain; }
 .studio .brand button .icon { transform: scaleX(-1); }
+:root[data-window-overlay] {
+  .studio { --caption-space:max(144px,calc(100vw - env(titlebar-area-width,100vw))); }
+  .studio::before { content:""; position:absolute; inset:0 var(--caption-space) auto 0; height:9px; -webkit-app-region:drag; }
+  .studio .topbar,.studio > .brand { -webkit-app-region:drag; }
+  /* Dialogs mounted in the toolbar inherit its native drag region, including scrollbars. */
+  &:has(dialog[open]) :is(.studio .topbar,.studio > .brand),
+  &:has(dialog[open]) .studio::before,
+  dialog,dialog::backdrop { -webkit-app-region:no-drag; }
+  .studio .topbar :is(button,a,input,select,[role="button"]),.studio .brand button { -webkit-app-region:no-drag; }
+  .studio .topbar { padding-right:calc(var(--caption-space) + 14px); }
+  .studio.with-inspector > .project-panel { margin-top:calc(env(titlebar-area-height,40px) + 6px); height:auto; }
+  @media (max-width:1000px) {
+    .studio.with-inspector > .project-panel { top:calc(env(titlebar-area-height,40px) + 6px); margin-top:0; }
+  }
+  @media (min-width:1001px) {
+    .studio.with-inspector:has(> .project-panel) .topbar { padding-right:18px; }
+  }
+  @media (max-width:950px) {
+    .app-layout.studio .topbar {
+      padding:42px 10px 6px; height:auto; min-height:88px; flex-wrap:wrap;
+    }
+    .studio > .brand { height:40px; }
+    .studio .brand .deck-mark { width:27px; height:27px; }
+    .studio .brand { font-size:16px; }
+    .studio::before { height:40px; }
+    .studio .topbar { justify-content:flex-end; }
+  }
+}
 @media (min-width: 731px) {
   .studio.nav-collapsed { --side-space: 0px; --edge: 0px; }
   .studio.nav-collapsed > .sidebar { display: none; }
@@ -246,6 +273,23 @@
 .studio .topbar [data-testid="task-board-completed"] .ui-buttonc__label { display: inline; }
 .studio-meters { display:flex; gap:17px; align-items:center; padding:5px 9px; border-radius:9px; }
 .studio-meters:hover { background:var(--hover); }
+.quota-peek {
+  position:fixed; z-index:1500; width:min(320px,calc(100vw - 16px)); box-sizing:border-box;
+  overflow:auto; overscroll-behavior:contain; padding:12px 14px; border-radius:14px;
+  background:var(--raised); border:1px solid var(--border); color:var(--text);
+  box-shadow:0 10px 32px #0003,0 2px 6px #0001; font-size:12px; line-height:1.5;
+  font-variant-numeric:tabular-nums; -webkit-app-region:no-drag;
+}
+.quota-peek header,.quota-peek section > strong { display:flex; align-items:center; gap:7px; font-size:13px; font-weight:600; overflow-wrap:anywhere; }
+.quota-peek small { font-size:11px; font-weight:400; color:var(--text-secondary); }
+.quota-peek header small,.quota-peek em { margin-left:auto; }
+.quota-peek em { font:inherit; font-size:11px; color:var(--success); flex:none; }
+.quota-peek section { margin-top:9px; padding-top:8px; border-top:1px solid var(--border); }
+.quota-peek b { display:block; margin-top:7px; font-weight:500; color:var(--text-muted); }
+.quota-peek .peek-line { display:grid; grid-template-columns:52px 1fr auto; align-items:center; min-height:24px; }
+.quota-peek .peek-line strong { font-weight:600; color:var(--success); }
+.quota-peek .peek-line .low { color:var(--warning); }
+.quota-peek .peek-empty { color:var(--text-secondary); }
 .studio-meter {
   display:flex; gap:6px; align-items:center;
   color:var(--text-secondary); font-size:12px; font-variant-numeric: tabular-nums;
@@ -398,3 +442,32 @@
   .studio .sidebar,.studio .composer { background:Canvas; }
   .studio-filters button[aria-pressed="true"],.studio .history-item.active { border:1px solid Highlight; }
 }
+
+.plugin-dialog[data-testid="studio-usage"] { width:min(580px,calc(100vw - 40px)); }
+.account-quota h4 { margin:12px 0 5px; color:var(--text-secondary); font-size:13px; }
+.account-quota .codex-rate-windows { margin-top:5px; }
+.account-quota progress { display:block; width:100%; height:7px; border:0; appearance:none; margin:4px 0; }
+.account-quota progress::-webkit-progress-bar { background:var(--border); border-radius:8px; }
+.account-quota progress::-webkit-progress-value { background:var(--success); border-radius:8px; }
+.account-quota .quota-low progress::-webkit-progress-value { background:var(--warning); }
+.account-quota .quota-low strong, .studio-meter.quota-low { color:var(--warning); }
+.account-quota small,.account-quota time { color:var(--text-muted); font-size:12px; }
+.account-quota > small { display:block; margin-top:8px; }
+.account-quota p { color:var(--text-secondary); font-size:13px; line-height:1.55; margin:8px 0; }
+
+.agy-accounts { margin:12px 0; padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--glass-inset); font-size:13px; }
+.agy-controls,.agy-controls form,.agy-summary,.agy-accounts label { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.agy-accounts label { justify-content:space-between; margin-top:7px; }
+.agy-controls strong { overflow-wrap:anywhere; }
+.agy-controls small { margin-right:auto; }
+.agy-controls b { color:var(--success); }
+.agy-row { border-top:1px solid var(--border); padding:9px 0; }
+.agy-accounts .connection-heading { margin-bottom:8px; }
+.agy-summary { font-size:12px; color:var(--text-secondary); padding-top:5px; font-variant-numeric:tabular-nums; }
+.agy-summary b { margin-right:auto; }
+.agy-summary span { background:var(--hover); padding:3px 6px; border-radius:5px; }
+.agy-accounts .agy-warning,.agy-accounts [role="alert"] { color:var(--warning); }
+.agy-accounts summary { cursor:pointer; padding:6px 0; }
+.agy-accounts input,.agy-accounts select { max-width:100%; min-width:0; color:var(--text); border:1px solid var(--border); border-radius:8px; background:var(--raised); padding:7px; }
+.agy-login input { display:block; width:100%; margin:7px 0; }
+.agy-login { padding-bottom:10px; }

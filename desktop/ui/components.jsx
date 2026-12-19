@@ -2,6 +2,7 @@ import React from 'react';
 import {Badge} from './affectui/index.jsx';
 
 const shapes = {
+  refresh: <path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/>,
   board: <><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 8v7m4-7v4m4-4v9"/></>,
   wave: <path d="M2 7q5-4 10 0t10 0M2 12q5-4 10 0t10 0M2 17q5-4 10 0t10 0"/>,
   attach: <path d="M20 11 11 20a6 6 0 0 1-8.5-8.5l8.8-8.8a4 4 0 1 1 5.7 5.7l-8.9 8.9a2 2 0 0 1-2.8-2.8L14 6"/>,
@@ -44,7 +45,7 @@ export function Icon({name,size=18,className=''}) {
 }
 
 export function Mark({large=false}) {
-  return <span className={'deck-mark'+(large?' large':'')} aria-hidden="true"><Icon name="stack" size={large?35:22}/></span>;
+  return <span className={'deck-mark'+(large?' large':'')} aria-hidden="true"><img src="./studio/snowflake.png" alt="" draggable={false}/></span>;
 }
 
 const defaultTools=[{id:'codex',name:'Codex'},{id:'antigravity',name:'Antigravity'}];

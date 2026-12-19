@@ -675,5 +675,15 @@ async function preview(engine,input) {
   }
 }
 
-module.exports={captureGroups,planFor,currentPlan,prepare,prepareSuggestion,assertDeviceTool,prepareDirectCall,choose,remaining,rejectRecovery,validReservation,profile,
+function checkChatModel(engine,catalog,choice,project,actual) {
+  const match=limitsFor(engine,catalog,choice,actual);
+  if(!match || actual && actual.model!==choice.model)throw new Error('模型已变化，请重新选择。');
+  const adapter=engine.store.settings.get('cliAdaptersV1')?.find(a=>a.id===choice.provider);
+  const access=choice.access==='write'?'write':'read';
+  const reason=capability(mergeModelLimits(match.limits,actual?.limits),project,access,false)||
+    limitBlock(catalog,false)||limitBlock(adapter,false)||limitBlock(actual,false);
+  if(reason)throw new Error(reasons[reason]);
+}
+
+module.exports={checkChatModel,providerBinding,captureGroups,planFor,currentPlan,prepare,prepareSuggestion,assertDeviceTool,prepareDirectCall,choose,remaining,rejectRecovery,validReservation,profile,
   requiresIndependentReview,verifySelection,evidencePrompt,preview};

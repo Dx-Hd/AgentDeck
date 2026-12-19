@@ -49,9 +49,9 @@ function antigravityFailure(text) {
 
 // --cli_dir_name is a subdirectory of the official CLI's data directory, not an
 // absolute path. Each role policy is isolated from the user's normal settings.
-async function installProfile(writable) {
+async function installProfile(writable,account) {
   const name = `agentdeck-${writable ? 'write' : 'read'}-v1`;
-  const directory = path.join(os.homedir(), '.gemini', 'antigravity-cli', name);
+  const directory = path.join(account?.gemini||path.join(os.homedir(),'.gemini'),'antigravity-cli',name);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const denied = ['command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'];
   if (!writable) denied.push('write_file(*)');
@@ -127,8 +127,8 @@ function toolPaths(call = {}) {
   return [...paths];
 }
 
-function openAntigravity(binary, project, profile, signal, handlers = {}) {
-  return openRpc({ binary, args: ['acp', '--sandbox', '--include-default-customizations=false', '--cli_dir_name', profile],
+function openAntigravity(binary, project, profile, signal, account, handlers = {}) {
+  return openRpc({ binary, env:account?.env, args: ['acp', ...(account?.args||[]), '--sandbox', '--include-default-customizations=false', '--cli_dir_name', profile],
     cwd: project, version: true, signal, ...handlers });
 }
 
@@ -285,14 +285,15 @@ async function waitForMetadata(promise, rpc) {
   } finally { clearTimeout(timer); }
 }
 
-async function existingContext({ binary, role, project, sessionId, signal, onUpdate, beforeCompact }, compact) {
+async function existingContext({ agyProfile,binary, role, project, sessionId, signal, onUpdate, beforeCompact }, compact) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('请先选择已有的 Antigravity 会话。');
   const writable = role.access === 'write';
-  const profile = await installProfile(writable);
+  await agyProfile?.validate?.(binary);
+  const profile = await installProfile(writable,agyProfile);
   const params = { cwd: project, mcpServers: [], sessionId };
   let observer = metadataObserver(), commandActive = false, commandMessage = '';
   const configObserver = compact ? createConfigObserver(sessionId) : null;
-  const rpc = openAntigravity(binary, project, profile, signal, {
+  const rpc = openAntigravity(binary, project, profile, signal, agyProfile, {
     onRequest(method) {
       if (method === 'session/request_permission') return { outcome: { outcome: 'cancelled' } };
     },
@@ -358,10 +359,11 @@ async function existingContext({ binary, role, project, sessionId, signal, onUpd
 function readAntigravityContext(options) { return existingContext(options, false); }
 function compactAntigravity(options) { return existingContext(options, true); }
 
-async function listAntigravityModels({ binary, project, signal }) {
-  const profile = await installProfile(false);
+async function listAntigravityModels({ agyProfile,binary, project, signal }) {
+  await agyProfile?.validate?.(binary);
+  const profile = await installProfile(false,agyProfile);
   const configObserver = createConfigObserver();
-  const rpc = openAntigravity(binary, project, profile, signal, {
+  const rpc = openAntigravity(binary, project, profile, signal, agyProfile, {
     onNotify(method, params) {
       if (method !== 'session/update' || !params.sessionId) return;
       configObserver.observeNotification(params.sessionId, params.update || {});
@@ -385,9 +387,10 @@ async function listAntigravityModels({ binary, project, signal }) {
   }
 }
 
-async function runAntigravity({ binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, beforePrompt, persistFileReceipts }) {
+async function runAntigravity({ agyProfile,binary, role, project, prompt, sessionId, signal, onUpdate, schema, onLifecycle, beforePrompt, persistFileReceipts }) {
   const writable = role.access === 'write';
-  const profile = await installProfile(writable);
+  await agyProfile?.validate?.(binary);
+  const profile = await installProfile(writable,agyProfile);
   const calls = new Map();
   const anonymousCalls = new Map();
   const fileVersions = new Map();
@@ -630,7 +633,7 @@ async function runAntigravity({ binary, role, project, prompt, sessionId, signal
     }
   }
 
-  const rpc = openAntigravity(binary, project, profile, signal, {
+  const rpc = openAntigravity(binary, project, profile, signal, agyProfile, {
     onRequest, onNotify, onLifecycle,
     onCancel(client) { if (activeSession) client.notify('session/cancel', { sessionId: activeSession }); },
   });

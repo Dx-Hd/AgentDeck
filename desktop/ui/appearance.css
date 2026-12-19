@@ -180,6 +180,11 @@
 
 .appearance-row { flex-wrap: wrap; padding: 18px 0; border-top: 1px solid var(--border); }
 .appearance-row-text p { margin: 4px 0 0; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.close-preference .appearance-row-text { flex:1 1 245px; }
+.close-preference select {
+  font:inherit; font-size:13px; padding:8px 12px; border-radius:9px;
+  border:1px solid var(--border); background:var(--raised); color:var(--text);
+}
 .appearance-swatches { display: flex; align-items: center; gap: 4px; }
 .appearance-swatch { display: grid; place-items: center; width: 33px; height: 33px; }
 .appearance-swatch-face {

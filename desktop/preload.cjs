@@ -7,6 +7,7 @@ if (process.isMainFrame) {
   const apply=()=>{
     const root=document.documentElement;
     if (!root || !current) return;
+    root.toggleAttribute('data-window-overlay',process.platform==='win32');
     root.dataset.theme=current.resolvedTheme;
     root.dataset.systemTheme=current.systemTheme;
     root.dataset.accent=current.accent;
@@ -40,8 +41,9 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow','goalOverview','changeGoal','saveGoalReport',
   'teamActivity','activityLog','efficiency','eventInbox','eventPolicy','refreshInbox','decideInbox',
   'deviceStatus','deviceControl',
-  'devicePeers','relayStatus','relayControl',
-  'automationOverview','changeNightPower','reviewAutomationProject','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus',
+  'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvert','chatRename','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
+  'globalAgentRead','globalAgentSave','globalExperienceList','globalExperienceSave','globalExperienceRemove','openDataDir',
+  'automationOverview','changeNightPower','reviewAutomationProject','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus','readAccountQuota','agyAccount',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verifyCriteria','suggestCriteria','verificationCancel','verificationImage','verificationRecord','verificationContinueReview','verificationReReview',
   'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
   'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',
