@@ -923,7 +923,7 @@ async function verify() {
     await dom(id=>document.querySelector('[data-testid="'+id+'"] mark')?.textContent,result)===committed);
   await delay(200);
   assert.equal(await read(input,'value'),committed);
-  assert.deepEqual(calls.slice(beforeComposition),[{query:committed,kind:'title',project,offset:0,limit:30}]);
+  assert.deepEqual(calls.slice(beforeComposition),[{query:committed,kind:'title',project,offset:0,limit:30,includeArchived:true}]);
 
   await compose('start');
   await compose('update',committed+' cao','cao');
@@ -934,7 +934,7 @@ async function verify() {
   assert.equal(await read(kind,'value'),'title');
   assert.equal(await dom(id=>document.activeElement?.dataset.testid===id,input),true);
   await wait('返回后只恢复上次已提交的查询',async()=>String(await read(count)).includes('共 1 个匹配'));
-  assert.deepEqual(calls.slice(beforeComposition+1),[{query:committed,kind:'title',project,offset:0,limit:30}]);
+  assert.deepEqual(calls.slice(beforeComposition+1),[{query:committed,kind:'title',project,offset:0,limit:30,includeArchived:true}]);
   await type(projectFilter,'');
   console.log('PASS 中文输入法组合和取消期间无多余查询，上屏后完整词只查询一次，离开后恢复原查询和筛选。');
 

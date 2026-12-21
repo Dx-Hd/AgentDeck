@@ -265,6 +265,19 @@
 .sc-tag.muted { background:var(--sidebar); color:var(--text-muted); }
 .sc-unsaved-dot { width:6px; height:6px; margin-left:auto; border-radius:50%; background:var(--warning,var(--accent)); flex:none; }
 
+.sc-skill-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.sc-skill-row { align-items:flex-start; }
+.sc-skill-roles { display:flex; align-items:center; flex-wrap:wrap; gap:5px; margin-top:8px; }
+.sc-skill-role-label { font-size:11.5px; color:var(--text-muted); margin-right:2px; }
+.sc-skill-role-pill {
+  height:24px; padding:0 9px; border-radius:999px; font-size:11.5px;
+  border:1px solid var(--border); background:var(--surface); color:var(--text-secondary);
+}
+.sc-skill-role-pill:hover:not(:disabled) { background:var(--hover); color:var(--text); }
+.sc-skill-role-pill.active { background:var(--accent-bg); border-color:var(--accent-line,var(--accent)); color:var(--accent); font-weight:550; }
+.sc-skill-controls { display:flex; align-items:center; gap:8px; flex:none; padding-top:2px; }
+.sc-field textarea.sc-textarea { min-height:150px; }
+
 @media (max-width:760px) {
   .sc-layout { grid-template-columns:1fr; grid-template-rows:auto minmax(0,1fr); }
   .sc-nav { border-right:0; border-bottom:1px solid var(--border-subtle); }

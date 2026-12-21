@@ -41,9 +41,9 @@ export function ProviderImport({api}) {
   const def=candidate?.preview;
   function cancel() {if(!busy){setError('');setCandidate(null);}}
   return <section className="provider-import">
-    <div className="provider-import-head"><div><h2>CLI 适配器</h2><p>通过本地适配器接入其他 CLI，供职位、模型选择和重试使用。</p></div>
+    <div className="provider-import-head"><div><h2>接入其他工具与自定义适配器</h2><p>支持接入 Claude Code、Muse 网页交接或导入本地协议适配器。</p></div>
       <div className="provider-import-actions"><button type="button" className="subtle small-button" onClick={()=>action('example')} disabled={Boolean(busy)} data-testid="export-provider-example">导出示例</button>
-        <button type="button" className="primary small-button" onClick={()=>action('preview')} disabled={Boolean(busy)} data-testid="import-provider"><Icon name="plus" size={13}/>导入适配器</button></div>
+        <button type="button" className="subtle small-button" onClick={()=>action('preview')} disabled={Boolean(busy)} data-testid="import-provider"><Icon name="plus" size={13}/>导入适配器</button></div>
     </div>
     {api.previewBundledProvider && <div className="provider-import-actions bundled-provider-actions">
       <button type="button" className="subtle small-button" onClick={()=>action('preview','claude-code')} disabled={Boolean(busy)} data-testid="connect-claude-code">接入 Claude Code</button>

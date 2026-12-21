@@ -10,7 +10,7 @@ type RoleInput = {id: string; name: string; prompt: string; provider: Provider; 
 type CommandRef = {pluginId:string; pluginVersion?:string; packId?:string; packVersion?:string; commandId:string; values?:Record<string,string>; roleId?:string};
 type Acceptance = {path?: string; contains?: string; replyContains?: string; freshness?: 'any'|'changed'} |
   {version:1; items:Array<{id:string;text:string;required:boolean;kind:'file'|'reply'|'browser'|'test'|'manual'}>};
-type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean};
+type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean; skillIds?:string[]};
 type AppearancePatch = {mode?:'system'|'light'|'dark'; accent?:'graphite'|'blue'|'teal'|'violet'; fontSize?:'small'|'standard'|'large'};
 
 const {app,BrowserWindow,clipboard,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
@@ -95,6 +95,7 @@ let relay:InstanceType<typeof TaskRelay> | null=null;
 let handoff:InstanceType<typeof RelayWorkbench> | null=null;
 let lifecycle:ReturnType<typeof powerLifecycle> | null=null;
 let nightPower:InstanceType<typeof NightPower> | null=null;
+let labsPrefs:ReturnType<typeof import('./core/labs-preferences.cjs').createLabsPreferences> | null=null;
 const relayOperations=new Set<Promise<unknown>>();
 const guardedCalls=new Map<symbol,string>();
 type LaunchNotice={id:string;runningVersion:string;launchedVersion:string;at:number};
@@ -126,7 +127,7 @@ function workspaceSettings() {
   return {appearance:appearance(),plugins:plugins?.snapshot() || [],workflows:workflows?.snapshot() || [],packs:packs?.snapshot() || [],
     ...relayDisplay(),
     compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference,
-    nightPower:nightPower?.snapshot() ?? null,closeBehavior:closeBehavior(),sendShortcut:sendShortcut(),
+    nightPower:nightPower?.snapshot() ?? null,labs:labsPrefs?.read() ?? {deviceCollaboration:false,longGoals:false},closeBehavior:closeBehavior(),sendShortcut:sendShortcut(),
     userDataDir:app.getPath('userData'),databasePath:path.join(dataDir,'workspace.sqlite'),executablePath:app.getPath('exe'),launchNotice,features,windowVisible:visibleWorkbench()};
 }
 function snapshot() {return {...engine.snapshot(),...workspaceSettings()};}
@@ -323,6 +324,7 @@ async function observeDraft(project:string,target:{file:string;selector:string})
 const accountQuota=require('./core/account-quota.cjs').createQuotaReader();
 let freeChat:InstanceType<typeof import('./core/free-chat.cjs').FreeChat>;
 let globalInstructions:ReturnType<typeof import('./core/global-instructions.cjs').createGlobalInstructions>;
+let skills:ReturnType<typeof import('./core/skills.cjs').createSkillRegistry>;
 function registerHandlers() {
   // One in-memory read before the document is painted also covers renderer reloads.
   ipcMain.on('deck:initialAppearance',event=>{
@@ -352,6 +354,11 @@ function registerHandlers() {
       if(value!=='enter'&&value!=='ctrl+enter')throw new Error('请选择有效的发送快捷键。');
       store.set('sendShortcut',value);
       broadcastSettings(()=>({sendShortcut:value}));
+    },
+    setLabsPreferences:(patch:Record<string,unknown>)=>{
+      const next=labsPrefs!.save(patch);
+      broadcastSettings(()=>({labs:next}));
+      return next;
     },
     chatHistory:(options?:{includeArchived?:boolean})=>freeChat.list(options),
     chatArchive:(ref:{id:string;archived?:boolean})=>freeChat.archive(ref?.id,ref?.archived!==false),
@@ -383,6 +390,15 @@ function registerHandlers() {
     chatFileDiff:(ref:{id:string;file:string})=>freeChat.fileDiff(ref?.id,ref?.file),
     globalAgentRead:()=>globalInstructions.read(),
     globalAgentSave:(payload:Record<string,unknown>)=>globalInstructions.save(payload),
+    skillsList:(project?:string)=>skills.list(typeof project==='string' && project.trim()?project:(engine?.project || '')),
+    skillsConfigSave:(patch:Record<string,unknown>,project?:string)=>skills.saveConfig(patch,typeof project==='string' && project.trim()?project:(engine?.project || '')),
+    skillsCreate:(input:Record<string,unknown>,project?:string)=>skills.createWorkbenchSkill(input,typeof project==='string' && project.trim()?project:(engine?.project || '')),
+    skillsRemove:(id:string,project?:string)=>skills.removeWorkbenchSkill(id,typeof project==='string' && project.trim()?project:(engine?.project || '')),
+    skillsOpenDir:async()=>{
+      fs.mkdirSync(skills.workbenchDir,{recursive:true});
+      const error=await shell.openPath(skills.workbenchDir);
+      if(error) throw new Error(error);
+    },
     globalExperienceList:()=>store.projectExperience.listGlobal(),
     globalExperienceSave:(payload:Record<string,unknown>)=>store.projectExperience.saveManualGlobal(payload),
     globalExperienceRemove:(id:string)=>store.projectExperience.removeGlobal(id),
@@ -632,6 +648,15 @@ function registerHandlers() {
       await engine.refreshTools();
       return result;
     },
+    autoConnectClaudeCode:async()=>{
+      const res=await adapters.autoDiscoverBundled({force:true});
+      if(res.status==='not-found') {
+        throw new Error('未在本机找到 Claude Code（已检查 PATH、.local\\bin 与 npm 全局目录）。请先安装或点击下方手动选择文件。');
+      }
+      await engine.connections.invalidate('claude-code');
+      await engine.refreshTools();
+      return res;
+    },
     removeProvider:async(id:string)=>{
       const result=await adapters.removeProvider(id);
       await engine.connections.invalidate(id);
@@ -713,9 +738,9 @@ function registerHandlers() {
     },
     login:async(provider: Provider)=>{
       if(loginChildren.has(provider)) return '官方登录已启动。';
-      const {binary,args}=adapters.loginCommand(provider,engine.overrides[provider]);
+      const {binary,args,env}=adapters.loginCommand(provider,engine.overrides[provider]);
       // The CLI opens its own OAuth page and owns its credentials.
-      const child=spawn(binary,args,{windowsHide:true,stdio:'ignore',cwd:dataDir,shell:false});
+      const child=spawn(binary,args,{windowsHide:true,stdio:'ignore',cwd:dataDir,shell:false,...(env?{env}:{})});
       loginChildren.set(provider,child);
       child.once('exit',()=>{loginChildren.delete(provider);if(!closing)engine.refreshTools().catch(()=>{});});
       await new Promise((resolve,reject)=>{
@@ -806,11 +831,15 @@ async function open() {
   agyAccounts=require('./core/agy-accounts.cjs').createAccounts(store,dataDir);
   adapters=providers.createProviders(store,{agyAccounts});
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir,store.relayLock),observeDraft);
+  engine.autoAdaptInitialRoles=true;
+  engine.autoDiscoverBundled=true;
   globalInstructions=require('./core/global-instructions.cjs').createGlobalInstructions(store,dataDir);
   engine.globalInstructions=globalInstructions;
+  skills=require('./core/skills.cjs').createSkillRegistry(store,dataDir);
+  engine.skills=skills;
   freeChat=new (require('./core/free-chat.cjs').FreeChat)(engine,agyAccounts,globalInstructions,dataDir,id=>{
     if(window && !window.isDestroyed()) window.webContents.send('deck:freeChat',{id});
-  });
+  },skills);
   engine.goalTrial=features.longGoals;
   engine.gitDelivery=new GitDelivery();
   engine.inbox=new EventInbox(engine,{trial:features.eventSync,publicOnly:features.publicEventSync && !features.eventSync,
@@ -861,6 +890,12 @@ async function open() {
   engine.pauseGoalRule=(id:string)=>{if(automations.rules.some(rule=>rule.id===id && rule.enabled)) automations.toggle(id,false);};
   engine.automationCodexReserve=(id:string)=>automations.rules.find(rule=>rule.id===id)?.codexReservePercent;
   startupPreference=readStartup();
+  labsPrefs=require('./core/labs-preferences.cjs').createLabsPreferences(store,{
+    features,
+    relayStates:relayDisplay().relayStates,
+    nightPower:nightPower?.snapshot?.() ?? null,
+  });
+  labsPrefs.initialize();
   const background=app.commandLine.hasSwitch('background');
   if(background && !automations.hasScheduled()){app.quit();return;}
   await engine.recoverVisual();

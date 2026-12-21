@@ -10,6 +10,7 @@ export const FREE_LAST_PROJECT_STORAGE_KEY = 'agentdeck:last-free-project';
 export const TEAM_DRAFTS_STORAGE_KEY = 'agentdeck:team-drafts-v1';
 export const FREE_DRAFTS_STORAGE_KEY = 'agentdeck:free-drafts-v1';
 export const GLOBAL_AGENT_DRAFT_STORAGE_KEY = 'agentdeck:global-agent-draft-v1';
+export const NAV_EXPANDED_STORAGE_KEY = 'agentdeck:nav-expanded';
 
 const VALID_BOARD_STATUSES = new Set(['action', 'attention', 'review', 'adopt', 'running', 'queued']);
 

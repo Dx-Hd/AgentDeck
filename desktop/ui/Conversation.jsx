@@ -23,14 +23,16 @@ import {antigravityDenialReasonLabels,antigravityWriteConflictReceiptStage,antig
 import {resolveMatchedRecoveryStop} from '../core/recovery-stop-view.cjs';
 import './device-control.css';
 
-export function StarterActions({onSample,onProject,onPreview,disabled}) {
+export function StarterActions({onSample,onProject,onPreview,onFree,sampleActive=false,disabled}) {
   return <div className="starter-options" aria-label="开始任务">
     <Button className="starter" size="sm" variant="secondary" data-testid="welcome-project" disabled={disabled}
       onClick={onProject} title="选择本机项目文件夹" icon={<Icon name="folder" size={15}/>}>选择项目</Button>
     <Button className="starter" size="sm" variant="secondary" data-testid="welcome-preview" disabled={disabled}
       onClick={onPreview} title="在网页预览中选中一处，交给前端修改" icon={<Icon name="screen" size={15}/>}>预览网页</Button>
     <Button className="starter" size="sm" variant="secondary" data-testid="use-sample" disabled={disabled}
-      onClick={onSample} title="载入示例项目和任务草稿" icon={<Icon name="route" size={15}/>}>试用协作示例</Button>
+      onClick={onSample} title={sampleActive?'在当前示例商城中填入多职位协作任务草稿':'载入示例项目和任务草稿'} icon={<Icon name="route" size={15}/>}>{sampleActive?'填入协作示例':'试用协作示例'}</Button>
+    {onFree && <Button className="starter" size="sm" variant="secondary" data-testid="welcome-free" disabled={disabled}
+      onClick={onFree} title="切换到单模型自由对话" icon={<Icon name="messages" size={15}/>}>自由对话</Button>}
   </div>;
 }
 
@@ -746,7 +748,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
       </section>;
 });
 
-export const Transcript=React.memo(function Transcript({thread,welcomeActions,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
+export const Transcript=React.memo(function Transcript({thread,welcomeActions,onboarding=null,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
   const providerName=useProviderName();
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
@@ -770,7 +772,7 @@ export const Transcript=React.memo(function Transcript({thread,welcomeActions,re
   const runs=thread?.runs || [];
   return <div ref={scroll} className={'transcript'+(!runs.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
     {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
-    {!runs.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}</div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>{runs.map((run,index)=>
+    {!runs.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}<p className="welcome-lead">多个 AI 职位分工开发与独立只读审查，改动先验证再交付。</p>{onboarding}</div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>{runs.map((run,index)=>
       <RunBlock key={run.id} run={run} thread={thread} hit={hit?.runId===run.id?hit:null} relayReadOnly={relayReadOnly} isLatest={index===runs.length-1} providerName={providerName}
         onInspect={onInspect} onVisual={onVisual} onSource={onSource} onOrigin={onOrigin} onDiscuss={onDiscuss} canTrial={canTrial}
         onCapture={onCapture} onArtifact={onArtifact} onRecheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}

@@ -4,6 +4,7 @@ import {Button} from './affectui/index.jsx';
 import {RoundModels, draftContext, modelName, roleProfile, useVisibleCatalogs} from './ModelChoices.jsx';
 import {ChatConditions} from './DeliveryConditions.jsx';
 import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
+import SkillPicker,{SkillChips} from './SkillPicker.jsx';
 import {mentions,isReviewRole} from '../core/permission-policy.cjs';
 import {resolveDispatchPermissions,canPrepareNamedDraft} from '../core/dispatch-permissions.cjs';
 import {buildReuseQuickDraftText,resolveReuseQuickDispatch} from '../core/reuse-quick-dispatch.cjs';
@@ -66,7 +67,8 @@ function mentionAt(text,caret) {
 }
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter'}) {
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter',noToolsBlocked=false,
+  api=null,skillIds=[],onSkillIds,onManageSkills}) {
   const providerName=useProviderName();
   const permissionPreview=useMemo(()=>project && !activeRun?
     draftPermissions(text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft):null,
@@ -85,6 +87,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const [selected,setSelected]=useState(0);
   const [parallelOpen,setParallelOpen]=useState(false);
   const [steerTarget,setSteerTarget]=useState('');
+  const [loadedSkills,setLoadedSkills]=useState([]);
   const supplementing=Boolean(activeRun && onSupplement);
   const steerSteps=onSteer?activeRun?.steerSteps || []:[];
   const target=steerSteps.find(item=>item.id===steerTarget) || steerSteps[0];
@@ -137,7 +140,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const showMenu=Boolean(focused && mention && dismissed!==anchor && choices.length);
   useVisibleCatalogs(catalogs,showMenu?choices.filter(choice=>choice.role).map(choice=>roleProfile(choice.role,overrides).provider):[]);
   const index=Math.min(selected,Math.max(0,choices.length-1));
-  const disabled=!text.trim() || !project || pending;
+  const disabled=!text.trim() || !project || pending || (!supplementing && noToolsBlocked);
 
   function positionPickers() {
     const element=composer.current;
@@ -285,6 +288,8 @@ export default function Composer({text, setText, roles, project, activeRun, pend
           </button>;
         })}
       </div>}
+      {!supplementing && skillIds?.length>0 && <SkillChips skills={loadedSkills} selectedIds={skillIds} testId="composer-skills-chips"
+        onRemove={id=>onSkillIds?.(skillIds.filter(item=>item!==id))}/>}
       <textarea ref={input} id="task-prompt" data-testid="prompt" data-draft={resetKey} rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={permissionPreview?'task-permissions':undefined}
         onChange={e=>{setText(e.target.value);setCaret(e.target.selectionStart);setDismissed('');}}
         onSelect={e=>setCaret(e.currentTarget.selectionStart)} onFocus={()=>setFocused(true)} onBlur={()=>setFocused(false)}
@@ -322,7 +327,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
         <ChatConditions key={resetKey} text={text} project={project} acceptance={acceptance} onChange={onAcceptance} pending={pending}/></>}
         {activeRun ? <Button className="send cancel" size="sm" variant="destructive" disabled={pending} aria-label="停止任务" title="停止任务"
           data-testid="stop" onClick={onCancel} icon={<Icon name="stop" size={17}/>}/>
-          : <Button className="send" size="sm" disabled={disabled} aria-label="发送任务" title={!project?'先选择项目文件夹':'发送任务'}
+          : <Button className="send" size="sm" disabled={disabled} aria-label="发送任务" title={noToolsBlocked?'请先在「工具连接」安装或登录至少一个 CLI':!project?'先选择项目文件夹':'发送任务'}
             data-testid="send" onClick={onSend} icon={<Icon name="arrow" size={19}/>}/>}
       </div>
     </div>
@@ -334,6 +339,9 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       {onFiles && <button className="studio-files" type="button" data-testid="composer-files" disabled={!project || pending}
         title={project?'在输入框插入项目文件相对路径，不上传文件':'请先选择项目'}
         onMouseDown={e=>e.preventDefault()} onClick={insertFiles}><Icon name="attach" size={15}/>引用文件</button>}
+      {!supplementing && api?.skillsList && <SkillPicker api={api} project={project} selectedIds={skillIds}
+        onChange={onSkillIds} onSkillsLoaded={setLoadedSkills} disabled={pending}
+        testId="composer-skills" onManageSkills={onManageSkills}/>}
       <div className="composer-hint"><span>{supplementing?(sendShortcut==='ctrl+enter'?'Ctrl+Enter 补充':'Enter 补充'):activeRun?'任务正在执行':(sendShortcut==='ctrl+enter'?'Ctrl+Enter 发送':'Enter 发送')}</span><i/>{sendShortcut==='ctrl+enter'?'Enter 换行':'Shift + Enter 换行'}</div>
     </div>
     {project && <div className="studio-directory" title={project}>工作目录　{project}</div>}

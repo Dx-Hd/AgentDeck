@@ -1,6 +1,15 @@
 # AgentDeck 2.5 · Windows 工作台
 
-解压整个 Windows 便携包，双击目录里的 `AgentDeck.exe`。程序调用本机的 Codex CLI 和 Antigravity CLI，使用各自已登录的账号。可在「工具连接」查看识别到的程序路径、选择其他路径和打开官方登录。
+解压整个 Windows 便携包，双击目录里的 `AgentDeck.exe`。程序直接调用你本机已登录的官方 AI 编程 CLI（Codex CLI、Antigravity CLI、Claude Code 等），不经过第三方中转计费。
+
+## 3 分钟快速开始
+
+1. **准备至少一个 CLI**：如果你电脑上还没有安装任何 CLI，可先在终端安装并登录其一，例如 Codex（`npm i -g @openai/codex` 后执行 `codex login`）、Antigravity（安装官方客户端后执行 `agy login`）或 Claude Code（官方原生安装器或 `npm i -g @anthropic-ai/claude-code`，启动后会自动识别，也可在「工具连接」页一键连接与登录）。只装了一家 CLI 也能完整运行多职位协作。
+2. **确认工具就绪**：打开 `AgentDeck.exe`，查看右上角工具徽章或在左侧「工具连接」点击「重新检测 CLI / 打开登录」。
+3. **开始第一轮对话或协作**：
+   - 想先单模型快问快答：点击顶部「自由对话」，随时提问或关联项目文件夹；
+   - 想体验多角色分工与互审：在「团队协作」首屏点击「填入协作示例 / 试用协作示例」直接发送，或点「选择项目」打开你的本地代码仓库；
+   - 统一技能与高级功能：在「设置 → 技能 (Skills)」管理跨 CLI 通用的 `SKILL.md` 规范；在「设置 → 常规 → 高级 / 实验室功能」按需开启「多设备与跨机交接」或「跨夜持续目标与防休眠」。
 
 ## 工作台布局
 

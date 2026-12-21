@@ -42,13 +42,13 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'teamActivity','activityLog','efficiency','eventInbox','eventPolicy','refreshInbox','decideInbox',
   'deviceStatus','deviceControl',
   'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvert','chatRename','chatArchive','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
-  'globalAgentRead','globalAgentSave','globalExperienceList','globalExperienceSave','globalExperienceRemove','openDataDir',
+  'globalAgentRead','globalAgentSave','skillsList','skillsConfigSave','skillsCreate','skillsRemove','skillsOpenDir','setLabsPreferences','globalExperienceList','globalExperienceSave','globalExperienceRemove','openDataDir',
   'automationOverview','changeNightPower','reviewAutomationProject','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus','readAccountQuota','agyAccount',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verifyCriteria','suggestCriteria','verificationCancel','verificationImage','verificationRecord','verificationContinueReview','verificationReReview',
   'startParallel','parallelInfo','parallelPreview','parallelVerify','parallelCancelCheck','parallelAccept','parallelDiscard','parallelRecheckBranch','parallelOpenBranch','parallelConflictText','parallelSaveConflictText',
   'previewPack','installPack','pinPack','rollbackPack','removePack','exportPack','exportInstalledPack','compatibilityCheck','compatibilityCancel',
   'previewPlugin','installPlugin','togglePlugin','removePlugin','resolvePluginCommand','exportPluginExample',
-  'previewProvider','previewBundledProvider','installProvider','removeProvider','exportProviderExample']){
+  'previewProvider','previewBundledProvider','installProvider','autoConnectClaudeCode','removeProvider','exportProviderExample']){
   api[method]=(...args)=>ipcRenderer.invoke('deck:'+method,...args);
 }
 api.taskBoardDelivery=(threadId,runId)=>ipcRenderer.invoke('deck:taskBoardDelivery',threadId,runId);

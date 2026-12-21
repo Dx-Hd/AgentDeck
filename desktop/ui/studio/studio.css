@@ -248,6 +248,10 @@
 .studio .topbar .inspector-btn:is(:hover,.is-on) { color: var(--text); background: var(--hover); }
 .studio .topbar .inspector-btn[data-testid="task-board-completed"] { width: auto; padding-inline: 7px; gap: 4px; }
 .studio .topbar [data-testid="task-board-completed"] .ui-buttonc__label { display: inline; }
+@media (min-width: 1180px) {
+  .studio .topbar .inspector-btn { width: auto; padding-inline: 8px; gap: 5px; }
+  .studio .topbar .inspector-btn :is(.ui-buttonc__label) { display: inline; font-size: 12px; }
+}
 .studio-meters { display:flex; gap:17px; align-items:center; padding:5px 9px; border-radius:9px; }
 .studio-meters:hover { background:var(--hover); }
 .quota-peek {
@@ -271,7 +275,9 @@
   display:flex; gap:6px; align-items:center;
   color:var(--text-secondary); font-size:12px; font-variant-numeric: tabular-nums;
 }
-.studio-meter > span:nth-child(2) { max-width: 90px; }
+.studio-meter > span:nth-child(2) { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.studio-meter-pct { font-weight: 600; color: var(--text); }
+.studio-meter.quota-low .studio-meter-pct { color: var(--warning); }
 .studio-meter i.detected { background: var(--success); }
 .studio-ring { display:grid; place-items:center; width:28px; height:28px; position:relative; }
 .studio-ring > svg:not(.icon) { position: absolute; inset: 0; width:100%; height:100%; }

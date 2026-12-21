@@ -1,0 +1,132 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agentdeck-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build, verify, and publish Windows portable
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.x'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Static check
+        run: npm run check
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          $env:TEMP = node -p "require('node:fs').realpathSync(process.env.RUNNER_TEMP)"
+          $env:TMP = $env:TEMP
+          npm test
+
+      - name: Build Windows portable
+        run: npm run package:win
+
+      - name: Verify package and create zip with SHA-256
+        id: pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+          $manifest = Get-Content -LiteralPath 'release/Windows/.agentdeck-package.json' -Raw | ConvertFrom-Json
+          $exe = Get-Item -LiteralPath 'release/Windows/AgentDeck.exe'
+          if ($manifest.kind -ne 'agentdeck-windows-distribution' -or $manifest.version -ne $version -or $exe.VersionInfo.FileVersion -ne $version) {
+            throw "Packaged executable and manifest must match package.json version $version."
+          }
+          $locales = @(Get-ChildItem -LiteralPath 'release/Windows/locales' -File | ForEach-Object { $_.Name } | Sort-Object)
+          if ($locales.Count -ne 2 -or $locales[0] -ne 'en-US.pak' -or $locales[1] -ne 'zh-CN.pak') {
+            throw "Unexpected packaged locales: $($locales -join ', ')"
+          }
+          foreach ($lic in @('node-pty.txt', 'noble-curves.txt', 'noble-hashes.txt')) {
+            if (-not (Test-Path -LiteralPath "release/Windows/resources/licenses/$lic")) {
+              throw "Missing license file: $lic"
+            }
+          }
+          $extraPty = @(Get-ChildItem -LiteralPath 'release/Windows/resources/app/node_modules/node-pty/lib' -Recurse -File | Where-Object { $_.Name -match '\.(test\.js|map)$' })
+          if ($extraPty.Count -gt 0) {
+            throw "Unexpected node-pty test/map files packaged: $($extraPty.Count)"
+          }
+
+          New-Item -ItemType Directory -Force -Path 'dist-release' | Out-Null
+          $zipName = "AgentDeck-Windows-$version-portable.zip"
+          $zipPath = Join-Path 'dist-release' $zipName
+          Compress-Archive -Path 'release/Windows/*' -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$zipPath.sha256"
+          "$hash *$zipName" | Set-Content -LiteralPath $shaPath -Encoding ascii -NoNewline
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AgentDeck-Windows-${{ steps.pack.outputs.version }}-portable
+          path: |
+            ${{ steps.pack.outputs.zip_path }}
+            ${{ steps.pack.outputs.sha_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ZIP_PATH: ${{ steps.pack.outputs.zip_path }}
+          SHA_PATH: ${{ steps.pack.outputs.sha_path }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+          VERSION: ${{ steps.pack.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isPre = ($env:TAG -match '-(alpha|beta|rc)')
+          $notes = @(
+            "AgentDeck Windows $env:VERSION portable release.",
+            "",
+            "SHA-256: ``$env:SHA256``",
+            "",
+            "Verify after download:",
+            '```powershell',
+            "Get-FileHash .\AgentDeck-Windows-$env:VERSION-portable.zip -Algorithm SHA256",
+            '```',
+            "",
+            "See ``desktop/CHANGELOG.md`` in the repository for full release notes."
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes | Set-Content -LiteralPath $notesFile -Encoding utf8
+          $args = @('release', 'create', $env:TAG, $env:ZIP_PATH, $env:SHA_PATH, '--title', "AgentDeck $env:TAG", '--notes-file', $notesFile)
+          if ($isPre) { $args += '--prerelease' }
+          gh @args

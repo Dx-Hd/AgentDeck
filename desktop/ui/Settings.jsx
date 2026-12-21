@@ -9,6 +9,8 @@ import CodexRateLimits from './CodexRateLimits.jsx';
 import AntigravityQuotaStatus from './AntigravityQuotaStatus.jsx';
 import CompatibilityCheck from './CompatibilityCheck.jsx';
 import ProjectTeam from './ProjectTeam.jsx';
+import {CLI_INSTALL_GUIDES, CopyCommandButton} from './CliOnboardingCard.jsx';
+import ModelIcon from './studio/ModelIcon.jsx';
 import {formatIpcError} from './errors.mjs';
 
 const newRole={name:'',prompt:'',provider:'codex',model:'',effort:'',access:'read'};
@@ -137,25 +139,55 @@ export function Roles({roles,onSave,onCreate,onSetEnabled,pending,catalogs,proje
 
 export function Tools({quotas,version,userDataDir,executablePath,tools,roles,checks,compatibility={},catalogs,onCheck,onCancelCheck,onRefresh,onBinary,onLogin,onReading,pending,active,api=window.agentDeck}) {
   const providerName=useProviderName();
+  const [connectingClaude,setConnectingClaude]=useState(false);
+  const [claudeConnectError,setClaudeConnectError]=useState('');
+  const hasClaude=tools.some(tool=>tool.id==='claude-code');
+  async function autoConnectClaude() {
+    if(!api?.autoConnectClaudeCode || connectingClaude) return;
+    setConnectingClaude(true);
+    setClaudeConnectError('');
+    try {await api.autoConnectClaudeCode();}
+    catch(err) {setClaudeConnectError(formatIpcError(err,'自动接入 Claude Code 失败。'));}
+    finally {setConnectingClaude(false);}
+  }
   useVisibleCatalogs(catalogs,tools.filter(tool=>tool.available).map(tool=>tool.id));
   return <div className="settings-scroll"><div className="settings-content tools-content">
-    <div className="page-intro"><p className="page-desc">先确认本机 CLI，再实测所选模型能否正常回复。</p><button className="subtle small-button" type="button" disabled={pending} onClick={onRefresh} data-testid="refresh-tools"><Icon name="retry" size={14}/>重新检测 CLI</button></div>
-    <ProviderImport api={api}/>
+    <div className="page-intro"><p className="page-desc">连接本机已登录的官方 CLI 后，即可在自由对话和团队职位中直接使用对应模型。</p><button className="subtle small-button" type="button" disabled={pending} onClick={onRefresh} data-testid="refresh-tools"><Icon name="retry" size={14}/>重新检测 CLI</button></div>
     <div className="tool-list">{providerOptions(tools).map(tool=>{
       const id=tool.id;
+      const guide=CLI_INSTALL_GUIDES[id];
+      const subtitle=guide?`${guide.summary}（${tool.protocol || (id==='codex'?'codex app-server':'agy acp')}）`:(tool.protocol || (id==='codex'?'codex app-server':'agy acp'));
       return <article key={id} className="tool-card" data-testid={'tool-'+id}>
-        <div className="tool-card-head"><span className={'tool-icon '+id}><Icon name={id==='antigravity'?'route':'terminal'} size={21}/></span><div><h2>{providerName(id)}</h2><small>{tool.protocol || (id==='codex'?'codex app-server':'agy acp')}</small></div><div className={'tool-flag '+(tool.available?'available':'missing')}><i/>{tool.available?'CLI 已就绪':tool.path?'需要配置':tools.length?'未找到 CLI':'待检测'}</div></div>
+        <div className="tool-card-head"><span className={'tool-icon '+id}>{id==='claude-code'?<ModelIcon provider="claude-code" size={21}/>:<Icon name={id==='antigravity'?'route':'terminal'} size={21}/>}</span><div><h2>{providerName(id)}</h2><small>{subtitle}</small></div><div className={'tool-flag '+(tool.available?'available':'missing')}><i/>{tool.available?'CLI 已就绪':tool.path?'需要登录或配置':tools.length?'未找到 CLI':'待检测'}</div></div>
         {tool.external && tool.description && <p className="tool-detail">{tool.description}</p>}
         {tool?.detail && <p className="tool-detail">{tool.detail}</p>}
+        {!tool.available && guide && <div className="tool-install-guide" data-testid={'tool-guide-'+id}>
+          <div className="tool-install-copy"><code>{guide.command}</code><span>{guide.hint}</span></div>
+          <CopyCommandButton command={guide.command} label={guide.commandLabel} testId={'tool-copy-cmd-'+id}/>
+        </div>}
         {tool?.path && <div className="tool-path" title={tool.path}>{tool.path}</div>}
-        <div className="tool-actions">{tool.external?<RemoveProvider id={id} api={api}/>:<><button className="subtle small-button" type="button" disabled={pending} onClick={()=>onBinary(id)} data-testid={'binary-'+id}><Icon name="folder" size={14}/>选择 CLI 文件</button><button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button></>}</div>
+        <div className="tool-actions">{tool.external?<>{tool.canLogin && <button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button>}<RemoveProvider id={id} api={api}/></>:<><button className="subtle small-button" type="button" disabled={pending} onClick={()=>onBinary(id)} data-testid={'binary-'+id}><Icon name="folder" size={14}/>选择 CLI 文件</button><button className="subtle small-button" type="button" disabled={pending || !tool?.path} onClick={()=>onLogin(id)} data-testid={'login-'+id}><Icon name="open" size={13}/>打开登录</button></>}</div>
         {id==='codex' && active && <CodexRateLimits key={tool.path || ''} path={tool.path} pending={pending} api={api} onReading={onReading}/>}
         {active && quotas?.[id] && <AccountQuota roles={roles} tool={tool} quota={quotas[id]} pending={pending}/>}
         {id==='antigravity' && active && <AntigravityQuotaStatus api={api} catalogs={catalogs} check={checks?.antigravity} active={active}/>}
         <ConnectionCheck provider={id} tool={tool} roles={roles} check={checks?.[id]} catalogs={catalogs} onCheck={onCheck} onCancel={onCancelCheck} pending={pending}/>
-        <CompatibilityCheck provider={id} tool={tool} roles={roles} result={compatibility[id]} catalogs={catalogs} api={api}/>
+        <details className="tool-compat-fold" data-testid={'compatibility-fold-'+id}>
+          <summary>高级：CLI 协议兼容性自测</summary>
+          <CompatibilityCheck provider={id} tool={tool} roles={roles} result={compatibility[id]} catalogs={catalogs} api={api}/>
+        </details>
       </article>;
-    })}</div>
+    })}{!hasClaude && <article className="tool-card tool-card-placeholder" data-testid="tool-claude-code-placeholder">
+      <div className="tool-card-head"><span className="tool-icon claude-code"><ModelIcon provider="claude-code" size={21}/></span><div><h2>Claude Code</h2><small>{CLI_INSTALL_GUIDES['claude-code'].summary}</small></div><div className="tool-flag missing"><i/>未接入</div></div>
+      <div className="tool-install-guide" data-testid="tool-guide-claude-code">
+        <div className="tool-install-copy"><code>{CLI_INSTALL_GUIDES['claude-code'].command}</code><span>{CLI_INSTALL_GUIDES['claude-code'].hint}</span></div>
+        <CopyCommandButton command={CLI_INSTALL_GUIDES['claude-code'].command} label={CLI_INSTALL_GUIDES['claude-code'].commandLabel} testId="tool-copy-cmd-claude-code"/>
+      </div>
+      <div className="tool-actions">
+        {api?.autoConnectClaudeCode && <button className="subtle small-button" type="button" disabled={pending || connectingClaude} onClick={autoConnectClaude} data-testid="auto-connect-claude-code"><Icon name="retry" size={13}/>{connectingClaude?'正在检测…':'自动检测并接入'}</button>}
+      </div>
+      {claudeConnectError && <p className="inline-error" role="alert" data-testid="auto-connect-claude-error">{claudeConnectError}</p>}
+    </article>}</div>
+    <ProviderImport api={api}/>
     <div className="connection-meta">
       <p className="connection-version">AgentDeck {version || ''} · Windows</p>
       {executablePath && <details className="connection-data-dir" data-testid="workbench-exe-path-details">

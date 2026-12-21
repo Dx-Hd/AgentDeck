@@ -76,3 +76,20 @@ export function accountRemaining(reading,path,now) {
   }
   return Math.min(...values);
 }
+
+export function toolMeterRemaining(tool,reading,roles,now) {
+  const overall=accountRemaining(reading,tool?.path,now);
+  if(overall==null) return null;
+  if(tool?.id!=='antigravity' || !reading.windows.some(w=>w?.group)) return overall;
+  const agyRoles=(roles || []).filter(r=>r && r.enabled!==false && r.provider==='antigravity');
+  const usesThirdParty=agyRoles.some(r=>/claude|gpt-|o[134]\b|sonnet|opus|haiku/i.test(r.model || ''));
+  const usesGemini=!agyRoles.length || agyRoles.some(r=>!r.model || /gemini|neon|carbon|helium|hydrogen|flash|pro/i.test(r.model));
+  const matched=reading.windows.filter(w=>{
+    const group=String(w?.group || '');
+    if(/claude|gpt|third[- ]?party/i.test(group)) return usesThirdParty;
+    if(/gemini/i.test(group)) return usesGemini || !usesThirdParty;
+    return true;
+  });
+  if(!matched.length) return overall;
+  return Math.min(...matched.map(w=>w.remainingPercent));
+}

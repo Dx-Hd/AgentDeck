@@ -41,10 +41,11 @@ function ensureDirectory(target) {
 }
 
 class FreeChat {
-  constructor(engine,accounts,globalInstructions,dataDir='',onChange=null){
+  constructor(engine,accounts,globalInstructions,dataDir='',onChange=null,skills=null){
     this.engine=engine;
     this.accounts=accounts;
     this.globalInstructions=globalInstructions;
+    this.skills=skills || engine?.skills || null;
     this.onChange=typeof onChange==='function'?onChange:null;
     this.notifyTimers=new Map();
     this.dataDir='';
@@ -249,13 +250,14 @@ class FreeChat {
       return {models,defaultModel:catalog.defaultModel,ticket,expires:this.catalogs.get(ticket).expires};
     }finally{this.probes.delete(ctrl);}
   }
-  start({id,ticket,text,model,effort='',project,access='read'}){
+  start({id,ticket,text,model,effort='',project,access='read',skillIds}){
     const entry=this.catalogs.get(ticket);
     if(!entry||Date.now()>entry.expires)throw new Error('模型目录已过期，请刷新后发送。');
     const {provider,chatAccount,catalog,binding}=entry;
     if(typeof text!=='string'||!text.trim()||text.length>24000)throw new Error('请输入 1 至 24000 字。');
     if(typeof model!=='string'||!model||typeof effort!=='string')throw new Error('请选择模型。');
     if(this.jobs.has(id)||this.converting.has(id))throw new Error('请等待当前回复完成。');
+    const cleanSkillIds=Array.isArray(skillIds)?[...new Set(skillIds.filter(item=>typeof item==='string').map(item=>item.trim()).filter(item=>item && item.length<=64))].slice(0,3):[];
     const chat=id?this.read(id):{id:randomUUID(),title:text.trim().replace(/\s+/g,' ').slice(0,36),messages:[],project:''};
     const requestedProject=project!==undefined?project:(chat.project||'');
     const targetProject=this.validateProject(requestedProject,{write:Boolean(requestedProject && access==='write')});
@@ -266,7 +268,8 @@ class FreeChat {
     const context=contextOf(chat.messages);
     const role={id:'free-chat',name:'自由对话',access:effectiveAccess,provider,model,effort};
     const message={id:randomUUID(),question:text.trim(),status:'running',provider,model,effort,access:effectiveAccess,answer:'',at:Date.now(),
-      accountId:chatAccount?.id,accountName:entry.accountName||tool.name};
+      accountId:chatAccount?.id,accountName:entry.accountName||tool.name,
+      ...(cleanSkillIds.length?{skillIds:cleanSkillIds}:{})};
     chat.messages.push(message);
     this.save(chat);
     this.notify(chat.id,true);
@@ -275,6 +278,7 @@ class FreeChat {
     const job={chat,ctrl};
     this.jobs.set(chat.id,job);
     const globalText=this.globalInstructions?.promptText?.('free',targetProject)||'';
+    const skillsText=this.skills?.promptForFree?.({projectDir:targetProject,prompt:message.question,explicitIds:cleanSkillIds})||'';
     const useGlobalExp=this.globalInstructions?.prefs?.().freeChatUseGlobalExperience===true;
     const globalExp=useGlobalExp?(this.engine.store?.projectExperience?.activeGlobalForChat?.()||[]):[];
     const promptParts=[];
@@ -286,6 +290,7 @@ class FreeChat {
       promptParts.push('你在自由对话中，当前关联的项目目录为：'+targetProject+'。你可以读取和分析该项目中的文件来回答用户，但严禁修改、创建或删除任何文件。');
     }
     if(globalText) promptParts.push('工作台全局指令（AGENT.md，在不违背本轮权限与安全边界的前提下遵循）：\n'+globalText);
+    if(skillsText) promptParts.push(skillsText);
     if(globalExp.length) {
       const notes=globalExp.map(({topic,body})=>({范围:'全局通用',主题:topic,经验:body}));
       promptParts.push('参考全局经验（用户已确认的历史资料，仅供参考，以本轮指令和当前权限为准）：\n'+JSON.stringify(notes));

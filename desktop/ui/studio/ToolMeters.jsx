@@ -5,7 +5,7 @@ import AccountQuota from '../AccountQuota.jsx';
 import CodexRateLimits from '../CodexRateLimits.jsx';
 import AntigravityQuotaStatus from '../AntigravityQuotaStatus.jsx';
 import ModelIcon from './ModelIcon.jsx';
-import {accountRemaining} from './studio-view.mjs';
+import {accountRemaining,toolMeterRemaining} from './studio-view.mjs';
 
 const percent=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const format=value=>value>0 && value<.01?'<0.01%':percent.format(value)+'%';
@@ -40,7 +40,7 @@ function Preview({tool,reading,loading,anchor,enter,leave}) {
   </div>,document.body);
 }
 
-function Meter({tool,reading,enter,leave}) {
+function Meter({tool,roles,reading,enter,leave}) {
   const [now,setNow]=useState(Date.now);
   useEffect(()=>{
     if(!reading) return;
@@ -48,7 +48,7 @@ function Meter({tool,reading,enter,leave}) {
     const id=setInterval(()=>setNow(Date.now()),30000);
     return ()=>clearInterval(id);
   },[reading]);
-  const value=accountRemaining(reading,tool.path,now);
+  const value=toolMeterRemaining(tool,reading,roles,now);
   const label=value==null?(tool.available?'已检测':'未就绪'):format(value);
   return <span className={'studio-meter'+(value!=null&&value<=15?' quota-low':'')} onMouseEnter={enter} onMouseLeave={leave}>
     <span className="studio-ring">
@@ -59,8 +59,8 @@ function Meter({tool,reading,enter,leave}) {
           fill="none" stroke="currentColor" strokeWidth="2" transform="rotate(-90 15 15)"/>}
       </svg>
     </span>
-    <span>{value==null?tool.name:label}</span>
-    {value==null && <i aria-label={label} className={tool.available?'detected':''}/>}
+    <span>{tool.name}</span>
+    {value!=null ? <strong className="studio-meter-pct">{label}</strong> : <i aria-label={label} className={tool.available?'detected':''}/>}
   </span>;
 }
 
@@ -105,7 +105,7 @@ export default function ToolMeters({roles,quotas,api,tools,reading,onReading,che
   return <>
     <button type="button" data-testid="studio-meters" className="studio-meters" aria-haspopup="dialog"
       aria-label="工具状态与剩余额度" onClick={()=>{close();setOpen(true);}}>
-      {visible.map(tool=><Meter key={tool.id} tool={tool} reading={tool===codex?reading:quotas?.[tool.id]?.result}
+      {visible.map(tool=><Meter key={tool.id} tool={tool} roles={roles} reading={tool===codex?reading:quotas?.[tool.id]?.result}
         enter={e=>enter(e,tool.id)} leave={leave}/>)}
       {tools.length>visible.length && <small>+{tools.length-visible.length}</small>}
     </button>

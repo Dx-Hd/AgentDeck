@@ -6,6 +6,8 @@ import ModelIcon from './studio/ModelIcon.jsx';
 import FreeModelPicker from './FreeModelPicker.jsx';
 import PluginDialog from './PluginDialog.jsx';
 import DiffPatch from './DiffPatch.jsx';
+import CliOnboardingCard from './CliOnboardingCard.jsx';
+import SkillPicker,{SkillChips} from './SkillPicker.jsx';
 import './free-chat.css';
 
 const errorText=e=>String(e.message||e).replace(/^.*?Error: /,'');
@@ -61,6 +63,11 @@ export default function FreeChat({
   sendShortcut='enter',
   quotas,
   codexReading,
+  noToolsReady=false,
+  onOpenTools,
+  onRefreshTools,
+  toolsPending=false,
+  onManageSkills,
 }){
   const choices=names.map(key=>tools.find(t=>t.id===key&&t.available&&(!t.access||t.access.includes('read')))).filter(Boolean);
   const [chat,setChat]=useState(null);
@@ -76,6 +83,8 @@ export default function FreeChat({
   const [projectMenuPos,setProjectMenuPos]=useState(null);
   const [convertTarget,setConvertTarget]=useState('');
   const [diffView,setDiffView]=useState(null);
+  const [skillIds,setSkillIds]=useState([]);
+  const [loadedSkills,setLoadedSkills]=useState([]);
   const scroll=useRef(null),follow=useRef(true);
   const locked=useRef(false);
   const previewReq=useRef(0);
@@ -185,7 +194,7 @@ export default function FreeChat({
     let live=true;
     follow.current=true;
     previewReq.current++;
-    setError('');setChat(null);setDiffView(null);
+    setError('');setChat(null);setDiffView(null);setSkillIds([]);
     if(id)api.chatRead(id).then(data=>{
       if(!live)return;
       setChat(data);
@@ -306,8 +315,9 @@ export default function FreeChat({
       const next=await api.chatStart({
         id,text:value,ticket,model:entry.id,effort:choice.effort||'',
         project:activeProject||'',access:effectiveAccess,
+        ...(skillIds.length?{skillIds}:{}),
       });
-      if(clearInput) setText('');
+      if(clearInput) { setText(''); setSkillIds([]); }
       follow.current=true;setChat(next);
       onHistoryChange?.();
       if(!id)onSelect(next.id);
@@ -374,6 +384,11 @@ export default function FreeChat({
       {!current?<div className="welcome free-welcome">
         <h2>{loading?'正在打开对话…':'想聊点什么？'}</h2>
         {!loading&&<span className="free-welcome-sub">{activeProject?('关联项目：'+projectName(activeProject)):'直接与模型对话，也可在下方选择项目文件夹。'}</span>}
+        {!loading && !activeProject && project && <button type="button" className="subtle small-button free-link-project"
+          data-testid="free-link-active-project" disabled={blocked} onClick={()=>changeProject(project)}>
+          <Icon name="folder" size={13}/><span>关联当前项目：{projectName(project)}</span>
+        </button>}
+        {!loading && noToolsReady && <CliOnboardingCard onOpenTools={onOpenTools} onRefreshTools={onRefreshTools} pending={toolsPending}/>}
       </div>:<div className="transcript-inner">
         {current.messages.map((m,i)=><article className="free-turn" key={m.id || m.at || i}>
           <div className="free-question">{m.question}</div>
@@ -439,6 +454,8 @@ export default function FreeChat({
         </button>
       </div>}
       <div className="composer">
+        {skillIds.length>0 && <SkillChips skills={loadedSkills} selectedIds={skillIds} testId="free-skills-chips"
+          onRemove={rem=>setSkillIds(prev=>prev.filter(item=>item!==rem))}/>}
         <textarea data-testid="free-input" aria-label="自由对话消息" placeholder={activeProject?'提问或讨论此项目…':'输入消息…'} value={text} maxLength={24000} disabled={busy||loading}
           onChange={e=>setText(e.target.value)} onKeyDown={e=>{
             if(e.nativeEvent.isComposing||e.keyCode===229) return;
@@ -493,6 +510,9 @@ export default function FreeChat({
           <Icon name={effectiveAccess==='write'?'edit':'file'} size={13}/>
           <span>{effectiveAccess==='write'?'可修改文件':'只读'}</span>
         </button>}
+        {api?.skillsList && <SkillPicker api={api} project={activeProject||''} selectedIds={skillIds}
+          onChange={setSkillIds} onSkillsLoaded={setLoadedSkills} disabled={blocked}
+          testId="free-skills" onManageSkills={onManageSkills}/>}
         <div className="composer-hint">
           <span>{ctrlSend?'Ctrl+Enter 发送':'Enter 发送'}</span><i/>{ctrlSend?'Enter 换行':'Shift + Enter 换行'}
         </div>

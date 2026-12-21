@@ -164,7 +164,8 @@ async function verify() {
       const select=document.querySelector('[data-testid="round-provider"]');
       return {fits:r.top>=0 && r.bottom<=innerHeight && r.right<=innerWidth,providers:[...select.options].map(item=>item.value)};});
     assert.ok(picker.fits);
-    assert.deepEqual(picker.providers.sort(),['antigravity','codex']);
+    assert.ok(picker.providers.includes('antigravity') && picker.providers.includes('codex'));
+    assert.ok(picker.providers.every(id=>['antigravity','claude-code','codex'].includes(id)));
     await key('Escape');
     await waitFor('关闭模型选择',async()=>!(await visible('round-model-panel')));
     await click('thread-bookstore');

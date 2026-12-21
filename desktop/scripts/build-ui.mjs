@@ -11,8 +11,15 @@ export async function buildUI(output = path.join(desktop, 'compiled'), options =
   const dev = Boolean(options.dev ?? (process.env.DEV === '1'));
   const watch = Boolean(options.watch);
   await Promise.all(['src.jsx', 'index.html', 'style.css'].map((name) => access(path.join(source, name))));
-  await rm(output, { recursive: true, force: true });
   await mkdir(output, { recursive: true });
+  for (const entry of await readdir(output, { withFileTypes: true })) {
+    if (
+      ['ui.js', 'ui.js.map', 'ui.css', 'ui.css.map', 'index.html', 'assets', 'studio'].includes(entry.name) ||
+      /\.css$/i.test(entry.name)
+    ) {
+      await rm(path.join(output, entry.name), { recursive: true, force: true });
+    }
+  }
   const buildOptions = {
     absWorkingDir: source,
     entryPoints: ['src.jsx'],

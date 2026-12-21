@@ -1,5 +1,12 @@
 # AgentDeck Windows 版本记录
 
+## Unreleased (Public Beta)
+
+- **新用户 5 分钟破冰与门面打磨（M1）**：未检测到 CLI 时在团队与自由对话首页展示 3 工具安装/登录引导卡并拦截空发送；全新单 CLI 环境自动绑定默认四职位到可用工具；侧栏默认展开并记住状态；宽屏恢复顶栏按钮文字；修复 Antigravity 未使用模型池导致顶栏误显 `0%` 的问题；重写面向公开用户的根 `README.md` 与随包快速开始。
+- **内置 Claude Code 一等公民支持（M2）**：自动发现原生 `claude.exe`、`@anthropic-ai/claude-code/cli.js` 及安全静态解析的 `claude.cmd` 入口；支持「一键连接」、内置 `auth login`、专属品牌图标与完整工具卡片。
+- **统一工作台 Skill 系统（M3）**：兼容标准 `SKILL.md`（YAML frontmatter + Markdown），支持项目、工作台及外部 CLI（`~/.agents/skills`、`~/.codex/skills`、`~/.gemini/config/skills` 等）多源只读发现、优先级覆盖、安全边界防线、按职位绑定及团队/自由对话双端选择器和 `/skill` 两级防膨胀注入。
+- **界面分层减法与发布流水线（M4）**：在「设置 → 常规 → 高级 / 实验室功能」新增「多设备与跨机交接」「跨夜持续目标与防休眠」开关，全新空白配置默认收纳（老用户升级自动保留原状态）；新增带 SHA-256 校验文件的 GitHub Actions Windows 便携版 Release 工作流。
+
 ## 2.5.237
 
 - 新增 Antigravity 多账号管理与顶部工具额度浮窗，模型选择器内直显工具与账号剩余额度。

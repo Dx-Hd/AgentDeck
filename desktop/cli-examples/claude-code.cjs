@@ -52,9 +52,18 @@ function diagnostic(value) {
     .replace(/[\u0000-\u0008\u000b-\u001f]/g, ' ').trim().slice(0, 1200);
 }
 
+function launchSpec(target, args) {
+  if (/\.[cm]?js$/i.test(target)) {
+    const env = process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env;
+    return { executable: process.execPath, args: [target, ...args], env };
+  }
+  return { executable: target, args, env: process.env };
+}
+
 function stream(binary, args, input, onEvent, closeAfterInput = true) {
+  const spec = launchSpec(binary, args);
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});
+    const child = spawn(spec.executable, spec.args, { env: spec.env, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const lines = createInterface({input: child.stdout, crlfDelay: Infinity});
     let stderr = '', failure;
     function fail(error) {
@@ -89,7 +98,8 @@ async function describe(binary) {
   const flags = baseArgs();
   let status;
   try {
-    const {stdout} = await execute(binary, [...flags, 'auth', 'status'], {windowsHide: true, timeout: 4000});
+    const spec = launchSpec(binary, [...flags, 'auth', 'status']);
+    const {stdout} = await execute(spec.executable, spec.args, {env: spec.env, windowsHide: true, timeout: 4000});
     status = JSON.parse(stdout);
   } catch {
     throw new Error('Claude Code 登录检测失败，请在终端运行 claude auth status 检查账号或网关配置。');
@@ -180,14 +190,64 @@ async function run(binary, p) {
     sessionId: result.session_id || '', files: [...files]};
 }
 
-function binaryPath(file) {
-  if (typeof file === 'string' && path.isAbsolute(file)) {
-    try {
-      const binary = fs.realpathSync(file);
-      if (fs.statSync(binary).isFile()) return binary;
-    } catch { /* Report the selected path using the same message as a missing executable. */ }
+const INVALID_TARGET_MSG = '请选择官方 Claude Code 的 claude.exe（或 npm 安装的 claude.cmd / cli.js）。';
+const CLAUDE_NPM_RELATIVES = [
+  ['node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'],
+  ['node_modules', '@anthropic-ai', 'claude-code', 'cli.js'],
+];
+
+function isWithinDir(parent, child) {
+  const rel = path.relative(parent, child);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+function isOfficialClaudeJs(realPath) {
+  const normalized = realPath.replaceAll('\\', '/').toLowerCase();
+  return path.basename(normalized) === 'cli.js' && normalized.includes('/@anthropic-ai/claude-code/');
+}
+
+function parseClaudeCmdTarget(shimPath, shimDir) {
+  const stat = fs.statSync(shimPath);
+  if (!stat.isFile() || stat.size > 8192) throw new Error(INVALID_TARGET_MSG);
+  const text = fs.readFileSync(shimPath, 'utf8');
+  const dp0Matches = [...text.matchAll(/%dp0%[\\/]([^"'\r\n]+?\.(?:exe|js))/gi)];
+  const candidates = [];
+  for (const match of dp0Matches) {
+    const rawRel = match[1].trim().replaceAll('/', path.sep).replace(/^\\+/, '');
+    if (rawRel) candidates.push(path.resolve(shimDir, rawRel));
   }
-  throw new Error('找不到 Claude Code 程序，请选择已安装的 claude.exe。');
+  for (const parts of CLAUDE_NPM_RELATIVES) candidates.push(path.join(shimDir, ...parts));
+  for (const candidate of candidates) {
+    try {
+      const targetReal = fs.realpathSync(candidate);
+      if (!isWithinDir(shimDir, targetReal) || !fs.statSync(targetReal).isFile()) continue;
+      const base = path.basename(targetReal).toLowerCase();
+      if (base === 'claude.exe' || isOfficialClaudeJs(targetReal)) return targetReal;
+    } catch {}
+  }
+  throw new Error(INVALID_TARGET_MSG);
+}
+
+function resolveClaudeTarget(file) {
+  if (typeof file !== 'string' || !path.isAbsolute(file)) {
+    throw new Error('找不到 Claude Code 程序，请选择已安装的 claude.exe。');
+  }
+  let real;
+  try {
+    real = fs.realpathSync(file);
+    if (!fs.statSync(real).isFile()) throw new Error('missing');
+  } catch {
+    throw new Error('找不到 Claude Code 程序，请选择已安装的 claude.exe。');
+  }
+  const base = path.basename(real).toLowerCase();
+  if (base === 'claude.exe') return real;
+  if (isOfficialClaudeJs(real)) return real;
+  if (base === 'claude.cmd') return parseClaudeCmdTarget(real, path.dirname(real));
+  throw new Error(INVALID_TARGET_MSG);
+}
+
+function binaryPath(file) {
+  return resolveClaudeTarget(file);
 }
 
 function manifest(file) {
@@ -215,4 +275,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = {manifest};
+module.exports = {manifest, resolveClaudeTarget};

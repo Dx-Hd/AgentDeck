@@ -124,6 +124,8 @@ class Engine {
     this.deliveryRecordJobs=new Map();
     this.stepControls=new Map();
     this.observeVisual=observeVisual;
+    this.autoAdaptInitialRoles=false;
+    this.autoDiscoverBundled=false;
     this.connections=new ConnectionChecks(adapters,{initial:store.settings.get('connectionChecks'),overrides:()=>this.overrides,
       persist:checks=>store.set('connectionChecks',checks),change:()=>this.onChange()});
   }
@@ -133,13 +135,45 @@ class Engine {
     return Boolean(this.pending.length || this.active.size || this.contextJobs.size || this.criteriaSuggestions.size ||
       this.commits.size || this.deliveryJobs.size || this.deliveryRecordJobs.size);
   }
+  adaptInitialRoles() {
+    if(this.store.settings.has('roles') || this.store.settings.has('initialRolesAdaptedV1')) return false;
+    if(this.store.threads?.size>0) return false;
+    const available=this.tools.filter(tool=>tool && tool.available);
+    if(!available.length) return false;
+    const availableIds=new Set(available.map(tool=>tool.id));
+    if(this.store.roles.every(role=>availableIds.has(role.provider))) {
+      this.store.set('initialRolesAdaptedV1',true);
+      return false;
+    }
+    const writable=available.find(tool=>!tool.access || tool.access.includes('write'));
+    const readable=writable || available[0];
+    let changed=false;
+    const nextRoles=this.store.roles.map(role=>{
+      if(availableIds.has(role.provider)) return role;
+      const fallback=role.access==='write'?writable:readable;
+      if(!fallback) return role;
+      changed=true;
+      return {...role,provider:fallback.id,model:'',effort:''};
+    });
+    if(changed) {
+      this.store.set('roles',nextRoles);
+      this.store.roles=nextRoles;
+    }
+    this.store.set('initialRolesAdaptedV1',true);
+    return changed;
+  }
   async refreshTools() {
     const revision=++this.toolRefresh;
     this.catalogs.clear();
+    if(this.autoDiscoverBundled && typeof this.adapters.autoDiscoverBundled==='function') {
+      try {await this.adapters.autoDiscoverBundled();} catch {}
+    }
     const tools=await this.adapters.probeTools(this.overrides);
     if(revision===this.toolRefresh) {
       if(this.codexRateRead && this.codexRateRead.binary!==tools.find(tool=>tool.id==='codex')?.path) this.cancelCodexRateLimits();
-      this.tools=tools; this.onChange();
+      this.tools=tools;
+      if(this.autoAdaptInitialRoles) this.adaptInitialRoles();
+      this.onChange();
     }
     return this.tools;
   }
@@ -581,9 +615,10 @@ class Engine {
       return [...new Set(valid.map(item=>item.trim()))].slice(0,20);
     } finally {this.criteriaSuggestions.delete(root);this.deliveryJobs.delete(job);}
   }
-  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview}={},source=null,chat=null) {
+  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview,skillIds}={},source=null,chat=null) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
     text=text.trim();
+    const cleanSkillIds=Array.isArray(skillIds)?[...new Set(skillIds.filter(id=>typeof id==='string').map(id=>id.trim()).filter(id=>id && id.length<=64))].slice(0,3):[];
     const thread=await this.prepareThread(threadId,text,chat?.project,chat?.project);
     if(chat){
       if(this.project!==chat.project||threadId)throw new Error('目标项目已变化，请重新选择。');
@@ -606,7 +641,7 @@ class Engine {
       if(!check.ok) throw new Error(check.error);
     }
     const ordered=!isQuick && developThenReview===true && named.includes('developer') && named.some(id=>P.isReviewRole(roles.find(role=>role.id===id)));
-    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context);
+    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context,cleanSkillIds);
   }
   async askAside({threadId,runId,text,afterStop=false}={}) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的独立提问。');
@@ -725,7 +760,7 @@ class Engine {
     thread.title=workflow.name.slice(0,100);
     return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,{...workflow,goal:config});
   }
-  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext) {
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext,skillIds=[]) {
     this.store.assertProjectAvailable(thread.project);
     goals.assertCanAppend(thread);
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
@@ -744,6 +779,7 @@ class Engine {
       ...(permission.restrictedRoleIds.length?{restrictedRoleIds:permission.restrictedRoleIds}:{}),
       createdAt:now(),state:'queued',error:'',steps:[]};
     if(chatContext)run.chatContext=chatContext;
+    if(Array.isArray(skillIds) && skillIds.length) run.skillIds=skillIds.slice(0,3);
     if(quickDevelopReview) {
       if(edit || workflow || parallel || namedRequest || permission.reviewOnly ||
           permission.restrictedRoleIds.includes('developer') || P.noDelegation(text) ||
@@ -2375,10 +2411,18 @@ class Engine {
         run.source?.kind==='device' && await dispatchGuard(this,thread,run,step,signal);
       const directBinding=deviceBinding || (!assertModel && goalCall?.current);
       const direct=directBinding?await routing.prepareDirectCall(this,thread,run,step,effectiveRole,signal,directBinding,goalCall):null;
+      const targetProject=context?.project || project;
+      const globalText=this.globalInstructions?.promptText?.('team',targetProject) || '';
+      const skillsText=this.skills?.promptForTeam?.({
+        projectDir:targetProject,
+        roleId:step.kind==='plan'?'manager':step.roleId,
+        prompt:run.prompt,
+        explicitIds:run.skillIds,
+      }) || '';
       const options={
         role:effectiveRole,project,
-        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements,experience.entries,experience.historyText,this.globalInstructions?.promptText?.('team',context?.project || project) || ''):
-          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText,this.globalInstructions?.promptText?.('team',context?.project || project) || '')+
+        prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements,experience.entries,experience.historyText,globalText,skillsText):
+          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText,globalText,skillsText)+
           (preReviewReceipt?.reReview?'\n本次为原任务的只读复审。项目测试由工作台执行，请核对绑定回执与当前源码。':'')+
           (original?'\n\n这是原审查的唯一一次自动继续。上一请求正常结束且无正文，工作台观察到工具权限拒绝。请结合上面同一份工作台审查前测试回执，只使用读取和搜索完成审查。不要运行命令、再次测试或写入文件。证据不足时报告 unverified。':'')+
           (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):'')+

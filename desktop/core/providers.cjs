@@ -14,6 +14,7 @@ const { runAntigravity, listAntigravityModels, compactAntigravity, readAntigravi
 const { abortError, printable } = require('./rpc.cjs');
 const { fileIdentity } = require('./file-identity.cjs');
 const bridge = require('./cli-bridge.cjs');
+const { resolveClaudeTarget } = require('../cli-examples/claude-code.cjs');
 
 const exec = promisify(execFile);
 const labels = { codex: 'Codex', antigravity: 'Antigravity' };
@@ -428,19 +429,96 @@ const readContext=options=>sessionOperation(options,readCodexContext,readAntigra
 const builtins=Object.keys(labels);
 const builtin=id=>Object.hasOwn(labels,id);
 const storageKey='cliAdaptersV1';
+const claudeDismissedKey = 'claudeCodeAutoDismissedV1';
+const claudeNpmPkgParts = ['node_modules', '@anthropic-ai', 'claude-code'];
+
+function claudeCandidatePaths(env = process.env, home = os.homedir()) {
+  const pathDirs = (env.PATH || '')
+    .split(path.delimiter)
+    .map(dir => dir.replace(/^"(.*)"$/, '$1'))
+    .filter(dir => path.isAbsolute(dir));
+  const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const directExe = [
+    ...pathDirs.map(dir => path.join(dir, 'claude.exe')),
+    path.join(home, '.local', 'bin', 'claude.exe'),
+    path.join(local, 'Programs', 'claude-code', 'claude.exe'),
+    path.join(local, 'AnthropicClaude', 'claude.exe'),
+  ];
+  const npmDirs = [...new Set([
+    path.join(appData, 'npm'),
+    path.join(local, 'npm'),
+    ...pathDirs,
+  ])];
+  const npmExe = npmDirs.map(dir => path.join(dir, ...claudeNpmPkgParts, 'bin', 'claude.exe'));
+  const npmShims = npmDirs.map(dir => path.join(dir, 'claude.cmd'));
+  const npmJs = npmDirs.map(dir => path.join(dir, ...claudeNpmPkgParts, 'cli.js'));
+  return { exeFirst: [...directExe, ...npmExe], shims: npmShims, jsLast: npmJs };
+}
+
+function findClaudeCodeBinary(env = process.env, home = os.homedir()) {
+  const { exeFirst, shims, jsLast } = claudeCandidatePaths(env, home);
+  const tryResolve = candidate => {
+    try { return resolveClaudeTarget(candidate); } catch { return null; }
+  };
+  for (const candidate of exeFirst) {
+    const resolved = tryResolve(candidate);
+    if (resolved) return resolved;
+  }
+  const fallbackJs = [];
+  for (const shim of shims) {
+    const resolved = tryResolve(shim);
+    if (!resolved) continue;
+    if (path.extname(resolved).toLowerCase() === '.exe') return resolved;
+    fallbackJs.push(resolved);
+  }
+  for (const candidate of [...fallbackJs, ...jsLast]) {
+    const resolved = tryResolve(candidate);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+async function findClaudeCodeBinaryAsync(env = process.env, home = os.homedir()) {
+  const { exeFirst, shims, jsLast } = claudeCandidatePaths(env, home);
+  const tryResolve = async candidate => {
+    try {
+      await fs.promises.access(candidate, fs.constants.F_OK);
+      return resolveClaudeTarget(candidate);
+    } catch { return null; }
+  };
+  for (const candidate of exeFirst) {
+    const resolved = await tryResolve(candidate);
+    if (resolved) return resolved;
+  }
+  const fallbackJs = [];
+  for (const shim of shims) {
+    const resolved = await tryResolve(shim);
+    if (!resolved) continue;
+    if (path.extname(resolved).toLowerCase() === '.exe') return resolved;
+    fallbackJs.push(resolved);
+  }
+  for (const candidate of [...fallbackJs, ...jsLast]) {
+    const resolved = await tryResolve(candidate);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
 const bundledProviders=new Map([
-  ['claude-code',{script:require.resolve('../cli-examples/claude-code.cjs'),title:'选择 Claude Code 的 claude.exe',filter:{name:'Claude Code 程序',extensions:['exe']}}],
+  ['claude-code',{script:require.resolve('../cli-examples/claude-code.cjs'),title:'选择 Claude Code 的 claude.exe 或 npm 入口',filter:{name:'Claude Code 程序',extensions:['exe']}}],
   ['muse-web',{script:require.resolve('../cli-examples/muse-web/adapter.cjs'),title:'选择 Muse 网页应用快捷方式',filter:{name:'Windows 快捷方式',extensions:['lnk']}}],
 ]);
 
 function bundledProviderSelection(id) {
   const provider=bundledProviders.get(id);
   if(!provider) throw new Error('请选择可从工作台接入的适配器。');
-  const options={title:provider.title,properties:['openFile'],filters:[provider.filter]};
+  const filters=id==='claude-code'
+    ? [provider.filter,{name:'Claude Code npm 入口',extensions:['cmd','js']}]
+    : [provider.filter];
+  const options={title:provider.title,properties:['openFile'],filters};
   if(id==='claude-code') {
-    const dirs=(process.env.PATH || '').split(path.delimiter).map(dir=>dir.replace(/^"(.*)"$/,'$1')).filter(dir=>path.isAbsolute(dir));
-    dirs.push(path.join(os.homedir(),'.local','bin'));
-    options.defaultPath=dirs.map(dir=>path.join(dir,'claude.exe')).find(usable);
+    options.defaultPath=findClaudeCodeBinary() || undefined;
   }
   return options;
 }
@@ -449,7 +527,10 @@ function bundledProviderManifest(id,file) {
   const provider=bundledProviders.get(id);
   if(!provider) throw new Error('请选择可从工作台接入的适配器。');
   const definition=require(provider.script).manifest(file);
-  if(id==='claude-code' && path.basename(definition.args[1]).toLowerCase()!=='claude.exe') throw new Error('请选择官方 Claude Code 的 claude.exe。');
+  if(id==='claude-code') {
+    const target=resolveClaudeTarget(definition.args[1]);
+    definition.args[1]=target;
+  }
   return definition;
 }
 
@@ -483,7 +564,8 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
   }
   async function installed(saved) {
     const def=currentAdapter(saved);
-    const tool={id:def.id,name:def.name,path:def.bundled?def.args[1]:def.executable,access:def.access,external:true,canLogin:false,
+    const isBundledClaude=def.id==='claude-code' && Boolean(def.bundled);
+    const tool={id:def.id,name:def.name,path:def.bundled?def.args[1]:def.executable,access:def.access,external:true,canLogin:isBundledClaude,
       protocol:def.protocol,revision:revisionOf(def),configKey:revisionOf(def),description:def.description};
     try {
       const data=await bridge.describe(def);
@@ -495,6 +577,11 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
     return builtin(options.role?.provider)?routed(options,runStep):bridge.run(need(options.role?.provider),options);
   }
   dispatchStep.reportsSubmission=true;
+  function defaultFindBinary(id,override) {
+    if(builtin(id)) return findBinary(id,override);
+    const def=external(id);
+    try {return def ? bridge.executablePath(def.executable) : null;} catch {return null;}
+  }
   return {
     isBuiltin:builtin,
     meteredGoals:true,
@@ -517,21 +604,38 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
         const registration={...def,revision:randomUUID(),...(costControl?{costControl}:{})};
         if(bundled) registration.bundled=true;
         store.set(storageKey,[...next,registration]);
+        if(def.id==='claude-code' && store.settings.has(claudeDismissedKey)) {
+          store.set(claudeDismissedKey,false);
+        }
         return def.id;
       } finally {installing.delete(def.id);}
+    },
+    async autoDiscoverBundled({force=false,env,home}={}) {
+      if(!force && store.settings.get(claudeDismissedKey)) return {status:'dismissed'};
+      const existing=definitions().find(def=>def.id==='claude-code');
+      if(existing) {
+        const currentTarget=existing.bundled ? existing.args?.[1] : existing.executable;
+        if(usable(currentTarget)) return {status:'existing',path:currentTarget};
+        if(!existing.autoDetected && !force) return {status:'manual'};
+      }
+      const detected=await findClaudeCodeBinaryAsync(env,home);
+      if(!detected) return {status:'not-found'};
+      const manifest=bundledProviderManifest('claude-code',detected);
+      const next=definitions().filter(item=>item.id!=='claude-code');
+      const registration={...manifest,bundled:true,autoDetected:true,revision:randomUUID()};
+      store.set(storageKey,[...next,registration]);
+      if(force && store.settings.has(claudeDismissedKey)) store.set(claudeDismissedKey,false);
+      return {status:'registered',path:detected};
     },
     removeProvider(id) {
       need(id);
       if(installing.has(id)) throw new Error('该适配器正在校验，请稍候。');
       assertUnused(id,true,[]);
       store.set(storageKey,definitions().filter(item=>item.id!==id));
+      if(id==='claude-code') store.set(claudeDismissedKey,true);
       return id;
     },
-    findBinary(id,override) {
-      if(builtin(id)) return findBinary(id,override);
-      const def=external(id);
-      try {return def ? bridge.executablePath(def.executable) : null;} catch {return null;}
-    },
+    findBinary:defaultFindBinary,
     cliIdentity(id,override) {
       if(builtin(id)) {
         const binary=typeof this?.findBinary==='function'?this.findBinary(id,override):findBinary(id,override);
@@ -549,12 +653,33 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
         .map(fileIdentity);
       return {binary,identity:{path:program.path,signature:program.signature,files}};
     },
-    resolveModelBinary(id,override) {
+    async resolveModelBinary(id,override) {
+      if(this && this.findBinary!==defaultFindBinary && typeof this.findBinary==='function') {
+        const binary=this.findBinary(id,override);
+        if(!binary) return null;
+        return (await resolveBinaryAsync(id,binary)) || {path:binary};
+      }
       return resolveBinaryAsync(id,override);
     },
-    findBinaryAsync,
+    async findBinaryAsync(id,override) {
+      if(this && this.findBinary!==defaultFindBinary && typeof this.findBinary==='function') {
+        return this.findBinary(id,override);
+      }
+      return builtin(id)?findBinaryAsync(id,override):defaultFindBinary(id,override);
+    },
     readCodexRateLimits,
     loginCommand(id,override) {
+      if(id==='claude-code') {
+        const existing=external('claude-code');
+        const target=(existing?.bundled ? existing.args?.[1] : null) || findClaudeCodeBinary();
+        if(!target) throw new Error('未找到 Claude Code 程序，请先安装或在「工具连接」手动接入。');
+        const resolved=resolveClaudeTarget(target);
+        if(/\.[cm]?js$/i.test(resolved)) {
+          const env=process.versions.electron?{...process.env,ELECTRON_RUN_AS_NODE:'1'}:undefined;
+          return {binary:process.execPath,args:[resolved,'auth','login'],...(env?{env}:{})};
+        }
+        return {binary:resolved,args:['auth','login']};
+      }
       if(!builtin(id)) throw new Error('请在该 CLI 自己的登录界面完成授权。');
       const binary=findBinary(id,override);
       if(!binary) throw new Error('请先选择该 CLI 的官方可执行文件。');
@@ -599,5 +724,5 @@ async function exportProviderExample(destination,templateDir) {
   }
 }
 
-module.exports = {findBinary,findBinaryAsync,probeTools,runStep,listModels,compactContext,readContext,createProviders,exportProviderExample,
+module.exports = {findBinary,findBinaryAsync,findClaudeCodeBinary,findClaudeCodeBinaryAsync,probeTools,runStep,listModels,compactContext,readContext,createProviders,exportProviderExample,
   bundledProviderSelection,bundledProviderManifest};
