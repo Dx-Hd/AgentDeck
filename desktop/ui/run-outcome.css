@@ -1,0 +1,37 @@
+.run-outcome-line {
+  display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;
+  min-width:0;margin:6px 0;font-size:12px;line-height:1.5;
+}
+.run-priority > .run-outcome-line { margin-left:34px; }
+.outcome-item {
+  display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;
+  max-width:100%;font-size:12px;line-height:1.55;font-weight:500;
+  color:var(--text-secondary);padding:2px 0;text-align:left;
+}
+button.outcome-item { border:0;background:transparent;cursor:pointer; }
+button.outcome-item:hover { text-decoration:underline;text-underline-offset:3px; }
+.outcome-item[data-state="passed"] { color:var(--success); }
+.outcome-item:is([data-state="failed"],[data-state="interrupted"]) { color:var(--danger); }
+.outcome-item:is([data-state="stale"],[data-state="unknown"]) { color:var(--warning); }
+.run-outcome-line .recovery-cause,.run-result-heading .outcome-gap { color:var(--warning); }
+.result-utilities {display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;margin-left:auto;}
+.copy-delivery-feedback:empty {display:none;}
+.studio .run-result-heading {padding-block:7px;border-block:1px solid var(--border-subtle);row-gap:6px;}
+.studio .run-result-heading > h3 {color:var(--text);font-size:13px;}
+.run-outcome-line .recovery-previous { color:var(--text-secondary); }
+.task-board-preview-section .run-outcome-line { margin-block:8px; }
+.studio .project-group[data-current="true"] .project-group-heading .project-group-name > .icon:first-child { color:var(--signal); }
+.studio .project-group[data-current="true"] .project-group-heading .project-group-name > .project-group-label strong { color:var(--text); }
+.studio .project-context-flag {color:var(--signal);font-size:11px;flex:none;font-weight:500}
+.studio .studio-filters {flex-wrap:wrap;}
+.studio .studio-filters button {position:relative;}
+@media (max-width:1200px) {
+  .app-layout.studio .studio-filters {gap:1px;margin-inline:0;justify-content:space-between}
+  .app-layout.studio .studio-filters button {padding-inline:5px;}
+}
+.studio .studio-filters .attention-dot {display:inline-block;width:6px;height:6px;background:var(--warning);border-radius:50%;margin-left:4px;vertical-align:middle;}
+.studio .history-run-meta > span:first-child {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+@container workspace (max-width:610px) {
+  .run-priority > .run-outcome-line {margin-left:0}
+  .result-utilities {margin-left:0}
+}

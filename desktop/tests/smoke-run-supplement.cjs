@@ -69,10 +69,19 @@ function controls(dom) {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field),'value').set.call(field,value);
     field.dispatchEvent(new Event('input',{bubbles:true}));
   },id,value);
-  const pressEnter=(id,isComposing=false)=>dom((id,isComposing)=>{
-    document.querySelector(`[data-testid="${id}"]`).dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing}));
-  },id,isComposing);
-  return {read,click,type,pressEnter};
+  const pressEnter=(id,isComposing=false,ctrlKey=false)=>dom((id,isComposing,ctrlKey)=>{
+    document.querySelector(`[data-testid="${id}"]`).dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing,ctrlKey}));
+  },id,isComposing,ctrlKey);
+  const choose=async key=>{
+    await wait('补充对象可选',async()=>await read('supplement-recipient','disabled')===false);
+    await dom(value=>{
+      const field=document.querySelector('[data-testid="supplement-recipient"]');
+      field.value=value;
+      field.dispatchEvent(new Event('change',{bubbles:true}));
+    },key);
+    await wait('已选择补充对象',async()=>await read('supplement-recipient','value')===key);
+  };
+  return {read,click,type,pressEnter,choose};
 }
 
 async function main() {
@@ -100,7 +109,7 @@ async function main() {
 
     const env={...process.env,AGENTDECK_SAMPLE_ROOT:path.join(root,'samples')};
     const recorded=await nativeRestart({bundle,profile,project,wait,env,check:async dom=>{
-      const {read,click,type,pressEnter}=controls(dom);
+      const {read,click,type,pressEnter,choose}=controls(dom);
       await type('prompt','@开发工程师 完成交付，再请 @审查员 核对。');
       await click('send');
       await wait('实际 CLI 收到原任务',()=>calls().some(call=>call.kind==='plan'));
@@ -109,6 +118,8 @@ async function main() {
       const noteAt=async (runIndex,noteIndex)=>wait('补充要求入库',async()=> (await runAt(runIndex))?.supplements?.[noteIndex]);
       const status=note=>read('supplement-status-'+note.id);
       await wait('补充和停止按钮同时出现',async()=> (await read('send-supplement')) && (await read('stop','disabled'))===false);
+      assert.equal(await read('supplement-recipient','value'),'steps');
+      assert.match(await read('send-supplement','textContent'),/Enter/);
       await type('prompt',first);
       await click('send-supplement');
       const added=await noteAt(0,0);
@@ -153,16 +164,26 @@ async function main() {
       await type('prompt','@审查员 请等待排队原任务。');
       await click('send');
       await wait('真实 CLI 正在执行当前轮',()=>calls().some(call=>call.kind==='queued-base'));
+      await dom(()=>window.agentDeck.setSendShortcut('ctrl+enter'));
+      await wait('主按钮显示当前发送键',async()=> (await read('send-supplement','textContent'))?.includes('Ctrl+Enter'));
       await type('prompt','待编辑的排队原文');
-      await click('queue-supplement');
+      await choose('next');
+      await pressEnter('prompt');
+      assert.equal(await read('prompt','value'),'待编辑的排队原文');
+      await pressEnter('prompt',false,true);
       const queued=await noteAt(2,0);
+      assert.equal(queued.mode,'next');
+      await wait('恢复默认接收对象',async()=>await read('supplement-recipient','value')==='steps');
+      await dom(()=>window.agentDeck.setSendShortcut('enter'));
       await click('supplement-'+queued.id,'.supplement-actions button:first-child');
       await type('edit-supplement-'+queued.id,'@审查员 将排队的新要求直接完成。');
       await click('supplement-'+queued.id,'button[type=submit]');
       await wait('修改后的要求已保存',async()=> (await noteAt(2,0)).text.includes('新要求'));
       await type('prompt','撤回后的内容不得发送');
-      await click('queue-supplement');
+      await choose('next');
+      await click('send-supplement');
       const withdrawn=await noteAt(2,1);
+      assert.equal(withdrawn.mode,'next');
       await click('supplement-'+withdrawn.id,'.supplement-actions button:last-child');
       await wait('撤回已记录',async()=> (await status(withdrawn))==='已撤回');
       release('queued-base');

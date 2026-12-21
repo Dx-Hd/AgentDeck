@@ -36,7 +36,7 @@ const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
 const {asideSnapshot,transferCheck,verificationRef}=require('./run-context.cjs');
 const {captureExperience,bindExperience,assertSessionExperience,sameReferences,markExperienceText}=require('./experience-context.cjs');
-const {settleRequiredTest,reviewContinuationError,reReviewTarget,assertReReviewRole,resumedReviewVerification,automaticReviewStep,skipReviewOnClose,reviewWriteVersion}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,reReviewTarget,assertReReviewRole,resumedReviewVerification,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,withWriteVersion}=require('./project-verification.cjs');
 const {ordinaryCollaboration,pendingChecks}=require('./final-delivery-view.cjs');
 const {verificationLabel}=require('./verification-results.cjs');
 const {savedReviewWorkspaceKey}=require('./saved-review-files.cjs');
@@ -436,7 +436,7 @@ class Engine {
           const control=this.stepControls.get(step.id);
           return control?[{step,control}]:[];
         });
-        return {...run,...(run.goal?{goal:goalReport(thread,{...run,roles,modelPlans},this)}:{}),...(lightParallel && run.parallel?{parallel:parallelOverview(run.parallel)}:{}),
+        return {...withWriteVersion(run),...(run.goal?{goal:goalReport(thread,{...run,roles,modelPlans},this)}:{}),...(lightParallel && run.parallel?{parallel:parallelOverview(run.parallel)}:{}),
           ...(controls.length?{supplementLocks:[...new Set(controls.flatMap(({control})=>control.supplementIds))],
             steerSteps:controls.filter(({control})=>control.steer && !control.signal.aborted).map(({step})=>({id:step.id,roleName:step.roleName,attempt:step.attempt || 1}))}:{}),
           ...(acceptance?{acceptance,deliveryActions:this.deliveryActions(thread,run)}:{}),
@@ -622,6 +622,7 @@ class Engine {
     const thread=await this.prepareThread(threadId,text,chat?.project,chat?.project);
     if(chat){
       if(this.project!==chat.project||threadId)throw new Error('目标项目已变化，请重新选择。');
+      chat.assertCurrent?.();
       thread.title='自由对话 · '+chat.title;
     }
     const named=P.mentions(text,this.store.roles);

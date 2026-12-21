@@ -609,7 +609,7 @@ export default function SettingsCenter({
   labs={deviceCollaboration:true,longGoals:true},
   onLabsChange,
   savingLabs=false,
-  version,
+  version,buildId,
   userDataDir,
   databasePath,
   executablePath,
@@ -813,6 +813,7 @@ export default function SettingsCenter({
             <div className="sc-row-text">
               <strong>工作台版本</strong>
               <small>AgentDeck {version||'—'} · Windows</small>
+              {buildId && <small data-testid="settings-build-id">构建标识　{buildId}</small>}
             </div>
             {onOpenDataDir && <button type="button" className="subtle small-button" data-testid="open-data-dir" onClick={onOpenDataDir}>
               <Icon name="folder" size={14}/>打开数据目录

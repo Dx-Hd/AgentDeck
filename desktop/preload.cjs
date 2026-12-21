@@ -41,7 +41,7 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'previewWorkflow','saveWorkflow','resolveWorkflow','runWorkflow','removeWorkflow','goalOverview','changeGoal','saveGoalReport',
   'teamActivity','activityLog','efficiency','eventInbox','eventPolicy','refreshInbox','decideInbox',
   'deviceStatus','deviceControl',
-  'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvert','chatRename','chatArchive','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
+  'devicePeers','relayStatus','relayControl','chatHistory','chatRead','chatOptions','chatStart','chatStop','chatConvertPreview','chatConvertCancel','chatConvert','chatRename','chatArchive','chatDelete','chatSetProject','chatOpenFile','chatFileDiff','setCloseBehavior','setSendShortcut',
   'globalAgentRead','globalAgentSave','skillsList','skillsConfigSave','skillsCreate','skillsRemove','skillsOpenDir','setLabsPreferences','globalExperienceList','globalExperienceSave','globalExperienceRemove','openDataDir',
   'automationOverview','changeNightPower','reviewAutomationProject','saveAutomationOverviewSummary','readCodexRateLimits','cancelCodexRateLimits','antigravityQuotaStatus','readAccountQuota','agyAccount',
   'verificationInfo','verificationStartServer','verificationStopServer','verificationPreview','verifyProject','verifyCriteria','suggestCriteria','verificationCancel','verificationImage','verificationRecord','verificationContinueReview','verificationReReview',
@@ -51,7 +51,9 @@ for(const method of ['snapshot','workspaceState','threadDetail','selectedDetail'
   'previewProvider','previewBundledProvider','installProvider','autoConnectClaudeCode','removeProvider','exportProviderExample']){
   api[method]=(...args)=>ipcRenderer.invoke('deck:'+method,...args);
 }
-api.taskBoardDelivery=(threadId,runId)=>ipcRenderer.invoke('deck:taskBoardDelivery',threadId,runId);
+api.taskBoardDelivery=(threadId,runId,includeOutcome=false)=>includeOutcome===true
+  ? ipcRenderer.invoke('deck:taskBoardDelivery',threadId,runId,true)
+  : ipcRenderer.invoke('deck:taskBoardDelivery',threadId,runId);
 api.subscribeWorkspace=callback=>{
   if(typeof callback!=='function') return ()=>{};
   const listener=(_event,frame)=>callback(frame);

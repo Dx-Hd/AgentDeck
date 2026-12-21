@@ -4,9 +4,9 @@ import {Icon,RichText,SnowflakeSpinner,projectName} from './components.jsx';
 import {Button} from './affectui/index.jsx';
 import ModelIcon from './studio/ModelIcon.jsx';
 import FreeModelPicker from './FreeModelPicker.jsx';
+import FreeTaskDialog from './FreeTaskDialog.jsx';
 import PluginDialog from './PluginDialog.jsx';
 import DiffPatch from './DiffPatch.jsx';
-import CliOnboardingCard from './CliOnboardingCard.jsx';
 import SkillPicker,{SkillChips} from './SkillPicker.jsx';
 import './free-chat.css';
 
@@ -56,17 +56,16 @@ export default function FreeChat({
   selectedProject,
   onSelectProject,
   projects,
+  threads,
   onProject,
   onConvert,
+  onOpenTask,
   onArchive,
   onHistoryChange,
   sendShortcut='enter',
   quotas,
   codexReading,
-  noToolsReady=false,
-  onOpenTools,
-  onRefreshTools,
-  toolsPending=false,
+  onboarding=null,
   onManageSkills,
 }){
   const choices=names.map(key=>tools.find(t=>t.id===key&&t.available&&(!t.access||t.access.includes('read')))).filter(Boolean);
@@ -81,7 +80,7 @@ export default function FreeChat({
   const [access,setAccess]=useState('read');
   const [projectMenuOpen,setProjectMenuOpen]=useState(false);
   const [projectMenuPos,setProjectMenuPos]=useState(null);
-  const [convertTarget,setConvertTarget]=useState('');
+  const [converting,setConverting]=useState(false);
   const [diffView,setDiffView]=useState(null);
   const [skillIds,setSkillIds]=useState([]);
   const [loadedSkills,setLoadedSkills]=useState([]);
@@ -194,12 +193,11 @@ export default function FreeChat({
     let live=true;
     follow.current=true;
     previewReq.current++;
-    setError('');setChat(null);setDiffView(null);setSkillIds([]);
+    setError('');setChat(null);setDiffView(null);setSkillIds([]);setConverting(false);
     if(id)api.chatRead(id).then(data=>{
       if(!live)return;
       setChat(data);
       if(typeof data.project==='string') onSelectProject?.(data.project);
-      setConvertTarget(data.project || project || '');
       const m=data.messages.at(-1);
       if(m){
         setChoice({provider:m.provider,accountId:m.accountId,model:m.model,effort:m.effort});
@@ -209,7 +207,6 @@ export default function FreeChat({
     }).catch(e=>{if(live)setError(errorText(e));});
     else {
       setAccess('read');
-      setConvertTarget(selectedProject || project || '');
     }
     return ()=>{live=false;};
   },[id,api]);
@@ -254,7 +251,7 @@ export default function FreeChat({
   },[running,id,api,onHistoryChange]);
 
   useEffect(()=>{
-    if(follow.current&&scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;
+    if(follow.current&&scroll.current)scroll.current.scrollTop=chat?scroll.current.scrollHeight:0;
   },[chat]);
 
   useEffect(()=>{
@@ -342,7 +339,6 @@ export default function FreeChat({
         setChat(updated);
         onHistoryChange?.();
       }
-      setConvertTarget(target || project || '');
     });
   }
 
@@ -364,9 +360,9 @@ export default function FreeChat({
     api.chatOpenFile({id:current.id,file}).catch(e=>setError(errorText(e)));
   }
 
-  const targetProjectForConvert=convertTarget || activeProject || project || '';
   const canTransfer=current?.messages.some(m=>m.status==='done');
-  const transferred=current?.task?.turn===current?.messages.length&&current?.task?.project===targetProjectForConvert&&!text.trim();
+  const transferred=current?.task&&current.task.turn===current.messages.length&&
+    threads?.some(thread=>thread.id===current.task.threadId);
   const ctrlSend=sendShortcut==='ctrl+enter';
 
   return <div className={'chat-workspace free-chat'+(empty?' is-empty':'')} data-testid="free-chat">
@@ -388,7 +384,7 @@ export default function FreeChat({
           data-testid="free-link-active-project" disabled={blocked} onClick={()=>changeProject(project)}>
           <Icon name="folder" size={13}/><span>关联当前项目：{projectName(project)}</span>
         </button>}
-        {!loading && noToolsReady && <CliOnboardingCard onOpenTools={onOpenTools} onRefreshTools={onRefreshTools} pending={toolsPending}/>}
+        {!loading && onboarding}
       </div>:<div className="transcript-inner">
         {current.messages.map((m,i)=><article className="free-turn" key={m.id || m.at || i}>
           <div className="free-question">{m.question}</div>
@@ -425,31 +421,15 @@ export default function FreeChat({
     <div className="composer-wrap">
       {(failure||error)&&<div className="free-error" role="alert">{error||failure}</div>}
       {canTransfer&&<div className="free-transfer-bar">
-        <span className="free-transfer-label"><Icon name="route" size={14}/>需要多人协作？</span>
-        <select aria-label="开发目标项目" title={targetProjectForConvert||'选择项目'} value={targetProjectForConvert} disabled={blocked}
-          onChange={e=>{
-            const val=e.target.value;
-            if(val==='$pick'){
-              run(async()=>{
-                const picked=await onProject('$pick');
-                if(picked) setConvertTarget(picked);
-              });
-            } else {
-              setConvertTarget(val);
-            }
-          }}>
-          {!targetProjectForConvert&&<option value="" disabled>选择目标项目</option>}
-          {projects.filter(g=>g.path).map(g=><option value={g.path} key={g.key}>{g.name}</option>)}
-          <option value="$pick">＋ 选择文件夹</option>
-        </select>
+        <span className="free-transfer-label" title={transferred?current.task.project:undefined}>
+          <Icon name="route" size={14}/>{transferred?'已派发到 '+projectName(current.task.project):'需要多人协作？'}
+        </span>
+        {transferred&&<button type="button" className="link-btn" disabled={blocked}
+          data-testid="chat-convert-another" onClick={()=>setConverting(true)}>另拟任务</button>}
         <button type="button" className="subtle small-button" data-testid="chat-convert" disabled={blocked}
-          title={text.trim()?'以输入框内容为开发目标，附带最近对话并启动团队任务':'将最近对话交给目标项目的团队执行'}
-          onClick={()=>run(async()=>{
-            const target=targetProjectForConvert?await onProject(targetProjectForConvert):await onProject('$pick');
-            if(!target)return;
-            await onConvert({id,updated:current.updated,project:target,goal:text.trim()});
-            setText('');
-          })}>
+          title={transferred?current.task.project:'先核对目标项目、任务内容和权限，再确认派发'}
+          aria-haspopup={transferred?undefined:'dialog'}
+          onClick={()=>transferred?onOpenTask(current.task.threadId):setConverting(true)}>
           {transferred?'打开开发任务':'转为开发任务'}
         </button>
       </div>}
@@ -519,6 +499,8 @@ export default function FreeChat({
       </div>
       {activeProject && <div className="studio-directory" title={activeProject}>关联目录　{activeProject}</div>}
     </div>
+    {converting&&current&&<FreeTaskDialog key={current.id} api={api} chat={current} draft={text}
+      projects={projects} onConvert={onConvert} onClose={()=>setConverting(false)}/>}
     {diffView && <PluginDialog title={diffView.file} testId="free-diff-dialog"
       onClose={()=>{previewReq.current++;setDiffView(null);}}
       actions={<>

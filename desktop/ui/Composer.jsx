@@ -5,43 +5,15 @@ import {RoundModels, draftContext, modelName, roleProfile, useVisibleCatalogs} f
 import {ChatConditions} from './DeliveryConditions.jsx';
 import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
 import SkillPicker,{SkillChips} from './SkillPicker.jsx';
-import {mentions,isReviewRole} from '../core/permission-policy.cjs';
-import {resolveDispatchPermissions,canPrepareNamedDraft} from '../core/dispatch-permissions.cjs';
+import {isReviewRole} from '../core/permission-policy.cjs';
+import {dispatchPreview,buildPreset,presetBody,reviewSelection,developThenReviewLine,hasDevelopThenReviewLine} from './dispatch-preview.mjs';
+import {supplementRecipients,resolveRecipient} from './supplement-recipient.mjs';
 import {buildReuseQuickDraftText,resolveReuseQuickDispatch} from '../core/reuse-quick-dispatch.cjs';
+import './composer-actions.css';
 
 const developThenReview={id:'develop-then-review',label:'开发后审查'};
 const quickDevelopReviewChoice={id:'quick-develop-review',label:'快速开发后审查'};
-export const developThenReviewLine='分工顺序：开发完成后再审查。';
-export const hasDevelopThenReviewLine=text=>text.split('\n').some(line=>line.trim()===developThenReviewLine);
-
-export {isReviewRole};
-
-function draftPermissions(text,roles,allRoles,team,overrides,acceptance,hasPluginCommands,continuesNamedDraft) {
-  const prompt=text.trim();
-  if(!prompt || prompt.length>24000) return null;
-  const permission=resolveDispatchPermissions(prompt,roles,{source:hasPluginCommands?{kind:'plugin'}:null,continuesNamedDraft});
-  const request=permission.namedRequest;
-  if(request) {
-    let canPrepare=false;
-    if(request.eligible) {
-      try {
-        const named=mentions(prompt,allRoles || roles);
-        if(named.every(id=>roles.some(role=>role.id===id))) {
-          const executionRoles=roles.map(role=>({...role,provider:roleProfile(role,overrides).provider}));
-          canPrepare=canPrepareNamedDraft(request,named.filter(id=>id!=='manager'),executionRoles,team,acceptance);
-        }
-      } catch {
-        // The existing send flow reports invalid mentions.
-      }
-    }
-    return {kind:'named-files',canPrepare,request};
-  }
-  if(permission.reviewOnly) return {kind:'round-read-only'};
-  if(permission.restrictedRoleIds.length) {
-    return {kind:'reviewer-only',roles:roles.filter(role=>permission.restrictedRoleIds.includes(role.id))};
-  }
-  return null;
-}
+export {isReviewRole,developThenReviewLine,hasDevelopThenReviewLine};
 
 function PermissionPreview({preview}) {
   return <div className="compose-permissions" id="task-permissions" data-testid="dispatch-permission-preview"
@@ -68,11 +40,14 @@ function mentionAt(text,caret) {
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
   tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter',noToolsBlocked=false,
-  api=null,skillIds=[],onSkillIds,onManageSkills}) {
+  api=null,skillIds=[],onSkillIds,onManageSkills,developThenReview:ordered=false,dispatchPreset,
+  supplementTarget,onSupplementTarget}) {
   const providerName=useProviderName();
-  const permissionPreview=useMemo(()=>project && !activeRun?
-    draftPermissions(text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft):null,
-  [project,activeRun,text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft]);
+  const preview=useMemo(()=>project && !activeRun?
+    dispatchPreview({text,roles,allRoles:mentionRoles || roles,team:projectTeam,overrides,acceptance,
+      hasPluginCommands,continuesNamedDraft,developThenReview:ordered,quickDevelopReview}):null,
+  [project,activeRun,text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft,ordered,quickDevelopReview]);
+  const permissionPreview=preview?.permission;
   const reuseQuick=useMemo(()=>project?
     resolveReuseQuickDispatch({thread,text,roles,allRoles:mentionRoles || roles,mentionRoles:mentionRoles || roles,tools,overrides,activeRun,pending,hasPluginCommands,continuesNamedDraft}):null,
   [project,thread,text,roles,mentionRoles,tools,overrides,activeRun,pending,hasPluginCommands,continuesNamedDraft]);
@@ -86,11 +61,18 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const [dismissed,setDismissed]=useState('');
   const [selected,setSelected]=useState(0);
   const [parallelOpen,setParallelOpen]=useState(false);
-  const [steerTarget,setSteerTarget]=useState('');
+  const [sendingTo,setSendingTo]=useState(null);
   const [loadedSkills,setLoadedSkills]=useState([]);
   const supplementing=Boolean(activeRun && onSupplement);
-  const steerSteps=onSteer?activeRun?.steerSteps || []:[];
-  const target=steerSteps.find(item=>item.id===steerTarget) || steerSteps[0];
+  const recipients=supplementRecipients(activeRun,{canSteer:Boolean(onSteer),canQueue:Boolean(onQueue)});
+  const target=resolveRecipient(activeRun,recipients,supplementTarget);
+  const expired=Boolean(!activeRun && supplementTarget && text.trim());
+  const awaitingSteer=Boolean(activeRun && sendingTo?.stepId && sendingTo.runId===activeRun.id);
+  const shortcut=sendShortcut==='ctrl+enter'?'Ctrl+Enter':'Enter';
+  const body=presetBody(text,dispatchPreset);
+  const baseIds=useMemo(()=>draftContext(body,mentionRoles || roles).ids,[body,mentionRoles,roles]);
+  const selection=useMemo(()=>reviewSelection({roles,allRoles:mentionRoles || roles,named:baseIds,tools,overrides}),
+    [roles,mentionRoles,baseIds,tools,overrides]);
   const mention=supplementing?null:mentionAt(text,caret);
   const anchor=mention ? mention.start+'|'+mention.query : '';
   const query=mention?.query.toLocaleLowerCase();
@@ -98,41 +80,23 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     if(!mention) return {choices:[],members:[]};
     const nextChoices=roles.filter(role=>role.name.toLocaleLowerCase().includes(query))
       .map(role=>({id:role.id,label:role.name,role}));
-    const isToolAvailable=role=>Boolean(role && tools.some(tool=>tool.id===roleProfile(role,overrides).provider && tool.available));
-    const developerRole=roles.find(role=>role.id==='developer');
-    const availableReviewers=roles.filter(role=>isReviewRole(role) && isToolAvailable(role));
-    const draftMentionIds=draftContext(text.slice(0,mention.start)+text.slice(caret),mentionRoles).ids;
-    const mentionedAllReviewers=(mentionRoles || roles).filter(role=>isReviewRole(role) && draftMentionIds.has(role.id));
-    const unavailableMentionedReviewers=mentionedAllReviewers.filter(role=>{
-      const teamRole=roles.find(item=>item.id===role.id);
-      return !teamRole || !isToolAvailable(teamRole);
-    });
-    const mentionedReviewers=availableReviewers.filter(role=>draftMentionIds.has(role.id));
-    const builtInReviewer=availableReviewers.find(role=>role.id==='reviewer');
-    const selectedReviewers=unavailableMentionedReviewers.length?[]
-      :mentionedReviewers.length?mentionedReviewers
-      :availableReviewers.length===1?availableReviewers
-      :builtInReviewer?[builtInReviewer]
-      :[];
-    const ambiguousReviewers=!unavailableMentionedReviewers.length && !mentionedReviewers.length && availableReviewers.length>1 && !builtInReviewer;
-    const nextMembers=selectedReviewers.length && developerRole?[developerRole,...selectedReviewers]:[];
-    const allowedQuickIds=new Set([developerRole?.id,...selectedReviewers.map(role=>role.id)].filter(Boolean));
+    const draftMentionIds=draftContext(text.slice(0,mention.start)+text.slice(caret),mentionRoles || roles).ids;
+    const choice=reviewSelection({roles,allRoles:mentionRoles || roles,named:draftMentionIds,tools,overrides});
+    const nextMembers=choice?.members || [];
+    const [developerRole,...selectedReviewers]=nextMembers;
+    const allowedQuickIds=new Set(nextMembers.map(role=>role.id));
     const extraQuickMentions=[...draftMentionIds].filter(id=>!allowedQuickIds.has(id));
     const quickMatchesQuery=!query || quickDevelopReviewChoice.label.toLocaleLowerCase().startsWith(query);
-    if(project && quickMatchesQuery && isToolAvailable(developerRole) &&
-        (availableReviewers.length || unavailableMentionedReviewers.length)) {
+    if(project && quickMatchesQuery && choice) {
       if(hasPluginCommands) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'草稿含插件命令，请用普通入口'});
-      else if(unavailableMentionedReviewers.length) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'所选审查职位不可用'});
-      else if(ambiguousReviewers) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'请先 @ 点名审查职位'});
+      else if(choice.hint) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:choice.hint});
       else if(developerRole.access!=='write') nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'需要开发职位具备写入权限'});
       else if(selectedReviewers.length!==1) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'请仅选择一个审查职位'});
       else if(extraQuickMentions.length) nextChoices.push({...quickDevelopReviewChoice,disabled:true,hint:'仅支持开发与单个审查职位'});
       else nextChoices.push({...quickDevelopReviewChoice,members:nextMembers,quick:true});
     }
-    if(project && developThenReview.label.includes(query) && isToolAvailable(developerRole) &&
-        (availableReviewers.length || unavailableMentionedReviewers.length)) {
-      if(unavailableMentionedReviewers.length) nextChoices.push({...developThenReview,disabled:true,hint:'所选审查职位不可用'});
-      else if(ambiguousReviewers) nextChoices.push({...developThenReview,disabled:true,hint:'请先 @ 点名审查职位'});
+    if(project && developThenReview.label.includes(query) && choice) {
+      if(choice.hint) nextChoices.push({...developThenReview,disabled:true,hint:choice.hint});
       else nextChoices.push({...developThenReview,members:nextMembers});
     }
     return {choices:nextChoices,members:nextMembers};
@@ -140,7 +104,12 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   const showMenu=Boolean(focused && mention && dismissed!==anchor && choices.length);
   useVisibleCatalogs(catalogs,showMenu?choices.filter(choice=>choice.role).map(choice=>roleProfile(choice.role,overrides).provider):[]);
   const index=Math.min(selected,Math.max(0,choices.length-1));
-  const disabled=!text.trim() || !project || pending || (!supplementing && noToolsBlocked);
+  const disabled=!text.trim() || !project || pending ||
+    (supplementing?!target:noToolsBlocked || expired || Boolean(dispatchPreset && !body.trim()));
+  const showDispatch=Boolean(preview && !expired && !noToolsBlocked && !quickDevelopReview);
+  const presetKind=dispatchPreset?.kind || (ordered?'ordered':'auto');
+  const automatic=![...baseIds].some(id=>id!=='manager');
+  const description=preview && (preview.error || [preview.assignment,preview.access,preview.tests].filter(Boolean).join(' · '));
 
   function positionPickers() {
     const element=composer.current;
@@ -189,9 +158,10 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     if(parallelOpen) positionPickers();
   },[parallelOpen]);
 
-  function edit(value,next,ordered=false) {
-    caretAfterEdit.current=next;
-    setText(value,ordered);
+  function edit(value,next,mode=false,preset) {
+    caretAfterEdit.current=value===text?null:next;
+    if(value===text) input.current?.setSelectionRange(next,next);
+    setText(value,mode,preset);
     setCaret(next);
     setSelected(0);
     setDismissed('');
@@ -199,6 +169,24 @@ export default function Composer({text, setText, roles, project, activeRun, pend
   }
   function replace(from,to,value) {
     edit(text.slice(0,from)+value+text.slice(to),from+value.length);
+  }
+  function changePreset(kind) {
+    if(kind==='ordered' && !selection?.members) return;
+    const next=buildPreset(body,kind,selection?.members,baseIds);
+    edit(next.text,next.caret,kind,next.preset);
+  }
+  function chooseRecipient(key) {
+    if(!recipients.some(item=>item.key===key)) return;
+    onSupplementTarget({runId:activeRun.id,key});
+    input.current?.focus();
+  }
+  async function submitSupplement() {
+    if(disabled || !target || !activeRun) return;
+    if(target.key==='steps') return onSupplement();
+    if(target.key==='next') return onQueue();
+    setSendingTo({runId:activeRun.id,stepId:target.stepId});
+    try {await onSteer(target.stepId,target.attempt);}
+    finally {setSendingTo(null);}
   }
   function pick(choice) {
     if(!mention || choice.disabled) return;
@@ -271,7 +259,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
     if (isSendKey) {
       e.preventDefault();
       if(disabled) return;
-      if(supplementing) onSupplement();
+      if(supplementing) void submitSupplement();
       else if(!activeRun) onSend();
     }
   }
@@ -290,10 +278,25 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       </div>}
       {!supplementing && skillIds?.length>0 && <SkillChips skills={loadedSkills} selectedIds={skillIds} testId="composer-skills-chips"
         onRemove={id=>onSkillIds?.(skillIds.filter(item=>item!==id))}/>}
-      <textarea ref={input} id="task-prompt" data-testid="prompt" data-draft={resetKey} rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={permissionPreview?'task-permissions':undefined}
+      <textarea ref={input} id="task-prompt" data-testid="prompt" data-draft={resetKey} rows={2} aria-label={supplementing?'补充要求':'任务输入'} placeholder={activeRun?'写下要补充的要求…':'描述任务，输入 @ 选择协作职位…'} value={text} aria-autocomplete={supplementing?undefined:'list'} aria-controls={showMenu?'role-picker':undefined} aria-activedescendant={showMenu?'mention-item-'+index:undefined} aria-describedby={[permissionPreview && 'task-permissions',showDispatch && 'dispatch-summary',supplementing && 'supplement-recipient'].filter(Boolean).join(' ') || undefined}
         onChange={e=>{setText(e.target.value);setCaret(e.target.selectionStart);setDismissed('');}}
         onSelect={e=>setCaret(e.currentTarget.selectionStart)} onFocus={()=>setFocused(true)} onBlur={()=>setFocused(false)}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;compositionEnded.current=performance.now();}} onKeyDown={keyDown}/>
+      {expired && <div className="composer-expired" data-testid="supplement-expired" role="status">
+        <span>原任务已结束，补充内容已保留。</span>
+        <button type="button" className="link-btn" onClick={()=>{onSupplementTarget(null);input.current?.focus();}}>改为下一轮草稿</button>
+      </div>}
+      {showDispatch && <div className="composer-plan">
+        <select className="composer-route" aria-label="选择本轮分工" data-testid="dispatch-preset" value={presetKind} disabled={pending}
+          onChange={e=>changePreset(e.target.value)}>
+          <option value="auto">{automatic?'自动分工':'按点名分工'}</option>
+          <option value="read">只读分析</option>
+          <option value="ordered" disabled={!selection?.members}>开发后审查{!selection?.members?' · '+(selection?.hint || '需要可用的开发和审查职位'):''}</option>
+        </select>
+        <span className={'composer-plan-summary'+(preview.error?' has-error':'')} id="dispatch-summary" data-testid="dispatch-summary" role="status">
+          {description || (selection?.members?'可切换为只读分析或开发后审查':'可切换为只读分析')}
+        </span>
+      </div>}
       {permissionPreview && <PermissionPreview preview={permissionPreview}/>}
       {project && reuseQuick && !quickDevelopReview && <div className={'quick-develop-review-bar reuse-quick-bar'+(reuseQuick.available?'':' is-unavailable')} data-testid="reuse-quick-develop-review-bar" role="status">
         <span className="quick-develop-review-label" title={reuseQuick.available?`上轮快速分工：${reuseQuick.devRole.name} → ${reuseQuick.revRole.name}`:reuseQuick.reason}>
@@ -308,17 +311,24 @@ export default function Composer({text, setText, roles, project, activeRun, pend
           onMouseDown={e=>e.preventDefault()} onClick={applyReuseQuick}>沿用上轮分工</button>
       </div>}
       {!supplementing && quickDevelopReview && <div className="quick-develop-review-bar" data-testid="quick-develop-review-active" role="status">
-        <span className="quick-develop-review-label"><Icon name="route" size={14}/>{preReviewConfigured?'已选快速开发后审查 · 跳过规划（开发 → 工作台测试 → 只读审查 → 汇总）':'已选快速开发后审查 · 跳过规划（开发 → 只读审查 → 汇总 · 未配置审查前测试）'}</span>
+        <span className="quick-develop-review-label" title={description}><Icon name="route" size={14}/>{preReviewConfigured?'已选快速开发后审查 · 跳过规划（开发 → 工作台测试 → 只读审查 → 汇总）':'已选快速开发后审查 · 跳过规划（开发 → 只读审查 → 汇总 · 未配置审查前测试）'}</span>
         <button type="button" className="quick-develop-review-reset" data-testid="quick-develop-review-reset" onMouseDown={e=>e.preventDefault()} onClick={()=>{onClearQuickDevelopReview?.();input.current?.focus();}}>恢复普通入口</button>
       </div>}
       <div className={'composer-tools'+(supplementing?' composer-tools-supplement':'')}>
         {supplementing ? <>
-          <span className="compose-supplement-hint">{sendShortcut==='ctrl+enter'?'Ctrl+Enter 发给本轮后续步骤':'Enter 发给本轮后续步骤'}</span>
-          {target && steerSteps.length>1 && <select className="supplement-target" aria-label="选择当前执行步骤" value={target.id} onChange={e=>setSteerTarget(e.target.value)}>{steerSteps.map(item=><option value={item.id} key={item.id}>{item.roleName}</option>)}</select>}
-          {target && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="steer-supplement" title={`即时发给${target.roleName}的第 ${target.attempt || 1} 次执行，等待工具确认`} disabled={disabled} onClick={()=>onSteer(target.id,target.attempt)}>发给当前步骤</Button>}
-          {onAskAside && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="ask-aside" title="让项目经理在新对话中只读回答，不补充给主任务。同项目忙时排队。" disabled={disabled} onClick={onAskAside}>单独提问</Button>}
-          {onQueue && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="queue-supplement" title="本轮成功完成后合并发送，重新判断权限" disabled={disabled} onClick={onQueue}>排到下一轮</Button>}
-          <Button className="compose-supplement" size="sm" data-testid="send-supplement" title="本轮随后启动的步骤会收到，不打断当前步骤" disabled={disabled} onClick={()=>onSupplement()}>补充给后续步骤</Button>
+          {activeRun.goal?<span id="supplement-recipient" className="supplement-goal">持续目标需先暂停再调整</span>:
+            <label className="composer-recipient">发给
+              <select className="composer-route" aria-label="选择补充接收对象" id="supplement-recipient" data-testid="supplement-recipient"
+                title={target?.hint} value={target?.key || ''} disabled={pending} onChange={e=>chooseRecipient(e.target.value)}>
+                {!target && <option value="" disabled>原目标已失效，请重选</option>}
+                {recipients.map(item=><option key={item.key} value={item.key}>{item.label}</option>)}
+              </select>
+            </label>}
+          {onAskAside && <Button className="compose-supplement" size="sm" variant="secondary" data-testid="ask-aside" title="让项目经理在新对话中只读回答，不补充给主任务。同项目忙时排队。" disabled={!text.trim() || !project || pending} onClick={onAskAside}>单独提问</Button>}
+          {!activeRun.goal && <Button className="compose-supplement send-recipient" size="sm" data-testid="send-supplement" title={target?.hint}
+            aria-label={target?'发给'+target.label+' ('+shortcut+')':'请重选接收对象'} disabled={disabled} onClick={submitSupplement}>
+            {awaitingSteer?'等待工具确认':<>发送 <kbd>{shortcut}</kbd></>}
+          </Button>}
         </> : <><div className="composer-left">
           <button className="compose-mention" type="button" aria-label="插入职位" title="插入职位" data-testid="insert-mention" onMouseDown={e=>e.preventDefault()} onClick={insertMention}>@</button>
           {modelRole && <span className="divider-v"/>}
@@ -342,7 +352,7 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       {!supplementing && api?.skillsList && <SkillPicker api={api} project={project} selectedIds={skillIds}
         onChange={onSkillIds} onSkillsLoaded={setLoadedSkills} disabled={pending}
         testId="composer-skills" onManageSkills={onManageSkills}/>}
-      <div className="composer-hint"><span>{supplementing?(sendShortcut==='ctrl+enter'?'Ctrl+Enter 补充':'Enter 补充'):activeRun?'任务正在执行':(sendShortcut==='ctrl+enter'?'Ctrl+Enter 发送':'Enter 发送')}</span><i/>{sendShortcut==='ctrl+enter'?'Enter 换行':'Shift + Enter 换行'}</div>
+      <div className="composer-hint">{!supplementing && <><span>{activeRun?'任务正在执行':shortcut+' 发送'}</span><i/></>}{sendShortcut==='ctrl+enter'?'Enter 换行':'Shift + Enter 换行'}</div>
     </div>
     {project && <div className="studio-directory" title={project}>工作目录　{project}</div>}
     {parallelOpen && parallelDraft && <ParallelStart key={resetKey} value={parallelDraft} onChange={onParallelDraft} roles={roles} tools={tools} project={project} catalogs={catalogs} onProject={onProject} onStart={onParallelStart} onClose={()=>setParallelOpen(false)}/>}

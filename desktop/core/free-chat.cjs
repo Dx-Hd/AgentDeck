@@ -7,6 +7,11 @@ const {promisify}=require('node:util');
 const execFileAsync=promisify(execFile);
 const {providerBinding,checkChatModel}=require('./model-routing.cjs');
 const {within}=require('./workspace.cjs');
+const {directoryId}=require('./relay-lock.cjs');
+const {normalizeCriteria}=require('./delivery-criteria.cjs');
+const {resolveDispatchPermissions}=require('./dispatch-permissions.cjs');
+
+const defaultGoal='请根据自由对话中用户明确提出的需求，在当前项目中完成开发和验证。范围不明确时先向我确认。';
 
 function contextOf(messages){
   const turns=[];
@@ -121,6 +126,7 @@ class FreeChat {
   }
   rename(id,title){
     if(typeof id!=='string'||!id) throw new Error('请选择要重命名的自由对话。');
+    if(this.converting.has(id)) throw new Error('请等待任务转换完成后再重命名。');
     const clean=typeof title==='string'?title.trim().replace(/\s+/g,' '):'';
     if(!clean||clean.length>80) throw new Error('标题长度需在 1 至 80 字之间。');
     const chat=this.read(id);
@@ -331,23 +337,85 @@ class FreeChat {
     });
     return chat;
   }
-  async convert({id,project,updated,goal}){
+  conversionSource(id,updated){
     if(this.closed||this.jobs.has(id)||this.converting.has(id))throw new Error('请等待当前操作结束。');
     const chat=this.read(id);
     if(chat.updated!==updated||!chat.messages.some(m=>m.status==='done'))throw new Error('请先查看最新回复。');
-    if(!project||project!==this.engine.project)throw new Error('请选择目标项目。');
-    if(chat.task&&chat.task.turn===chat.messages.length&&chat.task.project===project&&(!goal||chat.task.goal===goal))return chat.task;
+    return chat;
+  }
+  conversionScope(project,listedOnly){
+    // Only the native picker can introduce a directory outside the existing list.
+    this.engine.projectChoice(project,listedOnly);
+    if(this.validateProject(project,{write:true})!==project || fsSync.realpathSync.native(project)!==project)
+      throw new Error('目标项目路径已变化，请重新选择文件夹。');
+    const store=this.engine.store;
+    const team=store.projectTeam(project);
+    const roles=store.projectRoles(project).map(({id,name,provider,access,enabled})=>({id,name,provider,access,enabled}));
+    const tests=team && {requiredTest:team.requiredTest,autoReviewTest:team.autoReviewTest,autoReviewTiming:team.autoReviewTiming};
+    return {directory:directoryId(project),roles,tests};
+  }
+  previewConversion({id,updated,project},pickedProject){
+    const chat=this.conversionSource(id,updated);
+    const target=pickedProject || project;
+    const context=contextOf(chat.messages);
+    this.conversionDraft=null;
+    if(!target)return {project:'',context:JSON.parse(context),defaultGoal};
+    const listedOnly=!pickedProject;
+    const scope=this.conversionScope(target,listedOnly);
+    const ticket=randomUUID();
+    this.conversionDraft={id,updated,ticket,project:target,listedOnly,scope:JSON.stringify(scope),context};
+    return {ticket,project:target,context:JSON.parse(context),defaultGoal,roles:scope.roles,team:scope.tests};
+  }
+  conversionTarget({id,updated,project,ticket}){
+    const draft=this.conversionDraft;
+    if(!draft||draft.id!==id||draft.updated!==updated||draft.project!==project||draft.ticket!==ticket)
+      throw new Error('任务草稿已变化，请重新核对目标项目。');
+    return draft;
+  }
+  cancelConversion(ticket){
+    if(this.conversionDraft?.ticket===ticket)this.conversionDraft=null;
+  }
+  async convert(input,selectProject){
+    const {id,project,updated,goal,acceptance}=input;
+    const draft=selectProject?this.conversionTarget(input):null;
+    const chat=this.conversionSource(id,updated);
+    if(!project||(!draft&&project!==this.engine.project))throw new Error('请选择目标项目。');
+    if(draft&&(typeof goal!=='string'||!goal.trim()||goal.length>24000)) throw new Error('请输入 1 至 24000 字的任务目标。');
+    const text=goal?.trim()||defaultGoal;
+    const spec=normalizeCriteria(acceptance);
+    const context=contextOf(chat.messages);
+    const assertCurrent=()=>{
+      if(!draft)return;
+      if(this.closed||this.conversionDraft!==draft||draft.context!==context||
+          JSON.stringify(this.conversionScope(project,draft.listedOnly))!==draft.scope)
+        throw new Error('目标目录、对话或团队配置已变化，请重新核对任务草稿。');
+    };
+    assertCurrent();
+    const task=chat.task;
+    if(task&&task.turn===chat.messages.length&&task.project===project&&this.engine.store.threads.has(task.threadId)){
+      const sameGoal=(task.goal?.trim()||defaultGoal)===text;
+      const sameChecks=JSON.stringify(task.acceptance||null)===JSON.stringify(spec||null);
+      if(!goal||(sameGoal&&sameChecks)){
+        this.cancelConversion(draft?.ticket);
+        return task;
+      }
+    }
+    if(spec&&resolveDispatchPermissions(text,this.engine.store.projectRoles(project)).namedRequest)
+      throw new Error('具名文件保护沿用独立验收，请先清除本轮附加验收条件。');
     this.converting.add(id);
     try{
-      const text=goal?.trim()||'请根据自由对话中用户明确提出的需求，在当前项目中完成开发和验证。范围不明确时先向我确认。';
-      const result=await this.engine.send({text},null,{project,title:chat.title,context:contextOf(chat.messages)});
-      chat.task={...result,project,turn:chat.messages.length,goal};
+      if(draft&&await selectProject(project,draft.listedOnly)!==project)throw new Error('目标项目已变化，请重新确认。');
+      const result=await this.engine.send({text,acceptance:spec},null,{project,title:chat.title,context,assertCurrent});
+      chat.task={...result,project,turn:chat.messages.length,goal:text,...(spec?{acceptance:spec}:{})};
       this.save(chat);
+      this.cancelConversion(draft?.ticket);
+      this.notify(id,true);
       return result;
     }finally{this.converting.delete(id);}
   }
   async close(){
     this.closed=true;
+    this.conversionDraft=null;
     for(const timer of this.notifyTimers.values()) clearTimeout(timer);
     this.notifyTimers.clear();
     for(const ctrl of this.probes)ctrl.abort();

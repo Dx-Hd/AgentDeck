@@ -1,10 +1,32 @@
-import { writeFile } from 'node:fs/promises';
+import { writeFile, readdir, readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { buildDeviceClient, stageDeviceClient } from './build-device-network.mjs';
 
 const desktop = path.resolve(import.meta.dirname, '..');
+
+// Include local source edits even when a preview uses the release version.
+// Resolve once at build time; the packaged app never needs Git.
+async function buildIdentity() {
+  let commit = '';
+  try {
+    commit = execFileSync('git', ['rev-parse','--short=8','HEAD'], {
+      cwd:desktop, windowsHide:true, stdio:['ignore','pipe','ignore'], encoding:'utf8',
+    }).trim();
+  } catch { /* Source archives still have a reproducible build id. */ }
+  const files = ['../package-lock.json','main.cts','preload.cjs'];
+  for (const folder of ['core','ui','extensions']) {
+    for (const file of await readdir(path.join(desktop,folder),{recursive:true,withFileTypes:true})) {
+      if (file.isFile()) files.push(path.relative(desktop,path.join(file.parentPath,file.name)).replaceAll('\\','/'));
+    }
+  }
+  const hash = createHash('sha256');
+  for (const file of files.sort()) hash.update(file).update('\0').update(await readFile(path.join(desktop,file))).update('\0');
+  return [commit,hash.digest('hex').slice(0,10)].filter(Boolean).join(' / ');
+}
 
 export async function buildMain(output = path.join(desktop, 'main.cjs'), options = {}) {
   const dev = Boolean(options.dev ?? (process.env.DEV === '1'));
@@ -14,6 +36,7 @@ export async function buildMain(output = path.join(desktop, 'main.cjs'), options
     platform: 'node',
     target: 'node24',
     format: 'cjs',
+    define: { __AGENTDECK_BUILD__: JSON.stringify(await buildIdentity()) },
     sourcemap: dev ? 'inline' : false,
   });
   const target = path.dirname(path.resolve(output));

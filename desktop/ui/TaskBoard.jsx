@@ -5,6 +5,8 @@ import {historyTime} from './sidebar-history.mjs';
 import {boardProjectOptions,projectGroups as buildProjectGroups} from './project-groups.mjs';
 import {projectTeamKey} from '../core/project-team.cjs';
 import {formatDuration} from './run-status-view.mjs';
+import {withOutcome} from '../core/run-outcome.cjs';
+import RunOutcome from './RunOutcome.jsx';
 import BoardInsights from './BoardInsights.jsx';
 import {formatFailureReceiptSummary,formatInterruptedReceiptSummary,formatInterruptedWindowsProgress,formatPassedReceiptSummary,formatReviewStageTiming,formatReviewWindowsCounts} from './verification-view.mjs';
 import {formatIpcError} from './errors.mjs';
@@ -17,7 +19,7 @@ const projectViews=[...boardViews,{value:'projects',label:'项目总览',testId:
 const actionable=new Set(['attention','review','adopt']);
 const taskActions={adopt:'查看差异',review:'打开验收',attention:'处理任务',completed:'查看交付'};
 const statusTones={attention:'danger',review:'warning',adopt:'warning',running:'info',completed:'success'};
-const receiptStates={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
+const receiptStates={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行',stale:'回执已过期'};
 const receiptTones={running:'info',passed:'success',failed:'danger',interrupted:'warning',cancelled:'warning'};
 const receiptCopyActions={
   interrupted:{testId:'task-board-copy-interrupted',label:'复制中断摘要',title:'复制这条回执的中断摘要',format:formatInterruptedReceiptSummary},
@@ -40,7 +42,7 @@ const recentDurationSorts=new Map([
 ]);
 
 export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],projectGroups,project,onProjectChange,status,onStatusChange,features={},onInboxChange,
-  previews,onPreviewsChange,onOpen,onOpenReceipt,onOpenConflictDiff,onSupplementReview,onContinueFallback,onReReview,pending=false,reReviewPending=false,
+  previews,onPreviewsChange,onOpen,onOpenReceipt,onOpenConflictDiff,onSupplementReview,onContinueFallback,onRetryStep,onReReview,pending=false,reReviewPending=false,
   recent,recentProject,onRecentProjectChange,recentSort='completed',onRecentSortChange,onBack,visible:pageVisible=true}) {
   const board=useRef(null);
   const projectKey=projectTeamKey(project);
@@ -231,7 +233,7 @@ export default function TaskBoard({api=window.agentDeck,revision=0,threads=[],pr
           onPreview={row=>onPreviewsChange(current=>({...current,[scope]:row.id}))}/>)}
       </div>
       <TaskPreview api={api} row={selected} onOpen={onOpen} onOpenReceipt={onOpenReceipt} onOpenConflictDiff={onOpenConflictDiff} onSupplementReview={onSupplementReview}
-        onContinueFallback={onContinueFallback} onReReview={onReReview} pending={pending} reReviewPending={reReviewPending} visible={visible}/>
+        onContinueFallback={onContinueFallback} onRetryStep={onRetryStep} onReReview={onReReview} pending={pending} reReviewPending={reReviewPending} visible={visible}/>
     </div>}
     </>}
   </section>;
@@ -268,7 +270,7 @@ function TaskGroup({id,label,rows,heading,durationSort,onOpen,selectedId,selecte
       </section>;
 }
 
-function CopyBoardDelivery({api,threadId,runId,stepId,attempt}) {
+function CopyBoardDelivery({api,threadId,runId,stepId,attempt,outcome}) {
   const active=useRef(false);
   const [copying,setCopying]=useState(false);
   const [feedback,setFeedback]=useState('');
@@ -277,18 +279,19 @@ function CopyBoardDelivery({api,threadId,runId,stepId,attempt}) {
     return ()=>{active.current=false;};
   },[]);
 
-  async function copy() {
+  async function copy(includeChecks=false) {
     setCopying(true);
     setFeedback('');
     try {
-      const delivery=await api.taskBoardDelivery(threadId,runId);
+      const delivery=await api.taskBoardDelivery(threadId,runId,includeChecks);
       if(!active.current) return;
       if(delivery?.threadId!==threadId || delivery.runId!==runId || delivery.stepId!==stepId ||
         delivery.attempt!==attempt || typeof delivery.output!=='string' || !delivery.output.trim()) {
         throw new Error('交付正文已变化或不可复制');
       }
-      await api.copyDelivery(delivery.output);
-      if(active.current) setFeedback('已复制');
+      if(includeChecks && JSON.stringify(outcome)!==JSON.stringify(delivery.outcome)) throw new Error('回执已更新');
+      await api.copyDelivery(includeChecks?withOutcome(delivery.output,delivery.outcome):delivery.output);
+      if(active.current) setFeedback(includeChecks?'已连同验证复制':'已复制');
     } catch {
       if(active.current) setFeedback('复制失败');
     } finally {
@@ -297,13 +300,15 @@ function CopyBoardDelivery({api,threadId,runId,stepId,attempt}) {
   }
 
   return <div className="task-board-preview-actions">
-    <Button variant="secondary" size="sm" disabled={copying} onClick={copy}
+    <Button variant="secondary" size="sm" disabled={copying} onClick={()=>copy()} title="原样复制交付正文"
       data-testid="task-board-copy-delivery">复制最终交付</Button>
+    {outcome && <Button variant="secondary" size="sm" disabled={copying} onClick={()=>copy(true)}
+      data-testid="task-board-copy-outcome">连同验证复制</Button>}
     <span className="task-board-copy-feedback" role="status" data-testid="task-board-copy-delivery-status">{feedback}</span>
   </div>;
 }
 
-function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConflictDiff,onSupplementReview,onContinueFallback,onReReview,pending=false,reReviewPending=false,visible=true}) {
+function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConflictDiff,onSupplementReview,onContinueFallback,onRetryStep,onReReview,pending=false,reReviewPending=false,visible=true}) {
   const providerName=useProviderName();
   const [now,setNow]=useState(()=>Date.now());
   const runningProgress=row.runningProgress;
@@ -378,7 +383,8 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
   const conflictFallback=row.conflictFallback;
   const showFallback=Boolean(conflictFallback?.eligible && onContinueFallback);
   const showReReview=Boolean(row.reReview && onReReview);
-  const hasPrimaryAction=showReReview || Boolean(row.canSupplementReview && onSupplementReview) || showFallback;
+  const canRetry=row.recovery?.canRetry && onRetryStep && !showFallback && !showReReview;
+  const hasPrimaryAction=showReReview || Boolean(row.canSupplementReview && onSupplementReview) || showFallback || canRetry;
   const stepsLabel=runningProgress
     ?(runningProgress.totalSteps>0?`${runningProgress.completedSteps}/${runningProgress.totalSteps} 步`:`${runningProgress.completedSteps} 步`)
     :'';
@@ -411,8 +417,8 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
         <span className="task-board-delivery-excerpt-label">最终交付摘录</span>
         <p data-testid={'task-board-delivery-excerpt-text-'+row.runId}>{deliveryExcerpt}</p>
         {visible && deliveryIdentity && typeof api?.taskBoardDelivery==='function' && typeof api?.copyDelivery==='function' &&
-          <CopyBoardDelivery key={JSON.stringify([row.threadId,row.runId,deliveryIdentity.stepId,deliveryIdentity.attempt,deliveryExcerpt])}
-            api={api} threadId={row.threadId} runId={row.runId} stepId={deliveryIdentity.stepId} attempt={deliveryIdentity.attempt}/>}
+          <CopyBoardDelivery key={JSON.stringify([row.threadId,row.runId,deliveryIdentity.stepId,deliveryIdentity.attempt,deliveryExcerpt,row.outcome])}
+            api={api} threadId={row.threadId} runId={row.runId} stepId={deliveryIdentity.stepId} attempt={deliveryIdentity.attempt} outcome={row.outcome}/>}
       </div>}
       {runningProgress && <div className="task-board-running-progress" data-testid={'task-board-running-progress-'+row.runId}>
         <div className="task-board-running-item">
@@ -442,6 +448,10 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
           <strong className="task-board-running-value" data-testid={'task-board-running-elapsed-'+row.runId}>{stageElapsedLabel}</strong>
         </div>
       </div>}
+      {row.recovery && <div className="run-outcome-line" data-testid="task-board-recovery">
+        {row.recovery.previous && <span className="recovery-previous">{row.recovery.previous}</span>}
+        <strong className="recovery-cause">{row.recovery.label}</strong>
+      </div>}
       {row.reason && <p className="task-board-reason" title={row.reason} data-testid={'task-board-reason-'+row.runId}>{row.reason}</p>}
       {row.recoveryEvidence && (row.recoveryEvidence.captureIncomplete || row.recoveryEvidence.files?.length>0 || row.recoveryEvidence.unverifiedCount>0) &&
         <div className="task-board-recovery-evidence" data-testid={'task-board-recovery-evidence-'+row.runId}>
@@ -462,6 +472,8 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
         </li>)}
       </ul>}
       <div className="task-board-preview-actions">
+        {canRetry && <Button variant="primary" size="sm" disabled={pending} onClick={()=>onRetryStep(row)}
+          data-testid="task-board-retry-step" icon={<Icon name="retry" size={14}/>}>{row.recovery.retryLabel}</Button>}
         {showReReview && <Button variant="primary" size="sm" disabled={reReviewPending}
           onClick={()=>onReReview(row)} title={row.reReview.scriptId}
           data-testid="task-board-re-review">重新验证并复审</Button>}
@@ -482,6 +494,10 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
     <section className="task-board-preview-section" aria-labelledby="task-board-receipt-title" data-testid="task-board-receipt"
       data-record-id={receipt?.recordId}>
       <h3 id="task-board-receipt-title">验证回执</h3>
+      {row.outcome && <div className="run-outcome-line">
+        <RunOutcome board outcome={row.outcome} runId={row.runId} shown={receipt?[receipt.recordId]:[]}
+          onOpen={item=>onOpenReceipt(row,item.recordId,item.kind==='test' && item.state==='failed')}/>
+      </div>}
       {receipt?<>
         <div className="task-board-preview-meta">
           <Badge tone={receiptTones[receipt.state]}>{receiptStates[receipt.state] || '状态未确认'}</Badge>
@@ -506,7 +522,7 @@ function TaskPreview({api=window.agentDeck,row,onOpen,onOpenReceipt,onOpenConfli
               data-testid={copyAction.testId+'-status'}>{copyFeedback}</span>
           </>}
         </div>
-      </>:<p>暂无验证回执</p>}
+      </>:!row.outcome?.items.some(item=>item.kind==='test' || item.kind==='browser') && <p>暂无验证回执</p>}
     </section>
   </section>;
 }

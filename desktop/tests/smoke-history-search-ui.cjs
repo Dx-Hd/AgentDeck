@@ -1317,7 +1317,13 @@ async function verify() {
       const failureLabel=label+(kind==='test'?'（npm run test:search）':'')+'失败';
       await switchTo(legacyRun);
       assert.ok((await read('run-attention-'+legacyRun)).includes(failureLabel));
-      assert.match(await read('run-attention-'+legacyRun),new RegExp(other+'通过'));
+      // Archived tests without a workbench identity and exit code cannot
+      // substantiate a pass. Browser records have no process exit code.
+      const attention=await read('run-attention-'+legacyRun);
+      if(other==='项目测试') {
+        assert.match(attention,/项目测试待核实/);
+        assert.doesNotMatch(attention,/项目测试通过/);
+      } else assert.match(attention,/浏览器验证通过/);
       assert.equal(await read(link),failureLabel);
       assert.equal(await read('final-result-'+legacyRun,'tagName'),undefined);
       if(kind==='test') {

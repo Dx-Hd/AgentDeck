@@ -2,7 +2,8 @@
 
 const {diffRows,stepChanges,unlabeledDiffFile}=require('./diff-lines.cjs');
 const {acceptanceFor}=require('./delivery-remediation.cjs');
-const {requiredTestError,reviewContinuationError,reReviewTarget}=require('./project-verification.cjs');
+const {requiredTestError,reviewContinuationError,reReviewTarget,withWriteVersion}=require('./project-verification.cjs');
+const {runOutcome,receiptState,recoverySummary}=require('./run-outcome.cjs');
 const {ordinaryCollaboration,readOnlyExecutionNote,namedDraftOutcome,taskTitle,checklistView,pendingChecks}=require('./final-delivery-view.cjs');
 const {finalDeliveryPreview}=require('./automation-delivery-preview.cjs');
 const {verificationFailed,verificationKey,verificationLabel,verificationKind,reusablePreReviewReceipt,
@@ -304,9 +305,11 @@ function runEntry(run,edit,isLatest,project='') {
   if(!checklist && delivery?.state==='failed') {
     return {kind:'run',status:'review',panel:'delivery',detail:'需要复核交付条件',at:delivery.checkedAt};
   }
-  if(run.requiredTest && run.steps?.length && run.steps.every(step=>step.state==='completed')) {
-    const required=run.verifications?.findLast(item=>item?.required && item.scriptId===run.requiredTest);
-    if(required?.state!=='passed') {
+  if(run.requiredTest && (run.steps || []).every(step=>['completed','skipped'].includes(step.state))) {
+    const required=run.verifications?.findLast(item=>item?.kind==='test' && item.required && item.scriptId===run.requiredTest);
+    // Historical imports may have a completed run without a workbench test
+    // identity. Keep it in history and mark the evidence as unconfirmed.
+    if(required?.state!=='passed' || receiptState(required,withWriteVersion(run))==='stale') {
       return verificationReview(run,required,'需要复测本轮必跑测试');
     }
   }
@@ -415,7 +418,7 @@ function boundVerificationReceipt(run,entry) {
   return {
     recordId:receiptId(record,index),
     label:verificationLabel(record),
-    state:record.state==='passed' && record.exitCode!==0?'unknown':record.state || 'unknown',
+    state:record.state==='passed'?receiptState(record,withWriteVersion(run)):record.state || 'unknown',
     ...(durationMs!==null?{durationMs}:{}),
     ...(stageTimings.length?{stageTimings}:{}),
     ...(interrupted?{interruption:{
@@ -514,6 +517,11 @@ function getTaskBoard(threads,options,removedProjects=[],context=null) {
         ?{stepId,expectedAttempt}:undefined;
       const canSupplementReview=Boolean(reviewContinuation && reusablePreReviewReceipt(run,reviewStep));
       const conflictFallback=resolveConflictFallback(thread,run,entry,removed,context);
+      const recovery=stepId && kind==='run' && !recent?recoverySummary(run):null;
+      const canRetry=Boolean(recovery && recovery.stepId===stepId && entry.failedStep && !conflictFallback &&
+        !reReview && !run.needsVisualRevision && !thread.archivedAt && run===latest &&
+        !['device','relay'].includes(run.source?.kind) && !thread.runs.some(item=>['queued','running'].includes(item.state)));
+      const outcome=!recent && kind==='run' && (status==='attention' || status==='review')?runOutcome(withWriteVersion(run)):null;
       const runningProgress=runningProgressFor(run,entry);
       const executionStartedAt=validTime(run.startedAt);
       const executionFinishedAt=validTime(run.finishedAt);
@@ -525,6 +533,8 @@ function getTaskBoard(threads,options,removedProjects=[],context=null) {
         ...(recent && thread.runs.length>1?{round:runIndex+1}:{}),
         ...(kind==='visual'?{proposalId:edit.id}:{}),...(stepId?{stepId}:{}),...(panel?{panel}:{}),...(detail?{detail}:{}),...(recordId?{recordId}:{}),
         ...(reason?{reason}:{}),...(conflictFiles?.length?{conflictFiles}:{}),
+        ...(outcome?{outcome}:{}),
+        ...(recovery && recovery.stepId===stepId?{recovery:{...recovery,canRetry}}:{}),
         ...(recoveryEvidence?{recoveryEvidence}:{}),
         ...(runningProgress?{runningProgress}:{}),
         ...(executionDurationMs!==null?{executionDurationMs}:{}),
@@ -541,9 +551,11 @@ function getTaskBoard(threads,options,removedProjects=[],context=null) {
     const item=recentById.get(row.id);
     const verificationReceipt=item?boundVerificationReceipt(item.run,item.entry):undefined;
     const deliveryPreview=item?finalDeliveryPreview(item.thread,row.runId):null;
-    if(!verificationReceipt && !deliveryPreview) return row;
+    const outcome=item?runOutcome(withWriteVersion(item.run)):null;
+    if(!verificationReceipt && !deliveryPreview && !outcome) return row;
     return {
       ...row,
+      ...(outcome?{outcome}:{}),
       ...(verificationReceipt?{verificationReceipt}:{}),
       ...deliveryPreview,
     };

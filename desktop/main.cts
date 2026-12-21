@@ -59,6 +59,8 @@ const {ParallelWorkspaces} = require('./core/parallel-workspaces.cjs');
 const {ProposalWorkspaces} = require('./core/proposal-workspace.cjs');
 const {observeVisualTarget,observeFrame} = require('./core/visual-observation.cjs');
 const {version:packageVersion} = require('../package.json');
+declare const __AGENTDECK_BUILD__: string;
+const buildId=typeof __AGENTDECK_BUILD__==='string'?__AGENTDECK_BUILD__:'';
 const {buildSingleInstanceData,resolveSecondInstanceLaunch} = require('./core/single-instance-version.cjs');
 
 app.setName('AgentDeck');
@@ -124,7 +126,7 @@ function sendShortcut() {
   return store.settings.get('sendShortcut')==='ctrl+enter'?'ctrl+enter':'enter';
 }
 function workspaceSettings() {
-  return {appearance:appearance(),plugins:plugins?.snapshot() || [],workflows:workflows?.snapshot() || [],packs:packs?.snapshot() || [],
+  return {buildId,appearance:appearance(),plugins:plugins?.snapshot() || [],workflows:workflows?.snapshot() || [],packs:packs?.snapshot() || [],
     ...relayDisplay(),
     compatibility:compatibility?.snapshot() || {},automations:automations?.snapshot() || {rules:[]},startupPreference,
     nightPower:nightPower?.snapshot() ?? null,labs:labsPrefs?.read() ?? {deviceCollaboration:false,longGoals:false},closeBehavior:closeBehavior(),sendShortcut:sendShortcut(),
@@ -369,7 +371,13 @@ function registerHandlers() {
       return freeChat.start(value);
     },
     chatStop:(id:string)=>{freeChat.jobs.get(id)?.ctrl.abort();},
-    chatConvert:value=>freeChat.convert(value),
+    chatConvertPreview:async value=>{
+      if(value?.pick!==true) return freeChat.previewConversion(value);
+      const selected=await chooseDirectory();
+      return selected?freeChat.previewConversion(value,await directory(selected)):null;
+    },
+    chatConvertCancel:(ticket:string)=>freeChat.cancelConversion(ticket),
+    chatConvert:value=>freeChat.convert(value,selectLocalProject),
     chatRename:(ref:{id:string;title:string})=>freeChat.rename(ref?.id,ref?.title),
     chatDelete:(id:string)=>freeChat.remove(id),
     chatSetProject:(ref:{id:string;project:string})=>{
@@ -435,9 +443,9 @@ function registerHandlers() {
       roles:store.roles,
       tools:engine.tools,
     }),
-    taskBoardDelivery:(threadId:string,runId:string)=>{
+    taskBoardDelivery:(threadId:string,runId:string,includeOutcome=false)=>{
       if(typeof threadId!=='string' || !threadId || typeof runId!=='string' || !runId) return null;
-      return finalDeliveryCopy(store.threads.get(threadId),runId);
+      return finalDeliveryCopy(store.threads.get(threadId),runId,includeOutcome===true);
     },
     projectModelStatus:(project:string)=>{
       store.assertDispatchSettingsCurrent();
@@ -802,7 +810,7 @@ function registerHandlers() {
     ipcMain.handle('deck:'+method,(event,...args)=>{
       if(!window || event.sender!==window.webContents || event.senderFrame!==window.webContents.mainFrame) throw new Error('无法从此窗口调用。');
       if(!guarded.has(method)) return handle(...args);
-      const project=currentProject(method==='chatConvert'?undefined:args[0]?.threadId);
+      const project=method==='chatConvert'?freeChat.conversionTarget(args[0]).project:currentProject(args[0]?.threadId);
       store.relayLock.assert(project,method==='gitDeliveryCommit');
       const token=Symbol();
       guardedCalls.set(token,project);

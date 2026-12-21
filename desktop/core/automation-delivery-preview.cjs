@@ -3,6 +3,7 @@
 const {finalDeliveryView}=require('./final-delivery-view.cjs');
 const {acceptanceFor,hasGoalReply}=require('./delivery-answer.cjs');
 const {completedVerificationFailure,verificationLabel}=require('./verification-results.cjs');
+const {runOutcome}=require('./run-outcome.cjs');
 
 const previewLimit=160;
 const graphemes=new Intl.Segmenter();
@@ -62,7 +63,7 @@ function finalDeliveryPreview(thread,runId) {
   return {deliveryExcerpt,...(deliveryIdentityRef?{deliveryIdentity:deliveryIdentityRef}:{})};
 }
 
-function finalDeliveryCopy(thread,runId) {
+function finalDeliveryCopy(thread,runId,includeOutcome=false) {
   const reply=eligibleFinalDeliveryReply(thread,runId);
   const identity=deliveryIdentity(reply);
   if(!identity || typeof reply.output!=='string' || !reply.output.trim()) return null;
@@ -71,6 +72,8 @@ function finalDeliveryCopy(thread,runId) {
     runId,
     ...identity,
     output:reply.output,
+    ...(includeOutcome?{outcome:runOutcome(require('./project-verification.cjs').withWriteVersion(
+      thread.runs.find(item=>item.id===runId)))}:{}),
   };
 }
 

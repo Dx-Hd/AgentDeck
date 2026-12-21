@@ -3,6 +3,7 @@ import {namedDraftOutcome,checklistView,pendingChecks,verificationStatus} from '
 import {projectTeamKey} from '../core/project-team.cjs';
 import {resolveStepFailureDisplay} from '../core/provider-errors.cjs';
 import {verificationKind} from '../core/verification-results.cjs';
+import {latestWriteTime,isStaleAfterWrite,runOutcome} from '../core/run-outcome.cjs';
 
 const isActive=state=>state==='queued' || state==='running';
 
@@ -233,31 +234,6 @@ export function runTimingView(run,{now=Date.now()}={}) {
   return {total,entries:orderedEntries,stepTimings,hasLive};
 }
 
-function latestWriteTime(run) {
-  let latest=Math.max(run?.parallel?.applied?.at || 0,run?.parallel?.applied?.undo?.at || 0);
-  const steps=Array.isArray(run?.steps)?run.steps:[];
-  for(const step of steps) {
-    if(!step || step.access!=='write') continue;
-    const attempts=[step,...(Array.isArray(step.attemptHistory)?step.attemptHistory:[])];
-    for(const item of attempts) {
-      if(!item) continue;
-      if(Number.isFinite(item.startedAt)) latest=Math.max(latest,item.startedAt);
-      if(Number.isFinite(item.finishedAt)) latest=Math.max(latest,item.finishedAt);
-    }
-  }
-  return latest;
-}
-
-function isStaleAfterWrite(record,latestWriteAt) {
-  if(!record || !latestWriteAt) return false;
-  const preWriteAt=record.preReview?.lastWriteAt;
-  if(Number.isFinite(preWriteAt) && preWriteAt<latestWriteAt) return true;
-  const recordTime=Number.isFinite(record.startedAt)
-    ?record.startedAt
-    :(Number.isFinite(record.finishedAt)?record.finishedAt:0);
-  return recordTime>0 && recordTime<latestWriteAt;
-}
-
 function resolveBoundReceipt(run,steps,latestStep,pendingVerifications,latestWriteAt) {
   const verifications=Array.isArray(run.verifications)?run.verifications:[];
   if(!verifications.length) return {record:null,recordId:undefined};
@@ -282,12 +258,12 @@ function resolveBoundReceipt(run,steps,latestStep,pendingVerifications,latestWri
   if(run.state!=='cancelled' && typeof preId==='string' && preId) {
     const preIndex=verifications.findLastIndex(item=>item?.id===preId);
     const preRecord=preIndex>=0?verifications[preIndex]:null;
-    if(preRecord?.preReview && isPassedWorkbenchTest(preRecord) && !isStaleAfterWrite(preRecord,latestWriteAt)) {
+    if(preRecord?.preReview && isPassedWorkbenchTest(preRecord) && !isStaleAfterWrite(preRecord,latestWriteAt,run)) {
       return {record:preRecord,recordId:receiptId(preRecord,preIndex)};
     }
   }
 
-  if(latestStateRecord && !isStaleAfterWrite(latestStateRecord,latestWriteAt)) {
+  if(latestStateRecord && !isStaleAfterWrite(latestStateRecord,latestWriteAt,run)) {
     return {record:latestStateRecord,recordId:receiptId(latestStateRecord,latestStateIndex)};
   }
   return {record:null,recordId:undefined};
@@ -342,6 +318,9 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   const runningVerification=verifications.findLast(item=>item?.state==='running') || null;
   const checklist=checklistView(run);
   const pendingVerifications=pendingChecks(run,checklist);
+  const outcome=run.requiredTest?runOutcome(run):null;
+  const requiredGap=outcome?.needsTest && !pendingVerifications.length && !failedStep &&
+    outcome.items.find(item=>item.required && item.state!=='passed');
   const failedDelivery=run.deliveryChecks?.at(-1)?.state==='failed';
   const edit=run.proposalId && Array.isArray(thread.visualEdits)
     ?thread.visualEdits.find(item=>item?.id===run.proposalId)
@@ -371,6 +350,9 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   } else if(run.state==='interrupted' || failedStep?.state==='interrupted') {
     stageLabel='待处理 · 已中断';
     stageTone='danger';
+  } else if(requiredGap) {
+    stageLabel='待补项目测试';
+    stageTone='warning';
   } else if(run.state==='failed' || failedStep || unresolvedReviewStep || failedDelivery ||
       pendingVerifications.length>0 || run.needsVisualRevision || edit?.state==='failed') {
     const confirmed=resolveStepFailureDisplay(unresolvedReviewStep)?.kind==='review';
@@ -401,14 +383,18 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
   }
 
   const {record:boundReceipt,recordId:boundReceiptId}=resolveBoundReceipt(run,steps,latestStep,pendingVerifications,latestWriteAt);
-  const showChecklist=checklist && !isLive && (checklist.blocked ||
+  const showChecklist=checklist && !isLive && (checklist.blocked || !requiredGap &&
     run.state==='completed' && !pendingVerifications.length);
   const {receiptLabel,receiptTone,hasReceipt}=showChecklist
     ?{receiptLabel:checklist.blocked?verificationStatus[checklist.state]:checklist.detail,
       receiptTone:checklist.blocked?stageTone:'success',hasReceipt:Boolean(run.deliveryChecks?.length)}
-    :receiptDisplay(boundReceipt);
+    :requiredGap && !isLive
+      ?{receiptLabel:requiredGap.state==='stale'?'回执已过期':requiredGap.state==='missing'?'暂无回执':'待核实',
+        receiptTone:'warning',hasReceipt:Boolean(requiredGap.recordId)}
+      :receiptDisplay(boundReceipt);
   const targetId=showChecklist?checklist.items.find(item=>item.condition.required!==false &&
-    item.state===checklist.state && item.evidence?.verificationId)?.evidence.verificationId:boundReceiptId;
+    item.state===checklist.state && item.evidence?.verificationId)?.evidence.verificationId:
+    requiredGap && !isLive?requiredGap.recordId:boundReceiptId;
 
   const ran=Boolean(latestStep && latestStep.state!=='queued' &&
     (Number.isFinite(latestStep.startedAt) || latestStep.state==='completed'));
@@ -427,6 +413,7 @@ export function runStatusView(thread,{expectedProject='',now=Date.now()}={}) {
     actualModel,
     hasReceipt,
     receiptLabel,
+    receiptScope:showChecklist?'交付验收':requiredGap && !isLive?'必跑测试':boundReceipt?verificationKind(boundReceipt):'验证回执',
     receiptTone,
     timing,
     inspectTarget:{runId:run.id,stepId:latestStep?.id || null},

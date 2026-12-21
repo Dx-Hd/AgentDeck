@@ -13,6 +13,24 @@ async function makeTemp(prefix) {
   return fsp.mkdtemp(path.join(parent, prefix));
 }
 
+test('首次连接优先修复已安装的工具，区分检测、缺失、登录和握手错误', async () => {
+  const {onboardingStep}=await import('../ui/cli-onboarding.mjs');
+  const missing={id:'codex',path:'',available:false};
+  const claude={id:'claude-code',external:true,path:'claude.exe',available:false,canLogin:true,detail:'Claude Code 尚未登录，请先在 CLI 中配置账号或网关。'};
+  assert.equal(onboardingStep([]).state,'detecting');
+  assert.deepEqual(onboardingStep([missing]),{id:'codex',state:'missing'});
+  const step=onboardingStep([missing,claude]);
+  assert.equal(step.id,'claude-code');
+  assert.equal(step.state,'login');
+  assert.equal(step.canLogin,true);
+  assert.deepEqual(onboardingStep([missing,claude],'codex'),{id:'codex',state:'missing'});
+  assert.equal(onboardingStep([{...claude,canLogin:false}]).canLogin,false);
+  const installed={...missing,path:'codex.exe',detail:'未确认 Codex CLI 登录，请检查登录状态。'};
+  assert.equal(onboardingStep([installed]).state,'login');
+  assert.equal(onboardingStep([{...installed,detail:'Codex CLI 探测失败。等待程序响应超时。'}]).state,'configure');
+  assert.equal(onboardingStep([{...installed,available:true}]).state,'ready');
+});
+
 test('Engine.adaptInitialRoles rebinds unavailable default roles on fresh single-CLI profiles without touching dual-CLI or customized profiles', async t => {
   const root = await makeTemp('agentdeck-m1-roles-');
   t.after(() => fsp.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }));

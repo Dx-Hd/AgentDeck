@@ -58,6 +58,82 @@ test('projectless chat stays outside the team queue and hands off exactly once',
   assert.equal(count,1);
 });
 
+test('conversion preview leaves the active project untouched and dispatches the confirmed goal and context once',async t=>{
+  const {root,engine,store,free,talk}=await fixture(t);
+  const first=path.join(root,'first','app'),second=path.join(root,'second','app');
+  for(const dir of [first,second])await fs.mkdir(dir,{recursive:true});
+  const current=await engine.setProject(first);
+  const chat=await talk('讨论搜索提示');
+  const ref={id:chat.id,updated:chat.updated};
+  const empty=free.previewConversion(ref);
+  assert.equal(empty.project,'');
+  assert.equal(empty.ticket,undefined);
+  assert.throws(()=>free.previewConversion({...ref,project:second}),/工作台列表/);
+  const target=await fs.realpath(second);
+  const cancelled=free.previewConversion(ref,target);
+  free.cancelConversion(cancelled.ticket);
+  await assert.rejects(free.convert({...ref,project:target,ticket:cancelled.ticket,goal:'已取消'},()=>assert.fail('cancel switched project')),/任务草稿/);
+  const {project,ticket,context}=free.previewConversion(ref,target);
+  free.cancelConversion(cancelled.ticket);
+  assert.equal(project,target);
+  assert.equal(engine.project,current);
+  assert.deepEqual(store.selectedProjects,[current]);
+  assert.equal(store.threads.size,0);
+  let switches=0;
+  const select=(dir,listedOnly)=>{
+    switches++;
+    return engine.setProject(dir,{listedOnly});
+  };
+  const input={...ref,project,ticket,goal:'只读分析搜索页面，不修改文件。',acceptance:{replyContains:'结论'}};
+  await assert.rejects(free.convert({...input,project:current},select),/任务草稿/);
+  await assert.rejects(free.convert({...input,goal:'  '},select),/任务目标/);
+  assert.equal(switches,0);
+  engine.enqueue=()=>{};
+  const submitted=free.convert(input,select);
+  await assert.rejects(free.convert(input,select),/等待当前操作/);
+  const result=await submitted;
+  const thread=store.threads.get(result.threadId),run=thread.runs[0];
+  assert.equal(thread.project,target);
+  assert.equal(engine.project,target);
+  assert.equal(run.prompt,input.goal);
+  assert.equal(run.reviewOnly,true);
+  assert.equal(run.acceptance.replyContains,'结论');
+  assert.deepEqual(JSON.parse(run.chatContext),context);
+  assert.equal(free.read(chat.id).project,'');
+  await assert.rejects(free.convert(input,select),/任务草稿/);
+  const again={...input,updated:free.read(chat.id).updated};
+  const repeated=free.previewConversion(again);
+  const existing=await free.convert({...again,ticket:repeated.ticket},select);
+  assert.equal(existing.threadId,result.threadId);
+  assert.equal(store.threads.size,1);
+  assert.equal(switches,1);
+});
+
+test('conversion refuses stale previews after directory replacement or an intervening change to the conversation or team',async t=>{
+  const {root,engine,store,free,talk}=await fixture(t);
+  const dir=path.join(root,'project');
+  await fs.mkdir(dir);
+  const project=await engine.setProject(dir);
+  const chat=await talk('说明项目用途');
+  const ref={id:chat.id,updated:chat.updated,project,goal:'总结说明'};
+  const select=(dir,listedOnly)=>engine.setProject(dir,{listedOnly});
+  const preview=()=>({...ref,ticket:free.previewConversion(ref).ticket});
+  const replaced=preview();
+  await fs.rename(project,path.join(root,'moved'));
+  await fs.mkdir(project);
+  await assert.rejects(free.convert(replaced,select),/目录.*变化/);
+  const pending=preview();
+  await assert.rejects(free.convert(pending,async (...args)=>{
+    const selected=await select(...args);
+    store.roles=store.roles.map(r=>r.id==='developer'?{...r,access:'read'}:r);
+    return selected;
+  }),/团队配置已变化/);
+  const stale=preview();
+  await talk('换一个问题',chat.id);
+  await assert.rejects(free.convert(stale,select),/最新回复|对话.*已变化/);
+  assert.equal(store.threads.size,0);
+});
+
 test('blocked models and stopped turns cannot silently enter later context',async t=>{
   const {engine,free,talk,requests,ticket}=await fixture(t);
   const bad=await talk('blocked','','paid');

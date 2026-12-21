@@ -3,6 +3,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {historyProjectKey}=require('./history-project-key.cjs');
 const {checklistView}=require('./final-delivery-view.cjs');
+const {recoverySummary}=require('./run-outcome.cjs');
 
 const live=run=>run.state==='running' || run.state==='queued';
 
@@ -14,10 +15,12 @@ function summarize(thread) {
     firstRun.source={kind:'automation',id:first.source.id,name:first.source.name};
   }
   const latest=runs.at(-1);
+  const recovery=recoverySummary(latest);
   const checklist=latest && ['completed','failed'].includes(latest.state) && checklistView(latest);
   return {id,title,project,searchProjectKey:historyProjectKey(project),createdAt,updatedAt,runCount:runs.length,
     active:!!latest && (live(latest) || runs.some(live)),firstRun,
     latestRunState:latest?.state ?? null,
+    ...(recovery?{latestProblem:recovery.label}:{}),
     ...(thread.archivedAt?{archivedAt:thread.archivedAt}:{}),
     ...(checklist?{latestDeliveryState:checklist.state,latestDeliveryDetail:checklist.detail}:{})};
 }

@@ -217,6 +217,13 @@ function reviewWriteVersion(run) {
     .map(step=>[step.id,step.attempt || 1,step.startedAt,step.finishedAt,step.state]))).digest('hex');
 }
 
+// Pass the current version to the renderer without shipping the hashing
+// implementation or using a cached value from a persisted task.
+function withWriteVersion(run) {
+  return run.verifications?.some(record=>record?.preReview?.writeVersion)
+    ? {...run,currentWriteVersion:reviewWriteVersion(run)} : run;
+}
+
 function requiredTestError(run) {
   if(!run.requiredTest) return '';
   const result=run.verifications?.findLast(record=>record?.kind==='test' && record.required && record.scriptId===run.requiredTest);
@@ -994,4 +1001,4 @@ class ProjectVerification {
   }
 }
 
-module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,reReviewTarget,assertReReviewRole,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,savedReviewFreshnessError,claimedReviewKey};
+module.exports={ProjectVerification,requiredTestError,settleRequiredTest,resumedReviewVerification,reviewContinuationError,reReviewTarget,assertReReviewRole,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,withWriteVersion,savedReviewFreshnessError,claimedReviewKey};

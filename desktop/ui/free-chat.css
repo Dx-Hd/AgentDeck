@@ -46,8 +46,27 @@
 
 /* Transfer bar above composer */
 .free-transfer-bar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 8px; padding:6px 10px; border:1px solid var(--border-subtle); border-radius:12px; background:var(--sidebar); font-size:12px; }
-.free-transfer-label { display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary); margin-right:auto; }
-.free-transfer-bar select { color:var(--text-secondary); font:inherit; font-size:12px; height:28px; padding:0 6px; border:1px solid var(--border); border-radius:7px; background:var(--raised); max-width:min(210px,45vw); }
+.free-transfer-label { display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary); margin-right:auto; min-width:0; overflow-wrap:anywhere; }
+.plugin-dialog[data-testid="chat-convert-dialog"] { width:min(590px,calc(100vw - 40px)); max-height:min(88vh,740px); }
+.plugin-dialog[data-testid="chat-convert-dialog"] .plugin-dialog-actions { flex-wrap:wrap; }
+.free-convert-body { display:grid; grid-template-columns:minmax(0,1fr); gap:15px; font-size:13px; }
+.free-convert-row,.free-convert-copy { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:5px 12px; }
+.free-convert-row { margin-bottom:7px; }
+.free-convert-row label,.free-convert-row strong { font-weight:600; }
+.free-convert-row button { display:inline-flex; align-items:center; gap:5px; }
+.free-convert-row .compose-conditions { color:var(--text-secondary); padding:4px 8px; border-radius:6px; }
+.free-convert-row .compose-conditions.set { color:var(--accent); background:var(--accent-bg); }
+.free-convert-copy { margin-top:6px; color:var(--text-secondary); font-size:12px; }
+.free-convert-body p.free-convert-path { font-size:12px; white-space:pre-wrap; }
+.free-convert-body p.free-convert-origin { color:var(--warning); }
+.free-convert-body textarea { line-height:1.6; }
+.free-convert-body details summary { cursor:pointer; color:var(--text-secondary); }
+.free-convert-turn { padding:6px 0; border-bottom:1px solid var(--border-subtle); }
+.free-convert-turn p { white-space:pre-wrap; }
+.free-convert-plan { background:var(--sidebar); border-radius:10px; padding:10px 12px; }
+.free-convert-plan p { margin:0; }
+.free-convert-plan ul { padding-left:18px; margin:6px 0 0; color:var(--text-secondary); overflow-wrap:anywhere; }
+.free-convert-issue { flex:1 1 230px; font-size:12px; color:var(--danger); overflow-wrap:anywhere; }
 
 /* Footer project picker & access toggle */
 .free-footer { align-items:center; gap:6px; }

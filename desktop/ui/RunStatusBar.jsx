@@ -55,7 +55,7 @@ export default React.memo(function RunStatusBar({thread,project,onInspect,onVeri
       <Button variant="secondary" size="sm" className="run-status-action" data-testid="run-status-verification"
         onClick={()=>onVerification(view.verificationTarget.runId,view.verificationTarget.recordId)}
         icon={<Icon name="verify" size={14}/>}>
-        <span>验证回执</span>
+        <span>{view.receiptScope}</span>
         <Badge tone={view.receiptTone} size="sm" data-testid="run-status-receipt-badge">{view.receiptLabel}</Badge>
       </Button>
     </div>

@@ -293,8 +293,11 @@
 
 /* Use the same readable line length for the header, input, and messages. */
 .studio .chat-workspace { --reading-width: 886px; }
-.studio .chat-workspace.is-empty { --reading-width: 836px; padding-bottom: min(10vh,98px); }
-.studio .is-empty .transcript.empty { flex-direction: column; }
+.studio .chat-workspace.is-empty { --reading-width: 836px; padding-bottom: min(10vh,98px); justify-content: safe center; }
+/* Only the welcome content should shrink when the composer needs more height. */
+.studio .is-empty .transcript.empty { flex-direction: column; flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.studio .is-empty .transcript.empty > .welcome { flex: none; margin-block: 0; padding-block: 5px; }
+.studio .chat-workspace.is-empty:has(.cli-onboarding-card) { padding-bottom: 0; }
 .studio .welcome {
   flex-direction: row; align-items: center; justify-content: space-between;
   max-width: var(--reading-width); padding-inline: var(--reading-gutter);
@@ -307,6 +310,11 @@
   border: 0; border-radius: 8px; box-shadow: none;
 }
 .studio .starter.ui-buttonc:hover { color: var(--text); background: var(--hover); }
+.studio .is-empty .starter-options.first-task { gap: 7px; justify-content: flex-start; }
+.studio .starter-ready { display:inline-flex; align-items:center; gap:5px; color:var(--success); font-size:12px; margin-right:4px; }
+.studio .starter.ui-buttonc.starter-project { border:1px solid var(--border); color:var(--text); }
+.studio .starter.ui-buttonc.starter-sample { color:var(--on-accent); background:var(--accent); font-weight:600; }
+.studio .starter.ui-buttonc.starter-sample:hover { color:var(--on-accent); background:var(--accent-hover); }
 .studio .is-empty .composer-wrap { max-width:var(--reading-width); margin-top:12px; }
 .studio .composer-wrap { padding-bottom: 16px; }
 .studio .composer {

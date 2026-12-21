@@ -52,19 +52,29 @@ async function exerciseRunContext({project,useProvider,wait,read,click,mouse,set
       return run?.state==='running' && run;
     });
   }
-  async function message(value,action) {
+  async function message(value,action,target='steps') {
     await draft(value);
     await waitButton(action);
+    assert.equal(await read('supplement-recipient','value'),'steps','每次发送后恢复本轮后续步骤');
+    if(target!=='steps') {
+      await wait('接收对象可选',async()=> (await read('supplement-recipient','textContent'))?.includes(target==='next'?'下一轮':'开发工程师'));
+      await setField('supplement-recipient',target);
+      await wait('确认接收对象',async()=>await read('supplement-recipient','value')===target);
+    }
     await mouse(action);
     await wait('发送后清空输入',async()=>await text()==='');
   }
   const run=await sendTask(primary);
   const step=run.steps[0];
   try {
-    await message(immediate,'steer-supplement');
+    await message(immediate,'send-supplement','steer:'+step.id+':'+(step.attempt || 1));
     assert.deepEqual(steered,[immediate]);
-    await message(next,'queue-supplement');
+    await message(next,'send-supplement','next');
     await message(later,'send-supplement');
+    const held='这条要求暂不发送。';
+    await wait('可以选择接力前的执行对象',async()=>await read('supplement-recipient','disabled')===false);
+    await setField('supplement-recipient','steer:'+step.id+':'+(step.attempt || 1));
+    await draft(held);
     await waitButton('transfer-'+step.id);
     await mouse('transfer-'+step.id);
     const preview=await wait('接力前预览',()=>read('transfer-preview','textContent'));
@@ -79,6 +89,11 @@ async function exerciseRunContext({project,useProvider,wait,read,click,mouse,set
     assert.doesNotMatch(detail,/second\.txt/);
     assert.equal(calls[1].role.access,'read');
     assert.equal(calls[1].role.provider,'antigravity');
+    await wait('接力后原接收对象失效，不能静默转发',async()=>await read('supplement-recipient','value')==='' &&
+      await read('send-supplement','disabled')===true);
+    assert.equal(await text(),held);
+    await setField('supplement-recipient','steps');
+    await draft('');
     for(const note of [immediate,later]) assert.ok(calls[1].prompt.includes(note),note);
     assert.ok(!calls[1].prompt.includes(next));
     const [steer,queued,supplement]=(await byPrompt(primary)).supplements;

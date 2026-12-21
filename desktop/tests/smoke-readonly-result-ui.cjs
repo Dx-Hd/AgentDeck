@@ -832,6 +832,10 @@ async function verify() {
     assert.equal(await read('run-access-note-'+id),undefined,id);
   }
   const deliveries=[['single-analysis',singleDelivery],['multi-required-pass',summaryDelivery]];
+  const checkedDelivery=summaryDelivery+'\n\n工作台记录（本轮）\n审查通过 · 必跑测试通过（npm:test:review）';
+  await click('copy-outcome-multi-required-pass');
+  await wait('复制交付与本轮验证范围',async()=>await read('copy-delivery-status-multi-required-pass')==='已连同验证复制');
+  assert.equal(repairClipboardWrites.pop(),checkedDelivery);
   for(const [runId,body] of deliveries) {
     await click('copy-delivery-'+runId);
     await wait('对话复制交付 '+runId,async()=>await read('copy-delivery-status-'+runId)==='已复制');
@@ -1411,6 +1415,10 @@ async function verify() {
     assert.deepEqual(deliveryRequests.at(-1).args,[threadId,runId]);
   }
   assert.equal(deliveryRequests.length,deliveries.length);
+  await click('task-board-copy-outcome');
+  await wait('看板按同一轮复制验证与审查',async()=>await read('task-board-copy-delivery-status')==='已连同验证复制');
+  assert.equal(repairClipboardWrites.pop(),checkedDelivery);
+  assert.deepEqual(deliveryRequests.at(-1).args,[threadId,'multi-required-pass',true]);
 
   async function checkDelayedDelivery(changePreview) {
     const count=deliveryRequests.length;
