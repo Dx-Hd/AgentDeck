@@ -1,6 +1,8 @@
 # AgentDeck Windows 版本记录
 
-## Unreleased (Public Beta)
+## 2.6.0-beta.1
+
+- **发布日期**：2026-12-21（首个 Public Beta 公开测试版）
 
 - **新用户 5 分钟破冰与门面打磨（M1）**：未检测到 CLI 时在团队与自由对话首页展示 3 工具安装/登录引导卡并拦截空发送；全新单 CLI 环境自动绑定默认四职位到可用工具；侧栏默认展开并记住状态；宽屏恢复顶栏按钮文字；修复 Antigravity 未使用模型池导致顶栏误显 `0%` 的问题；重写面向公开用户的根 `README.md` 与随包快速开始。
 - **内置 Claude Code 一等公民支持（M2）**：自动发现原生 `claude.exe`、`@anthropic-ai/claude-code/cli.js` 及安全静态解析的 `claude.cmd` 入口；支持「一键连接」、内置 `auth login`、专属品牌图标与完整工具卡片。

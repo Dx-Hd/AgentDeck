@@ -127,6 +127,6 @@ jobs:
           ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notes | Set-Content -LiteralPath $notesFile -Encoding utf8
-          $args = @('release', 'create', $env:TAG, $env:ZIP_PATH, $env:SHA_PATH, '--title', "AgentDeck $env:TAG", '--notes-file', $notesFile)
-          if ($isPre) { $args += '--prerelease' }
-          gh @args
+          $ghArgs = @('release', 'create', $env:TAG, $env:ZIP_PATH, $env:SHA_PATH, '--title', "AgentDeck $env:TAG", '--notes-file', $notesFile)
+          if ($isPre) { $ghArgs += '--prerelease' }
+          gh @ghArgs
