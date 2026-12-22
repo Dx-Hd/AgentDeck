@@ -43,6 +43,7 @@ function testPlan(team,permission,hasPluginCommands,acceptance) {
     return permission.canPrepare?'草稿审查前必测 '+team.requiredTest:'不运行草稿测试';
   }
   const tests=[];
+  if(team?.smartQA && permission?.kind!=='round-read-only' && !hasPluginCommands) tests.push('智能验收 · 测试工程师实测后独立审查');
   const auto=permission?.kind!=='round-read-only' && !hasPluginCommands && team?.autoReviewTest;
   if(auto) {
     const timing=team.autoReviewTiming==='before-review'?'审查前':'审查待验证时补测';

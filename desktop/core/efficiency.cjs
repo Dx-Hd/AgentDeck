@@ -129,6 +129,7 @@ function samplesFor(thread,now) {
     const trusted=trustedHistory(run);
     const parts=[];
     for(const step of run.steps || []) {
+      if(step.localSummary) continue;
       const repair=!!(step.deliveryRemediation || step.repairOfStepId || step.goalRepair);
       for(const attempt of [...(step.attemptHistory || []),step]) {
         if(!attempt.startedAt && ['skipped','queued','cancelled','interrupted'].includes(attempt.state)) continue;

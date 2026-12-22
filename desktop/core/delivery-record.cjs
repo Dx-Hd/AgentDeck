@@ -193,6 +193,10 @@ function executionLines(run) {
   const rows=[];
   for(const step of Array.isArray(run.steps)?run.steps:[]) {
     if(!step || typeof step!=='object') continue;
+    if(step.localSummary) {
+      rows.push('工作台本地汇总 · 未调用经理模型');
+      continue;
+    }
     const history=(Array.isArray(step.attemptHistory)?step.attemptHistory:[]).filter(entry=>entry && typeof entry==='object');
     const current=step.role && typeof step.role==='object'
       ?{provider:step.role.provider,model:step.role.model,effort:step.role.effort}:undefined;

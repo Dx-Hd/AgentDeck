@@ -86,7 +86,9 @@ async function readText(absolute) {
   return result.bytes.includes(0)?null:result;
 }
 
-async function capture(root) {
+// The engine compares two captures within one write attempt. Reuse only bytes
+// that have been read and verified again. Ordinary callers still get strings.
+async function capture(root,{deferDecode=false,previous}={}) {
   const files = new Map();
   const hashes=new Map();
   const omitted=new Set();
@@ -104,7 +106,10 @@ async function capture(root) {
         const file=path.relative(root,pending[i]).split(path.sep).join('/');
         if(!row.value) {omitted.add(file);continue;}
         bytes+=row.value.bytes.length;
-        files.set(file,row.value.bytes.toString('utf8'));
+        const prior=previous?.files.get(file);
+        const data=row.value.bytes;
+        const same=deferDecode && Buffer.isBuffer(prior) && prior.equals(data);
+        files.set(file,deferDecode?(same?prior:data):data.toString('utf8'));
         hashes.set(file,row.value.hash);
       }
       pending.length=0;
@@ -136,7 +141,11 @@ function differences(a,b) {
   for (const name of names) {
     if (a.omitted?.has(name) || b.omitted?.has(name)) continue;
     if ((!a.files.has(name) && !a.complete) || (!b.files.has(name) && !b.complete)) continue;
-    const prev=a.files.get(name), next=b.files.get(name);
+    const from=a.files.get(name), to=b.files.get(name);
+    if(from===to) continue;
+    // Distinct malformed UTF-8 sequences may decode to the same text. Keep
+    // the display comparison separate from trackChanges' exact byte hashes.
+    const prev=from?.toString('utf8'), next=to?.toString('utf8');
     if (prev===next) continue;
     files.push(name);
     if (parts.length>=14) {excerpt=true;continue;}

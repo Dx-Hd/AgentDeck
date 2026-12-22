@@ -8,12 +8,13 @@ import FreeTaskDialog from './FreeTaskDialog.jsx';
 import PluginDialog from './PluginDialog.jsx';
 import DiffPatch from './DiffPatch.jsx';
 import SkillPicker,{SkillChips} from './SkillPicker.jsx';
+import {readChatUpdate} from './free-chat-update.mjs';
 import './free-chat.css';
 
 const errorText=e=>String(e.message||e).replace(/^.*?Error: /,'');
 const names=['codex','antigravity','claude-code'];
 
-function FreeReply({text}) {
+const FreeReply=React.memo(function FreeReply({text}) {
   const [expanded,setExpanded]=useState(false);
   const value=String(text || '');
   const long=value.length>2200;
@@ -23,7 +24,7 @@ function FreeReply({text}) {
       {expanded?'收起长回复':'展开完整回复'}<Icon name={expanded?'down':'chevron'} size={13}/>
     </button>}
   </>;
-}
+});
 
 function CopyReplyButton({text,api}) {
   const [copied,setCopied]=useState(false);
@@ -213,6 +214,12 @@ export default function FreeChat({
 
   useEffect(()=>{
     if(!id || !api) return;
+    let previous;
+    async function readLatest(){
+      const next=await readChatUpdate(api,id,previous);
+      previous=next.messages.at(-1)?.status==='running'?next:undefined;
+      return next;
+    }
     if(api.subscribeFreeChat) {
       let live=true,loadingRead=false,dirty=false;
       async function pull(){
@@ -221,7 +228,7 @@ export default function FreeChat({
         try {
           do {
             dirty=false;
-            const next=await api.chatRead(id);
+            const next=await readLatest();
             if(!live) return;
             setChat(next);
             if(next.messages.at(-1)?.status!=='running') onHistoryChange?.();
@@ -239,7 +246,7 @@ export default function FreeChat({
     let live=true,timer;
     async function poll(){
       try{
-        const next=await api.chatRead(id);
+        const next=await readLatest();
         if(!live)return;
         setChat(next);
         if(next.messages.at(-1)?.status==='running')timer=setTimeout(poll,450);

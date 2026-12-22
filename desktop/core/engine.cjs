@@ -1,7 +1,6 @@
 'use strict';
 
 const {randomUUID} = require('node:crypto');
-const fs=require('node:fs/promises');
 const os=require('node:os');
 const path=require('node:path');
 const {version}=require('../../package.json');
@@ -11,6 +10,7 @@ const {builtinProvider} = require('./store.cjs');
 const {projectThreads}=require('./project-threads.cjs');
 const P = require('./planning.cjs');
 const H = require('./handoff.cjs');
+const QA = require('./smart-qa.cjs');
 const V = require('./visual-edits.cjs');
 const {antigravityFailure}=require('./antigravity-provider.cjs');
 const {AntigravityQuotaIndex}=require('./antigravity-quota.cjs');
@@ -31,21 +31,23 @@ const {confirmedCost}=require('./efficiency.cjs');
 const {dispatchGuard}=require('./device-routing.cjs');
 const goals=require('./goal-execution.cjs');
 const {timeState:goalTime,endsAt:goalDeadline}=require('./goal-clock.cjs');
-const {createGoal,goalReport,overview:goalOverview}=require('./workflow-goal.cjs');
+const {createGoal,overview:goalOverview}=require('./workflow-goal.cjs');
 const {HistoryProjection}=require('./history-projection.cjs');
 const {hasSubmission,queuedRun,pendingQueue,supplementText}=require('./run-supplements.cjs');
 const {asideSnapshot,transferCheck,verificationRef}=require('./run-context.cjs');
 const {captureExperience,bindExperience,assertSessionExperience,sameReferences,markExperienceText}=require('./experience-context.cjs');
-const {settleRequiredTest,reviewContinuationError,reReviewTarget,assertReReviewRole,resumedReviewVerification,automaticReviewStep,skipReviewOnClose,reviewWriteVersion,withWriteVersion}=require('./project-verification.cjs');
+const {settleRequiredTest,reviewContinuationError,reReviewTarget,assertReReviewRole,resumedReviewVerification,automaticReviewStep,skipReviewOnClose,reviewWriteVersion}=require('./project-verification.cjs');
 const {ordinaryCollaboration,pendingChecks}=require('./final-delivery-view.cjs');
 const {verificationLabel}=require('./verification-results.cjs');
 const {savedReviewWorkspaceKey}=require('./saved-review-files.cjs');
 const {resolveDiffReview}=require('./diff-review.cjs');
-const {automationDeliveryPlan,saveAutomationDeliveryRecord}=require('./delivery-record.cjs');
+const engineTools=require('./engine-tools.cjs');
+const {threadDetail}=require('./thread-detail.cjs');
+const archive=require('./automation-archive.cjs');
 const {checkCodexQuota}=require('./codex-provider.cjs');
 const {projectTeamKey,isRequiredTestId}=require('./project-team.cjs');
 const {resolveDispatchPermissions,canPrepareNamedDraft}=require('./dispatch-permissions.cjs');
-const {validateQuickDevelopReview}=require('./quick-develop-review.cjs');
+const {validateQuickDevelopReview,quickSteps,localReviewSummary}=require('./quick-develop-review.cjs');
 const {namedBrowserReceipts,namedBrowserReviewError,namedBrowserPrompt,pendingNamedReview}=require('./named-browser-receipts.cjs');
 
 const live = state => state === 'running' || state === 'queued';
@@ -56,16 +58,6 @@ function queuedDeadline(run) {
   if(run.state!=='queued' || run.goal?.state!=='queued') return Infinity;
   const {left}=goalTime(run);
   return Number.isFinite(left)?Math.min(goalDeadline(run),Date.now()+Math.ceil(left)):0;
-}
-
-function parallelOverview(parallel) {
-  const {review,checks,...state}=parallel;
-  const overview={...state,checks:(checks || []).map(({log,...check})=>check)};
-  if(review) {
-    const {diff,branches,...files}=review;
-    overview.review={...files,branches:(branches || []).map(({diff,...branch})=>branch)};
-  }
-  return overview;
 }
 
 function createStep(role,kind,goal,dependsOn=[],readOnly=false) {
@@ -102,6 +94,21 @@ function roleForDerivedStep(run,step) {
   return step.role;
 }
 
+function canAcceptCompletion(run,step,receipt) {
+  if(!P.ordinaryProjectRun(run) || run.goal || run.reviewOnly || step.kind!=='work' || step.handoff ||
+     step.access!=='write' || step.parentStepId || step.branchAcceptance || step.deliveryRemediation ||
+     run.source && !['followup','automation'].includes(run.source.kind)) return false;
+  // A model completion is not an acceptance verdict. Require an outstanding independent check.
+  return run.steps.some(s=>s.kind==='review' && s.access==='read' && s.state==='queued' &&
+    P.upstream(run,s).includes(step));
+}
+function recordCompletion(step,receipt,raw) {
+  step.receiptRecovery={...receipt.recovery,at:now(),attempt:step.attempt || 1};
+  step.output=receipt.reply;
+  step.rawOutput=raw;
+  step.detail='已恢复完成回执，保留已交付的改动，继续后续检查。';
+}
+
 class Engine {
   constructor(store, adapters, onChange=()=>{}, proposals=null, observeVisual=null) {
     this.store=store; this.adapters=adapters; this.onChange=onChange;
@@ -135,121 +142,15 @@ class Engine {
     return Boolean(this.pending.length || this.active.size || this.contextJobs.size || this.criteriaSuggestions.size ||
       this.commits.size || this.deliveryJobs.size || this.deliveryRecordJobs.size);
   }
-  adaptInitialRoles() {
-    if(this.store.settings.has('roles') || this.store.settings.has('initialRolesAdaptedV1')) return false;
-    if(this.store.threads?.size>0) return false;
-    const available=this.tools.filter(tool=>tool && tool.available);
-    if(!available.length) return false;
-    const availableIds=new Set(available.map(tool=>tool.id));
-    if(this.store.roles.every(role=>availableIds.has(role.provider))) {
-      this.store.set('initialRolesAdaptedV1',true);
-      return false;
-    }
-    const writable=available.find(tool=>!tool.access || tool.access.includes('write'));
-    const readable=writable || available[0];
-    let changed=false;
-    const nextRoles=this.store.roles.map(role=>{
-      if(availableIds.has(role.provider)) return role;
-      const fallback=role.access==='write'?writable:readable;
-      if(!fallback) return role;
-      changed=true;
-      return {...role,provider:fallback.id,model:'',effort:''};
-    });
-    if(changed) {
-      this.store.set('roles',nextRoles);
-      this.store.roles=nextRoles;
-    }
-    this.store.set('initialRolesAdaptedV1',true);
-    return changed;
+  adaptInitialRoles() {return engineTools.adaptInitialRoles(this);}
+  refreshTools() {return engineTools.refreshTools(this);}
+  readCodexRateLimits(request,cwd) {return engineTools.readCodexRateLimits(this,request,cwd);}
+  cancelCodexRateLimits(id) {return engineTools.cancelCodexRateLimits(this,id);}
+  readAutomationCodexQuota(cwd,signal,reservePercent,expectedBinary) {
+    return engineTools.readAutomationCodexQuota(this,cwd,signal,reservePercent,expectedBinary);
   }
-  async refreshTools() {
-    const revision=++this.toolRefresh;
-    this.catalogs.clear();
-    if(this.autoDiscoverBundled && typeof this.adapters.autoDiscoverBundled==='function') {
-      try {await this.adapters.autoDiscoverBundled();} catch {}
-    }
-    const tools=await this.adapters.probeTools(this.overrides);
-    if(revision===this.toolRefresh) {
-      if(this.codexRateRead && this.codexRateRead.binary!==tools.find(tool=>tool.id==='codex')?.path) this.cancelCodexRateLimits();
-      this.tools=tools;
-      if(this.autoAdaptInitialRoles) this.adaptInitialRoles();
-      this.onChange();
-    }
-    return this.tools;
-  }
-  readCodexRateLimits({id, path: expectedPath}, cwd) {
-    if(this.closing || typeof id!=='string' || !id || id.length>80) return {status:'cancelled'};
-    const binary=this.adapters.findBinary('codex',this.overrides.codex);
-    if(!binary || binary!==expectedPath) return {status:'unavailable'};
-    const previous=this.codexRateRead;
-    if(previous && !previous.controller.signal.aborted && previous.binary===binary && previous.id===id) return previous.promise;
-    this.cancelCodexRateLimits();
-    const controller=new AbortController();
-    const job={id,binary,controller};
-    job.promise=Promise.resolve(previous?.promise).catch(()=>{}).then(async()=>{
-      if(controller.signal.aborted) return {status:'cancelled'};
-      const result=await this.adapters.readCodexRateLimits({binary,cwd,signal:controller.signal});
-      return controller.signal.aborted?{status:'cancelled'}:result;
-    }).finally(()=>{if(this.codexRateRead===job) this.codexRateRead=null;});
-    this.codexRateRead=job;
-    return job.promise;
-  }
-  cancelCodexRateLimits(id) {
-    const job=this.codexRateRead;
-    if(job && (id===undefined || job.id===id)) job.controller.abort();
-    return job?.promise;
-  }
-  async readAutomationCodexQuota(cwd,signal,reservePercent,expectedBinary) {
-    if (this.closing || signal.aborted) return {status:'cancelled'};
-    const override=this.overrides.codex;
-    const resolveCodex=()=>this.adapters.findBinaryAsync
-      ?this.adapters.findBinaryAsync('codex',override)
-      :this.adapters.findBinary('codex',override);
-    const binary=await resolveCodex();
-    if (!binary || (expectedBinary !== undefined && binary !== expectedBinary)) return {status:'unavailable'};
-    const result=await this.adapters.readCodexRateLimits({binary,cwd,signal,reservePercent});
-    if (this.closing || signal.aborted) return {status:'cancelled'};
-    return override===this.overrides.codex && binary===(await resolveCodex())?result:{status:'unavailable'};
-  }
-  async listModels(provider,threadId,isolated=false,projectDirectory) {
-    if(this.closing) throw new Error('应用正在关闭。');
-    if(!this.store.hasProvider(provider)) throw new Error('执行工具无效。');
-    const project=isolated?'':projectDirectory ?? (threadId ? this.store.threads.get(threadId)?.project : this.project);
-    if(!project&&!isolated && builtinProvider(provider)) throw new Error('请先选择一个项目。');
-    const overrides=this.overrides;
-    let expectedBinary, expectedFingerprint;
-    if(provider==='codex' && overrides.codex) {
-      if(this.adapters.resolveModelBinary) {
-        const resolution=await this.adapters.resolveModelBinary(provider,overrides.codex);
-        if(!resolution) throw new Error('未找到 Codex CLI，无法读取模型。');
-        expectedBinary=resolution.path;
-        expectedFingerprint=resolution.fingerprint;
-      } else expectedBinary=this.adapters.findBinary?.(provider,overrides.codex);
-    }
-    if(this.closing) throw new Error('应用正在关闭。');
-    const key=JSON.stringify([provider,project,overrides[provider] || '',this.adapters.providerRevision?.(provider) || '',isolated,expectedBinary,expectedFingerprint]);
-    const entry=this.catalogs.get(key);
-    if(entry && entry.expires>now()) return entry.promise;
-    for(const [id,item] of this.catalogs) if(item.expires<=now()) this.catalogs.delete(id);
-    const controller=new AbortController();
-    this.catalogRequests.add(controller);
-    const promise=Promise.resolve().then(async()=>{
-      const temporary=isolated?await fs.mkdtemp(path.join(os.tmpdir(),'agentdeck-models-')):'';
-      try {
-        controller.signal.throwIfAborted();
-        return await this.adapters.listModels({provider,project:temporary||project,overrides,signal:controller.signal,expectedBinary,expectedFingerprint});
-      } finally {
-        if(temporary&&path.dirname(path.resolve(temporary))===path.resolve(os.tmpdir())&&path.basename(temporary).startsWith('agentdeck-models-')) {
-          await fs.rm(temporary,{recursive:true,force:true,maxRetries:3,retryDelay:100});
-        }
-      }
-    });
-    this.catalogs.set(key,{promise,expires:now()+5*60*1000});
-    try { return await promise; }
-    catch(error) {
-      if(this.catalogs.get(key)?.promise===promise) this.catalogs.delete(key);
-      throw error;
-    } finally { this.catalogRequests.delete(controller); }
+  listModels(provider,threadId,isolated=false,projectDirectory) {
+    return engineTools.listModels(this,provider,threadId,isolated,projectDirectory);
   }
   projectChoice(dir,listedOnly) {
     const key=projectTeamKey(dir);
@@ -422,30 +323,7 @@ class Engine {
     if(!this.stopped) this.onChange(threadId);
     return {ok:true,threadId};
   }
-  threadDetail(threadId,lightParallel=true) {
-    const thread=this.store.threads.get(threadId);
-    if(!thread) return null;
-    const {sessionContexts,...visibleThread}=thread;
-    return {...visibleThread,contextAction:this.contextJobs.get(threadId)?.action,
-      ...(this.storageErrors.has(threadId)?{storageError:this.storageErrors.get(threadId)}:{}),
-      projectBusy:this.busyProjects.has(thread.project?.toLowerCase()),
-      visualEdits:(thread.visualEdits || []).map(({reviewDiff,...edit})=>edit),
-      runs:thread.runs.map(({roles,deliveryRecordBody,deliveryRecordProof,experiencePlan,modelPlans,...run})=>{
-        const acceptance=acceptanceFor(run);
-        const controls=run.steps.flatMap(step=>{
-          const control=this.stepControls.get(step.id);
-          return control?[{step,control}]:[];
-        });
-        return {...withWriteVersion(run),...(run.goal?{goal:goalReport(thread,{...run,roles,modelPlans},this)}:{}),...(lightParallel && run.parallel?{parallel:parallelOverview(run.parallel)}:{}),
-          ...(controls.length?{supplementLocks:[...new Set(controls.flatMap(({control})=>control.supplementIds))],
-            steerSteps:controls.filter(({control})=>control.steer && !control.signal.aborted).map(({step})=>({id:step.id,roleName:step.roleName,attempt:step.attempt || 1}))}:{}),
-          ...(acceptance?{acceptance,deliveryActions:this.deliveryActions(thread,run)}:{}),
-          steps:run.steps.map(step=>{
-            const {role,...visible}=step;
-            return {...visible,requestedProfile:requestedProfile(step),...contextView(thread,run,step)};
-          })};
-      })};
-  }
+  threadDetail(threadId,lightParallel=true) {return threadDetail(this,threadId,lightParallel);}
   snapshot(lightParallel=false) {
     const threads=Array.from(this.store.threads.values()).sort((a,b)=>b.updatedAt-a.updatedAt);
     return {...this.globals(),threads:threads.map(thread=>this.threadDetail(thread.id,lightParallel))};
@@ -494,55 +372,10 @@ class Engine {
     else this.onChange(thread.id);
     if(archive && !streams) this.archiveAutomationDeliveries(thread);
   }
-  archiveAutomationDeliveries(thread) {
-    if(this.closing) return;
-    for(const run of thread.runs) {
-      if(this.deliveryRecordJobs.has(run)) continue;
-      const plan=automationDeliveryPlan(thread,run);
-      if(!plan) continue;
-      void this.writeAutomationDelivery(thread,run,plan).catch(error=>{
-        console.error('交付记录回执保存失败：',errorText(error));
-      });
-    }
-  }
-  writeAutomationDelivery(thread,run,plan) {
-    const previous=run.deliveryRecord,body=run.deliveryRecordBody,oldProof=run.deliveryRecordProof;
-    const retry=previous?.state==='failed';
-    const grant=retry?deliveryGrant(plan.directory):run.source.deliveryGrant ?? null;
-    const job=saveAutomationDeliveryRecord(thread,plan,{retry,body,grant,relayLock:this.store.relayLock}).then(({body:failedBody,proof,...receipt})=>{
-      if(!retry) run.deliveryRecord=receipt;
-      else if(receipt.state==='saved') run.deliveryRecord={...receipt,originalError:previous.error};
-      else run.deliveryRecord={...previous,retryError:receipt.error};
-      if(receipt.state==='saved') run.deliveryRecordProof=proof;
-      if(failedBody===undefined) delete run.deliveryRecordBody;
-      else run.deliveryRecordBody=failedBody;
-      try {this.persistThread(thread,undefined,{archive:!retry});}
-      catch(error) {
-        if(previous) run.deliveryRecord=previous;
-        else delete run.deliveryRecord;
-        if(oldProof===undefined) delete run.deliveryRecordProof;
-        else run.deliveryRecordProof=oldProof;
-        if(body===undefined) delete run.deliveryRecordBody;
-        else run.deliveryRecordBody=body;
-        throw error;
-      }
-      return run.deliveryRecord;
-    }).finally(()=>this.deliveryRecordJobs.delete(run));
-    this.deliveryRecordJobs.set(run,job);
-    return job;
-  }
-  retryAutomationDeliveryRecord(ref={}) {
-    if(this.closing) throw new Error('应用正在关闭。');
-    const {thread,run}=this.resolve(ref);
-    if(run.deliveryRecord?.state==='saved') return run.deliveryRecord;
-    const plan=automationDeliveryPlan(thread,run,{retry:true});
-    if(!plan) throw new Error('这一轮没有可重新保存的失败交付记录。');
-    return this.deliveryRecordJobs.get(run) || this.writeAutomationDelivery(thread,run,plan);
-  }
-  async recoverAutomationDeliveryRecords() {
-    for(const thread of this.store.threads.loaded?.() || this.store.threads.values()) this.archiveAutomationDeliveries(thread);
-    await Promise.allSettled(this.deliveryRecordJobs.values());
-  }
+  archiveAutomationDeliveries(thread) {return archive.archiveAutomationDeliveries(this,thread,errorText);}
+  writeAutomationDelivery(thread,run,plan) {return archive.writeAutomationDelivery(this,thread,run,plan);}
+  retryAutomationDeliveryRecord(ref={}) {return archive.retryAutomationDeliveryRecord(this,ref);}
+  recoverAutomationDeliveryRecords() {return archive.recoverAutomationDeliveryRecords(this);}
   save(thread,options) {
     if (this.stopped) return;
     thread.updatedAt=now(); this.persistThread(thread,undefined,options);
@@ -615,7 +448,7 @@ class Engine {
       return [...new Set(valid.map(item=>item.trim()))].slice(0,20);
     } finally {this.criteriaSuggestions.delete(root);this.deliveryJobs.delete(job);}
   }
-  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview,skillIds}={},source=null,chat=null) {
+  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview,localSummary,skillIds}={},source=null,chat=null) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
     text=text.trim();
     const cleanSkillIds=Array.isArray(skillIds)?[...new Set(skillIds.filter(id=>typeof id==='string').map(id=>id.trim()).filter(id=>id && id.length<=64))].slice(0,3):[];
@@ -642,7 +475,7 @@ class Engine {
       if(!check.ok) throw new Error(check.error);
     }
     const ordered=!isQuick && developThenReview===true && named.includes('developer') && named.some(id=>P.isReviewRole(roles.find(role=>role.id===id)));
-    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context,cleanSkillIds);
+    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context,cleanSkillIds,localSummary===true);
   }
   async askAside({threadId,runId,text,afterStop=false}={}) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的独立提问。');
@@ -711,7 +544,10 @@ class Engine {
       }
     }
     thread.title=source.name.slice(0,100);
-    return this.startRun(thread,text,roles,named,null,{...source,acceptance:normalizeAcceptance(source.acceptance)});
+    const ordered=named.includes('developer') && named.includes('reviewer') &&
+      require('./self-development.cjs').isSelfDevelopment(thread.project);
+    return this.startRun(thread,text,roles,named,null,{...source,acceptance:normalizeAcceptance(source.acceptance)},
+      undefined,null,null,ordered);
   }
   previewGoal(workflow,input) {
     const config=goals.prepareGoal(this,workflow,input);
@@ -761,7 +597,7 @@ class Engine {
     thread.title=workflow.name.slice(0,100);
     return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,{...workflow,goal:config});
   }
-  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext,skillIds=[]) {
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext,skillIds=[],localSummary=false) {
     this.store.assertProjectAvailable(thread.project);
     goals.assertCanAppend(thread);
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
@@ -788,6 +624,8 @@ class Engine {
         throw new Error('当前任务不符合快速开发后审查条件。');
       }
       run.quickDevelopReview=true;
+      if(localSummary && !source && !criteria && !modelOverrides?.manager && !run.skillIds && !chatContext)
+        run.localSummaryRequested=true;
       run.developThenReview=true;
       run.handoffVersion=0;
     } else if(developThenReview || namedRequest?.eligible) run.developThenReview=true;
@@ -857,17 +695,7 @@ class Engine {
       edit.runId=run.id;
       run.steps.push(createStep(effectiveRoles.find(role=>role.id===edit.roleId),'work',text,[],run.reviewOnly));
     } else if(quickDevelopReview) {
-      const devRole=effectiveRoles.find(role=>role.id==='developer');
-      const revRole=effectiveRoles.find(role=>requested.includes(role.id) && P.isReviewRole(role));
-      const managerRole=effectiveRoles.find(role=>role.id==='manager');
-      if(!devRole || devRole.access!=='write' || !revRole || !managerRole) {
-        throw new Error('快速开发后审查需要可用的写入开发职位、单个审查职位和项目经理。');
-      }
-      const devStep=createStep(devRole,'work',text,[],false);
-      devStep.noDelegation=true;
-      const revStep=createStep(revRole,'review','独立核对原始需求、开发交付物与工作台测试回执。',[devStep.id],true);
-      const summaryStep=createStep(managerRole,'summary','汇总各职位实际完成的工作、产物和验证结果',[devStep.id,revStep.id],true);
-      run.steps.push(devStep,revStep,summaryStep);
+      run.steps=quickSteps(run,createStep);
     } else if(named.length===1 && requested.length===1) {
       run.steps.push(createStep(effectiveRoles.find(role=>role.id===requested[0]),'work',text,[],run.reviewOnly));
     } else if(run.noDelegation && !requested.length) {
@@ -875,6 +703,8 @@ class Engine {
     } else {
       run.steps.push(createStep(effectiveRoles.find(role=>role.id==='manager'),'plan','理解需求并安排职位',[],true));
     }
+    QA.enable(run,team,this.tools);
+    QA.ensureReview(run,createStep);
     routing.captureGroups(this.store,team,run,modelOverrides,this,thread.project);
     if(workflow?.goal) createGoal(run,workflow.goal,createStep);
     captureExperience(this.store,thread.project,run,thread.id);
@@ -1104,7 +934,9 @@ class Engine {
     } else this.store.assertDispatchSettingsCurrent?.();
     if(run.source?.kind==='automation' && run.source.trigger!=='manual' && !run.goal?.resumedByUserAt &&
         this.isAutomationPaused?.(run.source.id)) throw new Error('自动化已暂停或移除，未继续派发。');
-    const current=this.store.projectRoles(thread.project).find(role=>role.id===step.roleId);
+    const current=step.qaFor && run.smartQA && step.roleId===QA.tester.id && step.access==='read' &&
+      step.role.provider==='codex' && this.store.projectTeam(thread.project)?.smartQA
+      ?QA.tester:this.store.projectRoles(thread.project).find(role=>role.id===step.roleId);
     // Pre-team ordinary runs kept the explicit grant only on the step.
     const original=run.roles===undefined && !run.source && !run.goal && !run.workflow
       ?step.role:run.roles?.find(role=>role.id===step.roleId);
@@ -1683,6 +1515,32 @@ class Engine {
     step.reviewVerificationId=record.id;
     record.reviewContinuation.state='resumed';
   }
+  recoverReceipt(ids) {
+    const {thread,run,step}=this.retryTarget(ids);
+    if(run.state!=='failed' || step.state!=='failed' || !run.handoffVersion || run.source || !P.ordinaryProjectRun(run) ||
+        step.error!=='职位的委派回执不完整，请重试该步骤。' || step.receiptRecovery ||
+        run.steps.some(s=>s!==step && !['completed','queued'].includes(s.state)) ||
+        !run.steps.some(s=>s.state==='queued' && s.dependsOn.includes(step.id))) return false;
+    const receipt=H.recoverCompletion(step.output,step);
+    if(!receipt || !canAcceptCompletion(run,step,receipt)) return false;
+    this.assertDispatch(thread,run,step,new AbortController().signal);
+    const old={...step},saved={...run},updatedAt=thread.updatedAt;
+    recordCompletion(step,receipt,step.output);
+    step.receiptRecovery.previousError=step.error;
+    step.error='';step.failure=undefined;step.state='completed';
+    run.state='queued';run.error='';run.finishedAt=undefined;
+    let persisted=false;
+    try { this.save(thread,{onPersisted:()=>{persisted=true;}}); }
+    catch(error) {
+      if(!persisted) {
+        for(const key of Object.keys(step)) if(!Object.hasOwn(old,key)) delete step[key];
+        Object.assign(step,old);Object.assign(run,saved);thread.updatedAt=updatedAt;
+      }
+      throw error;
+    }
+    this.enqueue(thread,run);
+    return true;
+  }
   retry(ids, continuation) {
     const reReview=continuation?.reReview===true;
     const target=this.retryTarget(ids,reReview),{thread,run,step}=target;
@@ -1778,6 +1636,12 @@ class Engine {
     const edit=run.proposalId?V.getEdit(thread,run.proposalId):null;
     if(edit) {
       if(edit.runId!==run.id || edit.state!=='failed' || this.commits.has(edit.id)) throw new Error('这条试改已处理，无法重复执行。');
+    }
+    if(!continuation && !replacement && !projectConflictFallback && !evidenceMode && !edit &&
+        !run.source && step.access==='write' && step.state==='failed' && step.error==='职位的委派回执不完整，请重试该步骤。' &&
+        P.ordinaryProjectRun(run) && !run.goal && !step.parentStepId && run.steps.some(s=>s.kind==='review' && s.state==='queued')) {
+      if(this.recoverReceipt(ids)) return;
+      throw new Error('无法确认唯一的完成回执，已保留现场，未重复开发。请核对改动后再决定是否换模型重试。');
     }
     const saved=continuation?.saved && continuation.record;
     const previous=saved && {step:structuredClone(step),state:run.state,error:run.error,finishedAt:run.finishedAt,
@@ -2089,12 +1953,23 @@ class Engine {
       let ready=run.steps.filter(s=>s.state==='queued' && s.dependsOn.every(id=>run.steps.find(other=>other.id===id)?.state==='completed'));
       // A write that needs an unfinished review belongs to a later phase.
       // Let all other queued writes finish before dispatching this phase's reviews.
-      if(preReviewEnabled && ready.some(recovery.isProjectReviewStep) &&
+      if((preReviewEnabled || run.smartQA) && ready.some(recovery.isProjectReviewStep) &&
           run.steps.some(step=>step.access==='write' && step.state==='queued' &&
             !P.upstream(run,step).some(item=>recovery.isProjectReviewStep(item) && item.state!=='completed'))) {
         ready=ready.filter(step=>!recovery.isProjectReviewStep(step));
       }
       if(!ready.length) break;
+      if(run.smartQA && !savedReviewMode && !reReviewReceipt) {
+        const review=ready.find(s=>s.kind==='review' && !s.qaStepId);
+        if(review) {
+          QA.insertTest(run,review,createStep);
+          this.save(thread);
+          continue;
+        }
+        // A repair can invalidate another review's evidence. Settle one gate at a time.
+        const gate=ready.find(s=>s.qaFor || s.qaStepId);
+        if(gate) ready=[gate];
+      }
       const reserved=ready.find(step=>recovery.eventFor(run,step)?.status==='reserved');
       const first=reserved || ready[0], seen=new Set();
       const reReviewStep=reReviewReceipt && ready.find(step=>step.id===reReviewReceipt.reviewContinuation.stepId);
@@ -2152,6 +2027,8 @@ class Engine {
     if(signal.aborted || (run.parallel && this.closing)) {
       for(const s of run.steps) if(live(s.state)) {s.state='cancelled';s.detail='已停止';recovery.finishEvent(run,s);}
       run.state='cancelled';run.error='已停止派活。已完成的交付已保存。';
+    } else if(run.smartQA && run.qaBlocked) {
+      run.state='failed';run.error=run.qaBlocked;
     } else if(run.steps.every(s=>s.state==='completed')) {
       const afterRequired=isChecklist(criteria) && run.requiredTest;
       const evidence=criteria && !run.namedDraft && !afterRequired?
@@ -2235,7 +2112,7 @@ class Engine {
     return undefined;
   }
   addPlan(run,step,result,experience) {
-    const {reply,tasks}=P.validatePlan(P.jsonReply(result),run.roles,run.mentions,run.developThenReview);
+    const {reply,tasks}=P.validatePlan(P.jsonReply(result),run.roles.filter(r=>r.id!==QA.tester.id),run.mentions,run.developThenReview);
     const items=new Map();
     step.output=reply || '已分派 '+tasks.length+' 个步骤。';
     for(const task of tasks) {
@@ -2250,6 +2127,7 @@ class Engine {
     if(tasks.length) {
       run.steps.push(createStep(roleForDerivedStep(run,step),'summary','汇总各职位实际完成的工作、产物和验证结果',Array.from(items.values(),s=>s.id),true));
     }
+    QA.ensureReview(run,createStep);
   }
   applyReview(run,step,text,allowRepair=true) {
     const review=P.jsonReply(text);
@@ -2260,6 +2138,10 @@ class Engine {
     const upstream=P.upstream(run,step);
     const owner=step.parentStepId && run.steps.find(s=>s.id===step.parentStepId);
     const writer=owner ? (owner.access==='write'?owner:null) : upstream.filter(s=>s.access==='write').at(-1);
+    if(run.smartQA && step.qaStepId && allowRepair) {
+      QA.handle(run,step,writer,createStep);
+      return;
+    }
     if(allowRepair && review.verdict==='fail' && !run.workflow && !run.reviewOnly && writer && !step.repairOfStepId && !step.repairStepId && (owner || !run.repairIssued)) {
       if(!owner) run.repairIssued=true;
       step.detail='发现问题，已交回'+writer.roleName;
@@ -2312,7 +2194,7 @@ class Engine {
     if(run.goal && !goalCall) throw new Error('持续目标必须通过已记录的动作派发。');
     const mayHandoff=Boolean(run.handoffVersion && !step.deliveryRemediation && ['work','continue'].includes(step.kind));
     const peers=mayHandoff?H.peers(run,step):undefined;
-    const schema=goalCall?.schema || (step.kind==='plan'?P.planSchema:step.kind==='review'?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined);
+    const schema=goalCall?.schema || (step.kind==='plan'?P.planSchema:step.kind==='review' || step.qaFor?P.reviewSchema:mayHandoff?H.schemaFor(step,peers):undefined);
     const attempt=step.attempt || 1;
     const supplements=(run.supplements || []).filter((item,index)=>!item.withdrawnAt &&
       (!item.mode || item.mode==='steps' || item.mode==='steer' && attempt>1 && hasSubmission(step,item,index)));
@@ -2383,7 +2265,7 @@ class Engine {
         }
         step.executionScope={directory:project,access:step.access,writableRoots:step.access==='write'?[project]:[]};
         this.save(thread);
-      } else if(step.access==='write') baseline=await capture(project);
+      } else if(step.access==='write') baseline=await capture(project,{deferDecode:true});
       if(step.kind==='review' && run.proposalId && this.observeVisual) {
         try {step.visualEvidence=await this.observeVisual(project,run.visualTarget);}
         catch(error) {step.visualEvidence={error:errorText(error)};}
@@ -2397,6 +2279,7 @@ class Engine {
         }
       }
       if(signal.aborted) throw new Error('已停止。');
+      if(step.qaFor && run.smartQA) await QA.measure(this,thread,run,step,signal);
       const context=project===thread.project?thread:{...thread,project};
       const original=continuation?.record;
       const effectiveRole={...step.role,access:step.access,...(original?{model:original.model,effort:original.effort}:{})};
@@ -2414,16 +2297,26 @@ class Engine {
       const direct=directBinding?await routing.prepareDirectCall(this,thread,run,step,effectiveRole,signal,directBinding,goalCall):null;
       const targetProject=context?.project || project;
       const globalText=this.globalInstructions?.promptText?.('team',targetProject) || '';
+      const output=run.localSummaryRequested && step.kind==='summary' && !assertModel && !continuation &&
+        !globalText && !experience.entries.length && !reserved && localReviewSummary(run,step);
       const skillsText=this.skills?.promptForTeam?.({
         projectDir:targetProject,
+        ...(output?{skipCatalogOnly:true}:{}),
         roleId:step.kind==='plan'?'manager':step.roleId,
         prompt:run.prompt,
         explicitIds:run.skillIds,
       }) || '';
+      if(output && !skillsText) {
+        experience.assertCurrent?.();
+        this.assertDispatch(thread,run,step,signal);
+        Object.assign(step,{state:'completed',localSummary:true,provider:'workbench',model:'',effort:'',
+          output,detail:'工作台根据本轮回执汇总，未调用经理模型'});
+        return; // The finally block persists the result with the original step ID.
+      }
       const options={
         role:effectiveRole,project,
         prompt:step.kind==='plan'?P.plannerPrompt(context,run,step,supplements,experience.entries,experience.historyText,globalText,skillsText):
-          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText,globalText,skillsText)+
+          P.workerPrompt(context,run,step,peers,supplements,preReviewReceipt,effectiveRole,experience.entries,experience.historyText,globalText,skillsText)+QA.qaPrompt(step)+
           (preReviewReceipt?.reReview?'\n本次为原任务的只读复审。项目测试由工作台执行，请核对绑定回执与当前源码。':'')+
           (original?'\n\n这是原审查的唯一一次自动继续。上一请求正常结束且无正文，工作台观察到工具权限拒绝。请结合上面同一份工作台审查前测试回执，只使用读取和搜索完成审查。不要运行命令、再次测试或写入文件。证据不足时报告 unverified。':'')+
           (step.parallelBranchId?'\n\n你在这个职位的独立项目副本中工作。只在提供的当前目录内完成分派的改动，保留原项目和其他职位的副本。'+branchFilePrompt(step.branchAcceptance):'')+
@@ -2432,7 +2325,7 @@ class Engine {
             (step.kind==='review'?'\n送测路径 '+preReviewReceipt.testDirectory+'\n草稿版本 '+preReviewReceipt.draftVersion+
               '\n可信文件 '+JSON.stringify(preReviewReceipt.protectedInputs):''):'')+
           browserPrompt+routing.evidencePrompt(run,step)+(goalCall?.tail || ''),
-        sessionId:goalCall?undefined:named?(step.attempt>1 && !step.freshSessionAttempt ? step.sessionId || undefined : undefined):
+        sessionId:goalCall || step.qaFor?undefined:named?(step.attempt>1 && !step.freshSessionAttempt ? step.sessionId || undefined : undefined):
           original?.sessionId || this.sessionFor(thread,step,run.proposalId,experience.refs),signal,overrides:this.overrides,
         ...(named?{namedScope:{directory:named.directory,original:thread.project}}:{}),
         schema,
@@ -2610,8 +2503,10 @@ class Engine {
         }
       }
       if(step.kind==='plan') this.addPlan(run,step,response.text,experience.entries);
+      if(step.qaFor && run.smartQA) QA.report(step,P.jsonReply(response.text));
       if(step.kind==='review' && !step.goalReview) {
-        this.applyReview(run,step,response.text,allowRepair && !pendingNamedReview(run,step));
+        const block=run.smartQA && step.qaStepId && await QA.checkReview(thread,run,step,preReviewReceipt,signal);
+        this.applyReview(run,step,block?JSON.stringify(block):response.text,allowRepair && !pendingNamedReview(run,step));
         if(named && step.verdict==='pass') {
           const {draftVersion}=preReviewReceipt;
           const browserError=namedBrowserReviewError(namedBrowserReceipts(run,draftVersion),step,draftVersion);
@@ -2619,7 +2514,13 @@ class Engine {
         }
       }
       if(mayHandoff) {
-        const receipt=H.readReceipt(response.text,step);
+        let receipt;
+        try { receipt=H.readReceipt(response.text,step); }
+        catch(error) {
+          receipt=H.recoverCompletion(response.text,step);
+          if(!receipt || !canAcceptCompletion(run,step,receipt)) throw error;
+          recordCompletion(step,receipt,response.text);
+        }
         if(receipt.action!=='complete') H.add(run,step,receipt,(...args)=>{
           const derived=createStep(...args);
           if(derived.kind!=='continue') markExperienceText(run,derived,'goal',experience.entries);
@@ -2707,7 +2608,7 @@ class Engine {
     } finally {
       if(baseline) {
         try {
-          const after=await capture(project);
+          const after=await capture(project,{deferDecode:true,previous:baseline});
           changed=differences(baseline,after);
           captureComplete=baseline.complete && after.complete && !baseline.omitted.size && !after.omitted.size;
           if(!run.proposalId && !run.parallel) run.taskChanges=trackChanges(run.taskChanges,baseline,after);

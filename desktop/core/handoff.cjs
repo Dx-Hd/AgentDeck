@@ -87,7 +87,7 @@ function scanJsonString(src, start, repairBacktickEscape) {
   return null;
 }
 
-function repairCompleteReceipt(trimmed, step) {
+function repairCompleteReceipt(trimmed, step, extract=false) {
   let i = skipWs(trimmed, 0);
   if (trimmed[i] !== '{') return null;
   let out = '{';
@@ -131,7 +131,7 @@ function repairCompleteReceipt(trimmed, step) {
     return null;
   }
 
-  if (i !== trimmed.length || !repaired || seen.size !== receiptKeys.size) return null;
+  if ((!extract && (i !== trimmed.length || !repaired)) || seen.size !== receiptKeys.size) return null;
 
   let value;
   try { value = JSON.parse(out); } catch { return null; }
@@ -143,7 +143,39 @@ function repairCompleteReceipt(trimmed, step) {
     || typeof value.reply !== 'string' || !value.reply.trim()) {
     return null;
   }
-  return value;
+  return extract ? {value,rest:trimmed.slice(i)} : value;
+}
+
+// Decode only an envelope at the beginning. Never search prose for commands,
+// merge fields across objects, or repair a delegation / review request.
+function recoverCompletion(text,step) {
+  if(!step?.id || typeof text!=='string' || text.length>160000) return null;
+  let rest=text.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi,'');
+  const replies=[];
+  while(rest && replies.length<3) {
+    const parsed=repairCompleteReceipt(rest,step,true);
+    if(!parsed) return null;
+    replies.push(parsed.value.reply);
+    const boundary=parsed.rest.indexOf('{');
+    const gap=(boundary<0?parsed.rest:parsed.rest.slice(0,boundary)).replaceAll('`}`','');
+    if(gap.length>2048 || /[}\[\]]|agentdeck\.handoff|"(?:protocol|stepId|action|targetRoleId|goal)"\s*:/i.test(gap)) return null;
+    rest=boundary<0?'':parsed.rest.slice(boundary);
+  }
+  if(rest || !replies.length) return null;
+  const reply=replies.at(-1);
+  // Different wording is not authority to certify either account. Only
+  // reconcile a near-duplicate when an independent check still follows.
+  const differs=replies.some(item=>item!==reply);
+  if(differs && !replies.every(item=>{
+    if(item===reply) return true;
+    if(Math.min(item.length,reply.length)<256 || Math.abs(item.length-reply.length)!==1) return false;
+    const [a,b]=item.length>reply.length?[item,reply]:[reply,item];
+    let n=0;
+    while(n<b.length && a[n]===b[n]) n++;
+    return a.slice(n+1)===b.slice(n) && !/[\d不未没无否禁勿错]/u.test(a[n]);
+  })) return null;
+  return {action:'complete',protocol,stepId:step.id,targetRoleId:'',goal:'',reply,
+    recovery:{count:replies.length,differs}};
 }
 
 function readReceipt(text, step) {
@@ -230,4 +262,4 @@ function instructions(step, roles) {
   ].join('\n');
 }
 
-module.exports = { peers, schemaFor, readReceipt, add, replaceDependency, deliveryFiles, instructions };
+module.exports = { peers, schemaFor, readReceipt, recoverCompletion, add, replaceDependency, deliveryFiles, instructions };

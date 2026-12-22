@@ -7,6 +7,8 @@ import {boardProjectOptions,projectGroups} from './project-groups.mjs';
 import {WorkspaceHistory} from './workspace-history.mjs';
 import {formatIpcError} from './errors.mjs';
 import TeamStrip from './studio/TeamStrip.jsx';
+import RunExperience from './RunExperience.jsx';
+import './trial-entry.css';
 import {useAccountQuotas} from './AccountQuota.jsx';
 import ToolMeters from './studio/ToolMeters.jsx';
 import FreeChat from './FreeChat.jsx';
@@ -543,6 +545,7 @@ function App() {
   const [removingProject,setRemovingProject]=useState(null);
   const [projectModelsModal,setProjectModelsModal]=useState(null);
   const [experienceDialog,setExperienceDialog]=useState(null);
+  const [trialView,setTrialView]=useState(null);
   const [experienceRevision,setExperienceRevision]=useState(0);
   const projectModelsReturnFocus=useRef(null);
   const projectModelsButtonRef=useRef(null);
@@ -796,7 +799,8 @@ function App() {
       const supplementTarget=bound && (bound.runId===active?.id || (old.text.trim() && value.trim()))?bound:
         active && value.trim()?{runId:active.id,key:'steps'}:null;
       return {...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:keepFocus?old.focus:'',
-        dispatchPreset,supplementTarget,developThenReview:Boolean(developThenReview),quickDevelopReview:Boolean(quickDevelopReview)};
+        dispatchPreset,supplementTarget,developThenReview:Boolean(developThenReview),quickDevelopReview:Boolean(quickDevelopReview),
+        localSummary:Boolean(quickDevelopReview && mode===false && old.localSummary)};
     });
   }
   function composePlugin(command) {
@@ -1085,7 +1089,7 @@ function App() {
     await act('send',async()=>{
       const activeOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
       const result=await api.send({threadId:thread?.id || '',text:prompt,modelOverrides:activeOverrides,pluginCommands:draft.pluginCommands,
-        acceptance:draft.acceptance || null,...(draft.developThenReview?{developThenReview:true}:{}),...(draft.quickDevelopReview && !draft.pluginCommands?.length?{quickDevelopReview:true}:{}),
+        acceptance:draft.acceptance || null,...(draft.developThenReview?{developThenReview:true}:{}),...(draft.quickDevelopReview && !draft.pluginCommands?.length?{quickDevelopReview:true,...(draft.localSummary?{localSummary:true}:{})}:{}),
         ...(draft.skillIds?.length?{skillIds:draft.skillIds}:{})});
       setDrafts(all=>{
         const current=all[draftKey] || emptyDraft;
@@ -1095,6 +1099,7 @@ function App() {
           dispatchPreset:unchanged?null:current.dispatchPreset,
           acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,
           developThenReview:!unchanged && current.developThenReview,quickDevelopReview:!unchanged && current.quickDevelopReview,
+          localSummary:!unchanged && current.localSummary,
           overrides:current.overrides===overrides?{}:current.overrides,focus:current===draft?'':current.focus}};
       });
       if(selectedRef.current===origin) {
@@ -1333,6 +1338,28 @@ function App() {
     return result.ok && (result.value || true);
   }
   const onChat=page==='chat';
+  const canRun=Boolean(api?.runExperience && project && !projectRemoved && !relayReadOnly && !waitingForHistory && !historyError && onChat && !free && !settingsOpen);
+  const launchTrial=useCallback((runId='')=>{
+    setTrialView({project,threadId:thread?.id,runId});
+  },[project,thread?.id]);
+  const trialActive=Boolean(trialView && canRun && trialView.project===project && trialView.threadId===thread?.id);
+  useEffect(()=>{
+    if(!trialView)return;
+    if(!trialActive)setTrialView(null);
+    return ()=>{void api.runExperience({project:trialView.project,action:'release'}).catch(()=>{});};
+  },[trialView,trialActive,api]);
+  function sendTrialFeedback({text:note,url,runId}) {
+    if(!trialActive || !note.trim())return false;
+    const source=runId && thread?.runs?.find(r=>r.id===runId);
+    const task=source?' · '+String(source.prompt || '').slice(0,80).replace(/[@＠]/g,'').replace(/\s+/g,' '):'';
+    const address=url?new URL(url):null;
+    const feedback='【运行体验反馈'+task+'】\n请项目经理根据以下实际体验安排改进和复测。\n'+(address?'页面 '+address.origin+address.pathname:'项目 '+projectName(project))+'\n'+note.trim();
+    const next=[draft.text,feedback].filter(Boolean).join('\n\n');
+    if(next.length>24000)throw new Error('合并后的草稿超过字数上限，请缩短反馈。');
+    changeText(next);
+    requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
+    return true;
+  }
   const title=settingsOpen?'设置':onChat?(thread?.title || summary?.title || (selected?'任务对话':'新任务')):
     page==='board' && boardRecent?'最近完成':nav.find(item=>item[0]===page)?.[2];
   const emptyChat=!thread?.runs?.length;
@@ -1562,6 +1589,10 @@ function App() {
           aria-label="设备协作与任务交接" title="设备协作与任务交接" aria-haspopup="dialog" aria-expanded={projectModelsModal?.view==='devices'}
           onClick={()=>setProjectModelsModal({source:'toolbar',view:'devices'})} icon={<Icon name="screen" size={16}/>}>
           <span className="device-shortcut-label">设备协作</span></Button>}
+        {canRun && <button type="button" className="trial-entry" data-testid="run-experience" aria-label="运行体验" aria-haspopup="dialog"
+          title={'运行体验 · '+projectName(project)} onClick={()=>launchTrial()}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.7a.8.8 0 0 1 1.21-.69l8.1 5.3a.82.82 0 0 1 0 1.38L5.21 14A.8.8 0 0 1 4 13.3Z"/></svg>
+          <span>运行体验</span></button>}
         {onChat && !free && !settingsOpen && <Button ref={projectModelsButtonRef} className={'inspector-btn project-models-btn'+(toolbarModelsOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label="查看当前项目模型配置" title="查看当前项目模型配置"
           aria-haspopup="dialog" aria-expanded={toolbarModelsOpen} data-testid="project-models-button"
@@ -1653,7 +1684,7 @@ function App() {
             disabled={pending.has('archive-thread:'+thread.id)} onClick={()=>archiveTeamThread(thread,false)}>取消归档</button>}
         </div>}
         <RunStatusBar thread={thread} project={project} onInspect={txHandlers.onInspect} onVerification={txHandlers.onVerification}/>
-        <Transcript relayReadOnly={relayReadOnly} thread={thread} visible={!settingsOpen} onInspect={txHandlers.onInspect} onVisual={txHandlers.onVisual} onSource={txHandlers.onSource} onCapture={txHandlers.onCapture} onArtifact={txHandlers.onArtifact} onRecheck={txHandlers.onRecheck} onRemediate={txHandlers.onRemediate} onVerification={txHandlers.onVerification} onFileDiff={txHandlers.onFileDiff} onParallel={txHandlers.onParallel} onRetry={txHandlers.onRetry} repairDraftFor={txHandlers.repairDraftFor} conflictFallbackFor={txHandlers.conflictFallbackFor} onDraftRepair={txHandlers.onDraftRepair} onCopyRepair={txHandlers.onCopyRepair} onReuseSupplement={txHandlers.onReuseSupplement}
+        <Transcript onRunExperience={canRun?launchTrial:undefined} relayReadOnly={relayReadOnly} thread={thread} visible={!settingsOpen} onInspect={txHandlers.onInspect} onVisual={txHandlers.onVisual} onSource={txHandlers.onSource} onCapture={txHandlers.onCapture} onArtifact={txHandlers.onArtifact} onRecheck={txHandlers.onRecheck} onRemediate={txHandlers.onRemediate} onVerification={txHandlers.onVerification} onFileDiff={txHandlers.onFileDiff} onParallel={txHandlers.onParallel} onRetry={txHandlers.onRetry} repairDraftFor={txHandlers.repairDraftFor} conflictFallbackFor={txHandlers.conflictFallbackFor} onDraftRepair={txHandlers.onDraftRepair} onCopyRepair={txHandlers.onCopyRepair} onReuseSupplement={txHandlers.onReuseSupplement}
           welcomeActions={welcomeActions}
           onboarding={welcomeOnboarding}
           onOrigin={txHandlers.onOrigin} onDiscuss={api?.askAside?txHandlers.onDiscuss:undefined} canTrial={Boolean(api?.startParallel && !active)}
@@ -1673,7 +1704,8 @@ function App() {
           supplementTarget={draft.supplementTarget} onSupplementTarget={supplementTarget=>updateDraft(old=>({...old,supplementTarget}))}
           onAskAside={api?.askAside && active?()=>askAside(active.id,text,{fromComposer:true}):undefined}
           acceptance={draft.acceptance} onAcceptance={acceptance=>updateDraft(old=>({...old,acceptance}))}
-          quickDevelopReview={Boolean(draft.quickDevelopReview && !draft.pluginCommands?.length)} onClearQuickDevelopReview={()=>updateDraft(old=>({...old,quickDevelopReview:false,developThenReview:false}))}
+          quickDevelopReview={Boolean(draft.quickDevelopReview && !draft.pluginCommands?.length)} onClearQuickDevelopReview={()=>updateDraft(old=>({...old,quickDevelopReview:false,developThenReview:false,localSummary:false}))}
+          localSummary={Boolean(draft.localSummary)} onLocalSummary={value=>updateDraft(old=>({...old,localSummary:value}))}
           hasPluginCommands={Boolean(draft.pluginCommands?.length)} preReviewConfigured={Boolean(projectTeam?.autoReviewTest && projectTeam?.autoReviewTiming==='before-review')}
           tools={snapshot.tools} mentionRoles={snapshot.roles} projectTeam={projectTeam} thread={thread} continuesNamedDraft={continuesNamedDraft}
           onFiles={api?.selectProjectFiles?()=>act('pick-files',()=>api.selectProjectFiles({threadId:thread?.id,project})):null}
@@ -1795,6 +1827,7 @@ function App() {
     })()}
     {experienceDialog && <ProjectExperience {...experienceDialog} api={api} onClose={closeExperience}
       onSource={({threadId,runId})=>{closeExperience();openExecution(threadId,runId);}}/>}
+    {trialActive && <RunExperience api={api} {...trialView} onClose={()=>setTrialView(null)} onFeedback={sendTrialFeedback}/>}
     {workflowPreview && <WorkflowCapture preview={workflowPreview} onPreview={api.previewWorkflow} onClose={()=>setWorkflowPreview(null)} onSave={saveWorkflow}/>}
   </div></ProviderDirectoryContext.Provider></HistoryHitContext.Provider>;
 }

@@ -359,6 +359,50 @@ async function verify() {
   assert.deepEqual(teams[sourceKey],originalSource);
   console.log('PASS 新空白项目默认关闭，沿用并保存后没有来源项目的脚本或时机。');
 
+  // A Python/Web project offers its own script. Inspecting or saving the
+  // recommendation must never execute code from the project directory.
+  fs.writeFileSync(path.join(blank,'verify.py'),"open('unexpected-test.txt','w').close()\n");
+  fs.writeFileSync(path.join(blank,'index.html'),'<title>QA fixture</title>');
+  const qaSwitch=field('smart-qa');
+  const selectOption=(name,value)=>dom((selector,value)=>{
+    const element=document.querySelector(selector);
+    element.value=value;
+    element.dispatchEvent(new Event('change',{bubbles:true}));
+  },id(field(name)),value);
+  await openTeam();
+  assert.equal(await read(qaSwitch,'checked'),false);
+  assert.equal(await value('auto-review-test'),'');
+  assert.match(await read(field('recommendation'),'textContent'),/verify\.py.*浏览器/);
+  assert.match(await read(field('capability-developer'),'textContent'),/可修改文件.*受限终端/);
+  await selectOption('provider-developer','antigravity');
+  await wait('选择 Antigravity 后显示执行边界',async()=>
+    /可修改文件.*无终端和浏览器/.test(await read(field('capability-developer'),'textContent')));
+  await choose(qaSwitch);
+  await choose(field('apply-recommendation'));
+  await close();
+  await wait('取消不应保存测试设置',async()=>!await read(field('editor'),'open'));
+  assert.deepEqual(savedTeams(),teams);
+  await openTeam();
+  assert.equal(await read(qaSwitch,'checked'),false);
+  assert.equal(await value('auto-review-test'),'');
+  await choose(qaSwitch);
+  await choose(field('apply-recommendation'));
+  await wait('采用审查前推荐脚本',async()=>await value('auto-review-test')==='python:verify' &&
+    await value('auto-review-timing')==='before-review');
+  await saveTeam();
+  assert.deepEqual(savedTeams()[blankKey],{...teams[blankKey],smartQA:true,autoReviewTest:'python:verify',autoReviewTiming:'before-review'});
+  await openTeam();
+  assert.equal(await read(qaSwitch,'checked'),true);
+  assert.equal(await value('auto-review-test'),'python:verify');
+  assert.equal(await value('auto-review-timing'),'before-review');
+  assert.match(await read(field('recommendation'),'textContent'),/已选为审查前测试/);
+  assert.equal(fs.existsSync(path.join(blank,'unexpected-test.txt')),false);
+  await choose(qaSwitch);
+  await selectOption('auto-review-test','');
+  await saveTeam();
+  assert.deepEqual(savedTeams(),teams);
+  console.log('PASS 智能验收按项目开关，推荐脚本可取消、保存和重开，选择项目工具后刷新岗位能力，未执行脚本。');
+
   const owned=await dom(project=>window.agentDeck.saveAutomation({
     name:'待删除项目的定时任务',project,roleId:'reviewer',text:'例行核对',enabled:true,schedule:{type:'interval',minutes:43200},
   }),target);

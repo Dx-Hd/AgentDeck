@@ -10,7 +10,7 @@ type RoleInput = {id: string; name: string; prompt: string; provider: Provider; 
 type CommandRef = {pluginId:string; pluginVersion?:string; packId?:string; packVersion?:string; commandId:string; values?:Record<string,string>; roleId?:string};
 type Acceptance = {path?: string; contains?: string; replyContains?: string; freshness?: 'any'|'changed'} |
   {version:1; items:Array<{id:string;text:string;required:boolean;kind:'file'|'reply'|'browser'|'test'|'manual'}>};
-type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean; skillIds?:string[]};
+type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean; localSummary?:boolean; skillIds?:string[]};
 type AppearancePatch = {mode?:'system'|'light'|'dark'; accent?:'graphite'|'blue'|'teal'|'violet'; fontSize?:'small'|'standard'|'large'};
 
 const {app,BrowserWindow,clipboard,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
@@ -49,6 +49,8 @@ const {CliCompatibility} = require('./core/cli-compatibility.cjs');
 const {ManifestIntake,writeManifest} = require('./core/manifest-intake.cjs');
 const {directory,ensureSample,within,projectFileReferences} = require('./core/workspace.cjs');
 const {ProjectPreview} = require('./core/preview.cjs');
+const {RunExperience}=require('./core/run-experience.cjs');
+let runExperience: InstanceType<typeof RunExperience> | null=null;
 const {terminateProcessTree} = require('./core/process-tree.cjs');
 const {LocalBrowser} = require('./core/local-browser.cjs');
 const {ProjectCommands} = require('./core/project-commands.cjs');
@@ -364,7 +366,7 @@ function registerHandlers() {
     },
     chatHistory:(options?:{includeArchived?:boolean})=>freeChat.list(options),
     chatArchive:(ref:{id:string;archived?:boolean})=>freeChat.archive(ref?.id,ref?.archived!==false),
-    chatRead:(id:string)=>freeChat.read(id),
+    chatRead:(id:string,lastId?:string)=>freeChat.readUpdate(id,lastId),
     chatOptions:value=>freeChat.options(value),
     chatStart:value=>{
       if(typeof value?.project==='string' && value.project.trim()) assertRegisteredFreeProject(value.project,value.id);
@@ -463,7 +465,7 @@ function registerHandlers() {
     previewModelStrategy:input=>require('./core/model-routing.cjs').preview(engine,input),
     experienceInfo:ref=>store.projectExperience.info(ref),
     changeExperience:ref=>store.projectExperience.change(ref),
-    saveProjectTeam:async(ref:{project:string;modelReview?:{version:string;confirmed:boolean};team:{modelGroups?:unknown;requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string;continueOriginalReview?:boolean;antigravityQuotaFallback?:{provider:string;model?:string;effort?:string;codexReservePercent?:number|null}|null}|null})=>{
+    saveProjectTeam:async(ref:{project:string;modelReview?:{version:string;confirmed:boolean};team:{modelGroups?:unknown;smartQA?:boolean;requiredTest?:string;autoReviewTest?:string;autoReviewTiming?:string;continueOriginalReview?:boolean;antigravityQuotaFallback?:{provider:string;model?:string;effort?:string;codexReservePercent?:number|null}|null}|null})=>{
       const project=await directory(ref.project);
       const saved=store.projectTeam(project);
       if(ref.team?.modelGroups && !ref.modelReview?.version) throw new Error('请在项目团队重新核对当前目录及模型授权。');
@@ -520,6 +522,18 @@ function registerHandlers() {
     },
     searchHistory:(ref:{query:string;kind?:string;project?:string;offset?:number;limit?:number})=>historySearch.query(ref,{latest:true}),
     chooseDirectory,
+    runExperience:async(ref:{project:string;threadId?:string;action:string;id?:string;url?:string})=>{
+      if(!ref || !ref.project || !runExperience) throw new Error('请先选择项目。');
+      if(ref.action==='release') return runExperience.release(ref.project);
+      const check=()=>{
+        if(currentProject(ref.threadId)!==ref.project || !path.isAbsolute(ref.project)) throw new Error('当前项目已切换，请重新打开运行体验。');
+        store.assertProjectAvailable(ref.project);
+      };
+      check();
+      const root=await directory(ref.project);
+      if(projectTeamKey(root)!==projectTeamKey(ref.project)) throw new Error('项目目录位置已变化，请重新选择。');
+      return runExperience.perform(root,ref,check);
+    },
     verificationInfo:(ref:Partial<RunRef>={})=>verification.info(currentProject(ref.threadId),ref),
     verificationStartServer:async(ref:{threadId?:string;scriptId:string})=>verification.commands.startServer(await directory(currentProject(ref.threadId)),ref.scriptId),
     verificationStopServer:(ref:{threadId?:string})=>verification.commands.stopServer(currentProject(ref.threadId)),
@@ -707,6 +721,7 @@ function registerHandlers() {
         engine.inbox.removeProject(project);
         devices.removeProject(project);
         void preview.revoke(project).catch(()=>{});
+        void runExperience?.remove(project).catch(()=>{});
         if(handoff.transport.session?.root===project || handoff.opened?.key===projectTeamKey(project)) void handoff.close();
         automations.arm();
       }
@@ -809,7 +824,7 @@ function registerHandlers() {
   for(const [method,handle] of Object.entries(handlers)) {
     ipcMain.handle('deck:'+method,(event,...args)=>{
       if(!window || event.sender!==window.webContents || event.senderFrame!==window.webContents.mainFrame) throw new Error('无法从此窗口调用。');
-      if(!guarded.has(method)) return handle(...args);
+      if(!guarded.has(method) && !(method==='runExperience' && args[0]?.action!=='release')) return handle(...args);
       const project=method==='chatConvert'?freeChat.conversionTarget(args[0]).project:currentProject(args[0]?.threadId);
       store.relayLock.assert(project,method==='gitDeliveryCommit');
       const token=Symbol();
@@ -854,7 +869,10 @@ async function open() {
     onChange:(notice?:Record<string,unknown>,policyVersion?:number)=>
       broadcastSettings(()=>({eventNotice:notice?{...notice,policyVersion}:null}))});
   devices=new DeviceHub(engine,{mobileTrial:features.mobile,iphoneSharing:features.iphoneSharing});
-  verification=new ProjectVerification({engine,commands:new ProjectCommands(),browser:new LocalBrowser(BrowserWindow),dataDir});
+  verification=new ProjectVerification({engine,commands:new ProjectCommands({screen:require('electron').screen}),browser:new LocalBrowser(BrowserWindow),dataDir});
+  runExperience=new RunExperience({commands:verification.commands,browser:verification.browser,
+    frameURLs:()=>window?.webContents.mainFrame.frames.map(frame=>frame.url) || [],
+    openExternal:(url:string)=>shell.openExternal(url)});
   engine.goalCommands=verification.commands;
   relay=new TaskRelay(engine,(project:string)=>overlaps(devices.session?.project,project) ||
     [...guardedCalls.values()].some(root=>overlaps(root,project)) ||
@@ -875,6 +893,8 @@ async function open() {
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
   engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
   engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
+  engine.qaChecks=(project:string,signal:AbortSignal,receipt:unknown)=>require('./core/smart-qa.cjs')
+    .collectEvidence({project,signal,receipt,dataDir,commands:verification.commands});
   parallel=new ParallelJobs({engine,workspaces:new ParallelWorkspaces(dataDir,store.relayLock),commands:verification.commands});
   verification.recover();
   plugins=new Plugins({store,builtinDir:path.join(__dirname,'extensions'),onChange:broadcast});
@@ -934,9 +954,11 @@ async function open() {
   window.on('hide',visibilityChanged);
   window.on('minimize',visibilityChanged);
   window.on('restore',visibilityChanged);
-  window.webContents.on('will-frame-navigate',event=>{
-    if(!event.isMainFrame && event.url!=='about:blank' && !preview.allowsFrameUrl(event.url)) event.preventDefault();
-  });
+  const guardFrame=(event:any)=>{
+    if(!event.isMainFrame && event.url!=='about:blank' && !preview.allowsFrameUrl(event.url) && !runExperience?.allows(event.url)) event.preventDefault();
+  };
+  window.webContents.on('will-frame-navigate',guardFrame);
+  window.webContents.on('will-redirect',guardFrame);
   window.webContents.on('will-attach-webview',event=>event.preventDefault());
   window.webContents.session.setPermissionCheckHandler(()=>false);
   window.webContents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
@@ -973,6 +995,10 @@ async function open() {
   });
   await window.loadFile(index);
   if(closing) return;
+  if(app.isPackaged && dataDir.toLowerCase()===ordinaryProfile.toLowerCase()) {
+    try { await require('./core/receipt-resume.cjs').resumeOnce(engine,dataDir); }
+    catch(error) { console.error('原任务未自动恢复，保留原记录。',error?.message); }
+  }
   automations.start();
   void engine.recoverAutomationDeliveryRecords();
   lifecycle.start();
@@ -1001,7 +1027,7 @@ async function closeWorkbench() {
   await Promise.all(start);
   await Promise.all([
     // Keep the engine available until interrupted verification receipts are saved.
-    closePart(()=>verification?.close()).then(()=>closePart(()=>engine.stop())),
+    closePart(()=>runExperience?.close()).then(()=>closePart(()=>verification?.close())).then(()=>closePart(()=>engine.stop())),
     ...[engine.inbox,devices,handoff,preview,parallel,compatibility,historySearch]
       .map(resource=>closePart(()=>resource?.close())),
     ...Array.from(relayOperations,job=>closePart(()=>job)),

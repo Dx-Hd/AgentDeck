@@ -1,11 +1,13 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useId,useRef,useState} from 'react';
 import PluginDialog from './PluginDialog.jsx';
 import {Icon,projectName,providerOptions,useProviderName} from './components.jsx';
 import {EffortField,ModelField,effortName,modelName,useVisibleCatalogs} from './ModelChoices.jsx';
 import {effortDefaults} from './model-defaults.mjs';
 import ModelGroupEditor,{modelGroupError} from './ModelGroups.jsx';
 import {formatIpcError} from './errors.mjs';
+import {roleCapability,reviewRecommendation} from './project-qa.mjs';
 import './project-team.css';
+import './project-qa.css';
 
 const readableError=error=>formatIpcError(error);
 
@@ -21,6 +23,8 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
   const [requiredTest,setRequiredTest]=useState(()=>team?.requiredTest || '');
   const [autoReviewTest,setAutoReviewTest]=useState(()=>team?.autoReviewTest || '');
   const [autoReviewTiming,setAutoReviewTiming]=useState(()=>team?.autoReviewTiming || 'after-unverified');
+  const [smartQA,setSmartQA]=useState(()=>team?.smartQA===true);
+  const qaGuide=useId();
   const [reviewFallback,setReviewFallback]=useState(()=>team?.reviewFallback || null);
   const [antigravityQuotaFallback,setAntigravityQuotaFallback]=useState(()=>team?.antigravityQuotaFallback || null);
   const [quotaReserveEnabled,setQuotaReserveEnabled]=useState(()=>team?.antigravityQuotaFallback?.codexReservePercent!=null);
@@ -74,6 +78,10 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
   },[project,fetchVerification,catalogRevision]);
 
   const tests=verification?.tests || [];
+  const recommendation=reviewRecommendation(verification);
+  const recommended=recommendation?.script;
+  const selectedBefore=smartQA?(autoReviewTest || requiredTest):autoReviewTiming==='before-review'?autoReviewTest:'';
+  const matchesRecommendation=recommended && recommended.id===selectedBefore;
 
   function changeProfile(id,profile) {
     setProfiles(current=>{
@@ -159,9 +167,10 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
       }
       const projectProfiles=Object.fromEntries(roleIds.filter(id=>profiles[id]).map(id=>[id,profiles[id]]));
       const input={roleIds,profiles:projectProfiles,...(requiredTest?{requiredTest}:{}),
+        ...(smartQA?{smartQA:true}:{}),
         ...(groupIds.length?{modelGroups:Object.fromEntries(groupIds.map(id=>[id,modelGroups[id]]))}:{}),
         ...(autoReviewTest?{autoReviewTest}:{}),
-        ...(autoReviewTest && autoReviewTiming==='before-review'?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{}),
+        ...(autoReviewTest && (smartQA || autoReviewTiming==='before-review')?{autoReviewTiming}:{}),...(reviewFallback?{reviewFallback}:{}),
         ...(nextQuotaFallback?{antigravityQuotaFallback:nextQuotaFallback}:{}),
         ...(continueOriginalReview?{continueOriginalReview:true}:{})};
       const review=!reset && input.modelGroups && scope?
@@ -173,7 +182,7 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
   }
 
   return <PluginDialog title={'项目团队 · '+projectName(project)} testId="project-team-editor" busy={saving} onClose={onClose} actions={<>
-    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.modelGroups || team.requiredTest || team.autoReviewTest || team.reviewFallback || team.antigravityQuotaFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
+    {team && <button className="subtle team-reset" type="button" disabled={busy} onClick={()=>save(true)} data-testid="project-team-reset">{team.modelGroups || team.requiredTest || team.autoReviewTest || team.smartQA || team.reviewFallback || team.antigravityQuotaFallback || team.continueOriginalReview?'恢复项目默认':'沿用全局职位'}</button>}
     <button className="subtle" type="button" disabled={saving} onClick={onClose} data-testid="project-team-cancel">取消</button>
     <button className="primary" type="button" disabled={busy || Boolean(invalidGroup) || reviewPending} onClick={()=>save()} data-testid="project-team-save">保存团队</button>
   </>}>
@@ -189,6 +198,33 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
     </section>}
     {onExperience && <button type="button" className="subtle small-button" disabled={busy} data-testid="experience-manage"
       onClick={()=>onExperience(project)}>管理项目与职位经验</button>}
+    <section className="team-qa" aria-label="本项目验收设置" inert={busy}>
+      <div className="team-qa-heading">
+        <label><input type="checkbox" disabled={busy} checked={smartQA} aria-describedby={qaGuide}
+          data-testid="project-team-smart-qa" onChange={event=>setSmartQA(event.target.checked)}/>智能验收</label>
+        {recommendation?.stack?.length>0 && <span>{recommendation.stack.join(' · ')}</span>}
+      </div>
+      <p className="team-qa-hint" id={qaGuide}>启用后，开发成果先由独立测试工程师（Codex，只读）核验，再交审查员。网页交互需用无头浏览器实测。已选脚本在审查前运行，未选择时优先用必跑测试。返修两次仍失败后交项目经理诊断。此流程会增加模型调用。</p>
+      {smartQA && !roleIds.includes('reviewer') && <p className="team-qa-warning" role="alert">请为本项目启用审查员。</p>}
+      {smartQA && !quotaCodexTool && <p className="team-qa-warning" role="status">尚未确认 Codex 可用，请在「工具连接」中检查。</p>}
+      {recommendation && <div className="team-qa-recommendation" data-testid="project-team-recommendation">
+        {recommended && <div className="team-qa-script">
+          <code>{recommended.command}</code>
+          {matchesRecommendation?<span role="status">已选为审查前测试</span>:
+            <button type="button" className="project-action" disabled={busy} data-testid="project-team-apply-recommendation"
+              onClick={()=>{setAutoReviewTest(recommended.id);setAutoReviewTiming('before-review');}}>
+              {selectedBefore?'替换审查前测试':'设为审查前测试'}
+            </button>}
+        </div>}
+        {recommendation.reason && <p className="team-qa-hint">{recommendation.reason}</p>}
+        {recommendation.projectHint && <code>{recommendation.projectHint}</code>}
+        {recommended && (team?.autoReviewTiming!=='before-review' || team?.autoReviewTest!==recommended.id) &&
+          <p className="team-qa-hint">请先核对项目命令。保存团队后生效。</p>}
+      </div>}
+      {smartQA && verification && !selectedBefore && <p className="team-qa-warning">尚未选择审查前测试脚本。缺少实测证据时将保留「待验证」。</p>}
+      {smartQA && verification && selectedBefore && !tests.some(test=>test.id===selectedBefore) &&
+        <p className="team-qa-warning" role="alert">测试清单中找不到已选脚本 {selectedBefore}，请核对后重新选择。</p>}
+    </section>
     {fetchTeamDraft && teamSources.length>0 && <section className="team-source">
       {teamSources.length===1?<button className="subtle" type="button" disabled={busy} title={teamSources[0]}
         data-testid="project-team-source" onClick={()=>inherit(teamSources[0])}>从其他项目沿用团队 · {projectName(teamSources[0])}</button>
@@ -222,6 +258,9 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
           {checked && <button type="button" className="project-action" disabled={busy} data-testid={'project-team-profile-'+role.id}
             onClick={()=>changeProfile(role.id,profile?null:{provider:role.provider,model:role.model || '',effort:role.effort || ''})}>{profile?'恢复全局模型':'设定项目模型'}<Icon name={profile?'close':'edit'} size={12}/></button>}
         </div>
+        {enabled && <div className="team-role-capability" data-testid={'project-team-capability-'+role.id}>
+          {modelGroups[role.id]?.enabled?'主工具 · ':''}{roleCapability(role.access,catalogs.providers.find(tool=>tool.id===provider))}
+        </div>}
         {checked && profile && <div className="team-role-model">
           <label className="field">执行工具<select value={provider} disabled={busy} onChange={e=>changeProfile(role.id,{provider:e.target.value,model:'',effort:''})} data-testid={'project-team-provider-'+role.id}>
             {options.map(tool=><option key={tool.id} value={tool.id}>{providerName(tool.id)}</option>)}
@@ -308,7 +347,7 @@ function ProjectTeamEditor({project,roles,team,teamSources=[],catalogs,onSave,on
         </React.Fragment>;
       })}
       {autoReviewTest && <label className="field">测试时机
-        <select value={autoReviewTiming} disabled={busy} data-testid="project-team-auto-review-timing"
+        <select value={smartQA?'before-review':autoReviewTiming} disabled={busy || smartQA} data-testid="project-team-auto-review-timing"
           onChange={event=>setAutoReviewTiming(event.target.value)}>
           <option value="after-unverified">审查待验证时自动补测</option>
           <option value="before-review">审查前先跑</option>

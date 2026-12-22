@@ -133,6 +133,20 @@ test('sidebar search matches a quoted Windows project path exactly before and af
   }
 });
 
+test('带引号的项目路径可追加标题和状态，排除同名和近似路径下的同标题任务', async () => {
+  const {filterProjectGroups} = await historyApi;
+  const {projectGroups} = await import('../ui/project-groups.mjs');
+  const portal = 'D:/Work Space/Portal';
+  const threads = [portal, portal+'-old', 'D:/Archive/Portal'].map((project,i) =>
+    ({id:String(i), project, title:'上线清单', latestRunState:'failed'}));
+  const groups = projectGroups([...threads, {id:'other', project:portal, title:'其他任务'}]);
+  const search = suffix => filterProjectGroups(groups, '"D:\\WORK Space\\Portal"  '+suffix, () => '失败');
+  const matches = search('上线 失败');
+  assert.deepEqual(matches.map(group => group.path), [portal]);
+  assert.deepEqual(matches[0].history.flatMap(block => ids(block.items)), ['0']);
+  assert.deepEqual(search('不存在'), []);
+});
+
 test('sidebar search distinguishes project matches from history matches in each project', async () => {
   const {filterProjectGroups, historyBlocks} = await historyApi;
   const latest = run('latest', 25);

@@ -9,6 +9,7 @@ import {interruptedReviewProgress,reviewInterruptionReason,reviewStageTimings} f
 import './verification.css';
 import {ChecklistSources} from './ChecklistReceipt.jsx';
 import {formatIpcError} from './errors.mjs';
+import {readVerificationPoll} from './verification-poll.mjs';
 
 const actionNames={fill:'填写',click:'点击',assertText:'断言文字',assertCount:'断言数量'};
 const statusNames={running:'执行中',passed:'通过',failed:'失败',interrupted:'已中断',cancelled:'已停止',skipped:'未执行'};
@@ -24,15 +25,25 @@ function useInfo({api,visible,threadId,runId,project,revision,working,token,test
   const [result,setResult]=useState(null);
   useEffect(()=>{
     if(!visible || !project) return;
-    let current=true,timer;
+    let current=true,timer,previous;
+    const ref={...(threadId?{threadId}:{}),...(runId?{runId}:{})};
     async function read() {
       try {
-        const info=await api.verificationInfo({...(threadId?{threadId}:{}),...(runId?{runId}:{})});
+        const response=await api.verificationInfo({...ref,logCursor:previous?.cursor ?? null});
         if(!current) return;
-        setResult({scope,info,testRequest});
+        let next=readVerificationPoll(previous,response);
+        if(!next) {
+          const info=await api.verificationInfo(ref);
+          if(!current) return;
+          next={info};
+        }
+        const {info}=next;
+        if(next!==previous) setResult({scope,info,testRequest});
+        previous=next;
         const active=working || ['running','starting','stopping'].includes(info.server?.state) || info.records?.some(record=>record?.state==='running');
         if(active) timer=setTimeout(read,info.server?.url&&!working?1800:650);
       } catch(error) {
+        previous=undefined;
         if(current) {setResult(old=>({scope,info:old?.scope===scope?old.info:null,error:human(error),testRequest}));if(working)timer=setTimeout(read,1000);}
       }
     }

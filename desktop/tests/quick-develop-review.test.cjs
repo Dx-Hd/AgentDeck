@@ -572,3 +572,78 @@ test('quickDevelopReview review prompt compacts only verified all-passed npm:tes
   assert.match(unitPrompt, /UNIT-TEST-RAW-PASS/);
   assert.doesNotMatch(unitPrompt, unverifiedReceipt);
 });
+
+test('local quick summary preserves the delivery owner, independent review and receipt binding', async t=>{
+  const {localReviewSummary}=require('../core/quick-develop-review.cjs');
+  const {answerStep}=require('../core/delivery-answer.cjs');
+  const {passingLog}=require('./fixtures/local-summary-log.cjs');
+  const calls=[];
+  const {engine,store,dir}=await fixture(t,async({role,project,prompt})=>{
+    calls.push(role.id);
+    if(role.id==='developer'){
+      await fs.writeFile(path.join(project,'feature.txt'),'ok');
+      return {text:'已改动，未做手机端测试。'};
+    }
+    if(role.id==='reviewer'){
+      assert.equal(role.access,'read');
+      assert.match(prompt,/Node 统计 总数 10/);
+      return {text:JSON.stringify({verdict:'pass',summary:'通过',checks:['核对文件与测试范围']})};
+    }
+    return {text:'经理原路径'};
+  });
+  const project=path.join(dir,'project');
+  await fs.mkdir(project);
+  await engine.setProject(project);
+  await fs.writeFile(path.join(project,'package.json'),JSON.stringify({scripts:{'test:review':'node test-log.cjs'}}));
+  await fs.writeFile(path.join(project,'test-log.cjs'),'console.log('+JSON.stringify(passingLog())+')');
+  const service=new ProjectVerification({engine,commands:new ProjectCommands(),browser:{close(){}},dataDir:dir});
+  t.after(()=>service.close());
+  engine.preReviewValidation=(...args)=>service.runPreReviewTest(...args);
+  store.saveProjectTeam(project,{roleIds:['manager','developer','reviewer'],autoReviewTest:'npm:test:review',autoReviewTiming:'before-review'});
+  async function launch(localSummary){
+    calls.length=0;
+    const ids=await engine.send({text:'@开发工程师 @审查员 请修复示例入口。',quickDevelopReview:true,localSummary});
+    const {run}=engine.resolve(ids);
+    await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
+    assert.equal(run.state,'completed',run.error);
+    return {run,ids};
+  }
+  const {run,ids}=await launch(true);
+  assert.deepEqual(calls,['developer','reviewer']);
+  const [dev,review,summary]=run.steps;
+  assert.equal(summary.localSummary,true);
+  assert.equal(answerStep(run),summary);
+  assert.equal(summary.roleId,'manager');
+  assert.equal(summary.provider,'workbench');
+  assert.equal(summary.confirmedModel,undefined);
+  assert.equal(summary.sessionId,'');
+  for(const text of [dev.output,review.output,'跳过 1','feature.txt',review.preReviewVerificationId,'总耗时'])
+    assert.ok(summary.output.includes(text),text);
+  assert.equal(store.readArchivedThread(ids.threadId).runs[0].steps[2].output,summary.output);
+  const {EfficiencyIndex}=require('../core/efficiency.cjs');
+  const roles=new EfficiencyIndex(store).query({groupBy:'role'}).rows.map(r=>r.label);
+  assert.deepEqual(roles.sort(),[dev.roleName,review.roleName].sort());
+  for(const invalidate of [
+    r=>r.prompt='修复后请项目经理汇总风险',
+    r=>r.verifications[0].preReview.writeVersion='stale',
+    r=>r.verifications[0].log=r.verifications[0].log.replace('总数 10','总数 100'),
+    r=>r.steps[1].verdict='unverified',
+    r=>r.verifications[0].log='',
+    r=>r.steps[0].attempt=2,
+    r=>r.steps[2].role.prompt='自定义经理',
+    r=>r.supplements=[{text:'补充'}],
+    r=>r.acceptance={replyContains:'原文'},
+    r=>r.steps[1].preReviewVerificationId='wrong',
+  ]){
+    const copy=structuredClone(run);
+    invalidate(copy);
+    assert.equal(localReviewSummary(copy,copy.steps[2]),undefined);
+  }
+  const standard=await launch(false);
+  assert.deepEqual(calls,['developer','reviewer','manager']);
+  assert.equal(answerStep(standard.run).output,'经理原路径');
+  engine.skills={promptForTeam:({roleId})=>roleId==='manager'?'由经理判断风险':''};
+  const customized=await launch(true);
+  assert.deepEqual(calls,['developer','reviewer','manager']);
+  assert.equal(answerStep(customized.run).output,'经理原路径');
+});

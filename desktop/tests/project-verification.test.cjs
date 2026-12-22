@@ -29,7 +29,10 @@ test('workbench tracks actual rerun stages separately from the old failed receip
   const saved=[],labels=[];
   const board=()=>getTaskBoard([thread])[0];
   const engine={store:{threads:new Map([[thread.id,thread]])},resolve:()=>({thread,run}),
-    save:()=>saved.push(structuredClone(run.verifications.at(-1))),
+    save(thread,options){
+      saved.push(structuredClone(run.verifications.at(-1)));
+      if(options?.archive===false) this.onChange(thread.id);
+    },
     onChange:()=>labels.push(board().runningProgress?.stageLabel)};
   const work=new ProjectVerification({engine,commands,browser:{close(){}},dataDir:folder});
   t.after(async()=>{

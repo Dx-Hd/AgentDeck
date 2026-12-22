@@ -1,0 +1,28 @@
+.team-qa {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--sidebar);
+  overflow-wrap: anywhere;
+}
+.team-qa label, .team-qa-heading, .team-qa-script {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.team-qa label { font-weight: 600; cursor: pointer; }
+.team-qa-heading, .team-qa-script { justify-content: space-between; flex-wrap: wrap; }
+.team-qa-heading > span, .team-qa-script > span { font-size: 12px; color: var(--accent); }
+.team-qa .team-qa-hint, .team-role-capability {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.team-role-capability { color: var(--text-muted); }
+.team-qa .team-qa-warning { font-size: 12px; color: var(--warning); }
+.team-qa-recommendation { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.team-qa-recommendation code { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.team-qa-script code { min-width: 0; }
+.team-qa-script .project-action { background: var(--surface); color: var(--accent); }

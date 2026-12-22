@@ -1301,7 +1301,7 @@ test('review diagnostics report real parallel group count and 18-suite count for
   const fingerprint = 'f'.repeat(64);
   const suiteLines = windowsUiSuites.map(([name]) => `${name} · 通过 · 退出码 0 · 20ms`);
   for (const [lanesValue, expectedLabel, scheduleLine] of [
-    ['', '2 组并行', '[Windows UI] 并行调度：隐藏窗口组（4 套：smoke-delivery-record-ui.cjs, smoke-verification-log-ui.cjs, smoke-history-search-ui.cjs, smoke-diff-review.cjs）与其余套件（14 套）并行运行，最多 2 个套件进程同时运行。'],
+    ['', '2 组并行', '[Windows UI] 并行调度：隐藏窗口组（4 套：smoke-delivery-record-ui.cjs, smoke-composer-order-ui.cjs, smoke-history-search-ui.cjs, smoke-diff-review.cjs）与其余套件（14 套）并行运行，最多 2 个套件进程同时运行。'],
     ['2', '3 组并行', '[Windows UI] 并行调度：三组并行（组1（12 套）、组2（4 套）、组3（2 套）），最多 3 个套件进程同时运行。'],
     ['3', '4 组并行', '[Windows UI] 并行调度：四组并行（组1（11 套）、组2（2 套）、组3（2 套）、组4（3 套）），最多 4 个套件进程同时运行。'],
   ]) {

@@ -1,4 +1,4 @@
-# AgentDeck 2.5 · Windows 工作台
+# AgentDeck 2.6 · Windows 工作台
 
 解压整个 Windows 便携包，双击目录里的 `AgentDeck.exe`。程序直接调用你本机已登录的官方 AI 编程 CLI（Codex CLI、Antigravity CLI、Claude Code 等），不经过第三方中转计费。
 

@@ -10,6 +10,7 @@ import { stripVTControlCharacters } from 'node:util';
 import windowsUiSuites from '../core/windows-ui-suites.cjs';
 import reviewStageProgress from '../core/review-stage-progress.cjs';
 import windowsUiDisplay from '../tests/fixtures/windows-ui-display.cjs';
+import selfDevelopment from '../core/self-development.cjs';
 
 const desktop = path.resolve(import.meta.dirname, '..');
 const repository = path.dirname(desktop);
@@ -39,7 +40,8 @@ const suites = windowsUiSuites.map(([file, prefix, ...reopenSwitches]) => ({ fil
 export const HIDDEN_WINDOW_SUITES = new Set([
   'smoke-history-search-ui.cjs',
   'smoke-diff-review.cjs',
-  'smoke-verification-log-ui.cjs',
+  // Balance the two default lanes. Composer includes device, goal and relay checks.
+  'smoke-composer-order-ui.cjs',
   'smoke-delivery-record-ui.cjs',
 ]);
 
@@ -49,7 +51,7 @@ export const PARALLEL_SPLIT_SUITES = new Set([
 ]);
 
 export const PARALLEL_SECOND_GROUP_SUITES = new Set([
-  'smoke-composer-order-ui.cjs',
+  'smoke-verification-log-ui.cjs',
 ]);
 
 export const PARALLEL_FOUR_GROUP_LANES = [
@@ -379,6 +381,12 @@ function spawnAsync(command, args, options) {
 }
 
 async function resolveDisplayTestEnv(electron, scratch, baseEnv, options, workbenchReview) {
+  if (selfDevelopment.isSelfDevelopment(repository)) {
+    // A direct npm run also probes the current layout. Ignore stale or conflicting shell overrides.
+    baseEnv = { ...baseEnv, AGENTDECK_UI_TEST_PRIMARY: '0', AGENTDECK_UI_TEST_NATIVE_FOCUS: '0',
+      AGENTDECK_UI_TEST_PRESERVE_FOCUS: '1', AGENTDECK_UI_TEST_DISPLAY_ID: '' };
+    workbenchReview = true;
+  }
   const { displayId, preserveFocus, primaryOnly } = windowsUiDisplay.parseDisplayConfig(baseEnv);
   const workbenchInactive = workbenchReview && baseEnv.AGENTDECK_UI_TEST_NATIVE_FOCUS !== '1';
   if (!workbenchInactive && (displayId === null || !preserveFocus)) return buildDisplayTestEnv(baseEnv);
@@ -395,6 +403,10 @@ async function resolveDisplayTestEnv(electron, scratch, baseEnv, options, workbe
   if (result.status !== 0) throw new Error('无法读取 Electron 当前显示器布局。');
   const layout = JSON.parse(await readFile(report, 'utf8'));
   const resolvedId = windowsUiDisplay.resolveInactiveDisplayId(layout, displayId, primaryOnly);
+  if (!primaryOnly) {
+    const target = layout.displays.find(display => display.id === resolvedId);
+    windowsUiDisplay.assertTestDisplay(target, layout.primary, { fullRight: true });
+  }
   if (displayId === null) {
     console.log(`[Windows UI] 自动选用唯一的右侧副屏 ${resolvedId}。`);
   } else if (resolvedId !== displayId) {
@@ -527,7 +539,9 @@ async function main(suites) {
       };
       delete electronEnv.ELECTRON_RUN_AS_NODE;
       const args = [script, '--user-data-dir=' + profile];
-      let result = await spawnAsync(electron, args, { ...options, env: electronEnv });
+      // This suite also runs device, long-goal and relay scenarios in sequence.
+      const timeout = path.basename(script) === 'smoke-composer-order-ui.cjs' ? 180_000 : options.timeout;
+      let result = await spawnAsync(electron, args, { ...options, timeout, env: electronEnv });
       for (const reopenSwitch of reopenSwitches) {
         if (result.status !== 0 || result.error || result.signal) break;
         result = await spawnAsync(electron, [...args, reopenSwitch], { ...options, env: electronEnv });
@@ -671,7 +685,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
     // standard review receipt and use the same isolated build and profile.
     const appearance = { file: 'smoke-appearance.cjs', prefix: 'agentdeck-appearance-smoke-',
       reopenSwitches: ['--verify-restart'], state: '未执行' };
-    const target = [...suites, appearance].find(suite => suite.file === process.argv[3]);
+    const experience = { file: 'smoke-run-experience.cjs', prefix: 'agentdeck-run-experience-', reopenSwitches: [], state: '未执行' };
+    const target = [...suites, appearance, experience].find(suite => suite.file === process.argv[3]);
     if (!target || process.argv.length !== 4 || process.env[reviewStageProgress.reviewStageTokenEnv])
       throw new Error('单套窗口测试仅供独立运行，请指定已登记的套件文件名。');
     console.log('[Windows UI] 独立定向测试', target.file);

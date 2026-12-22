@@ -1,6 +1,8 @@
 'use strict';
 
 const {randomUUID,createHash}=require('node:crypto');
+const {serialize}=require('node:v8');
+const {maxLog,testLogTruncation}=require('./project-test-log.cjs');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const {checkedBrowser,checkedBrowserSteps}=require('./local-browser.cjs');
@@ -257,6 +259,37 @@ async function awaitExisting(job,signal) {
   try {await Promise.race([finished,cancelled]);} finally {signal.removeEventListener('abort',abort);}
 }
 
+// Only the live test's log is append-only. Recompute all other fields on every
+// poll, including available actions. Never use a client cursor for authorization.
+function pollResponse(info,active,cursor) {
+  const record=info.records.at(-1);
+  if(record?.kind!=='test' || record.state!=='running' || typeof record.log!=='string' || record.log.length<256) return info;
+  const position=active.get(record.id)?.logPosition;
+  const {log,id}=record;
+  if(!Number.isSafeInteger(position) || position<log.length) return info;
+  const head=position>maxLog?testLogTruncation(log)?.tailStart:0;
+  if(head===undefined) return info;
+  const records=info.records.slice();
+  records[records.length-1]={...record,log:''};
+  const metadata={...info,records};
+  // Never serialize historical logs or a large server log twice. In that
+  // case only delta-encode the live log and carry the other fields verbatim.
+  const stamp=records.length===1 && !(info.server?.log?.length>4096)
+    ?createHash('sha256').update(serialize(metadata)).digest('base64url'):'*';
+  const from=cursor?.position;
+  const keep=Number.isSafeInteger(from) && from>=0 && from<=position?log.length-head-(position-from):0;
+  // If the subscriber fell behind the retained tail, send a fresh basis.
+  // Allow room for framing so a small log is cheaper to send whole.
+  if(!cursor || cursor.id!==id || keep<256 ||
+      typeof cursor.stamp!=='string' || !/^(?:[A-Za-z0-9_-]{43}|\*)$/.test(cursor.stamp)) {
+    return {...info,logCursor:{id,position,stamp}};
+  }
+  const patch={id,from,position,base:cursor.stamp,head,keep,text:log.slice(head+keep)};
+  if(head && from<=maxLog) patch.prefix=log.slice(0,head);
+  if(stamp==='*' || stamp!==cursor.stamp) Object.assign(patch,{stamp,metadata});
+  return {logPatch:patch};
+}
+
 class ProjectVerification {
   constructor({engine,commands,browser,dataDir,maxImages=200,maxImageBytes=64*1024*1024}) {
     this.engine=engine;
@@ -338,8 +371,9 @@ class ProjectVerification {
         }
       } catch {}
     }
-    return {project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},
+    const info={project,...available,defaultTest:defaultTest || '',server:project?this.commands.serverState(project):{state:'stopped'},
       records,reviewReceipts,browserCorrections,browserReruns,error};
+    return reference?.logCursor===undefined?info:pollResponse(info,this.active,reference.logCursor);
   }
   savedReviewTarget({thread,run},record) {
     const {reviewContinuation:receipt,savedReviewProof:proof}=record || {};
@@ -623,7 +657,7 @@ class ProjectVerification {
     if(!currentWorkspace || currentWorkspace!==expectedWorkspace) return false;
     return this.canReusePreReviewStateNow(thread,run,existing,reviews);
   }
-  async runPreReviewTest(thread,run,signal,targets,{reuseOnly=false}={}) {
+  async runPreReviewTest(thread,run,signal,targets,{reuseOnly=false,force=false}={}) {
     const preReviewReviews=()=>{
       if(Array.isArray(targets) && targets.length) return targets.filter(isProjectReviewStep);
       const queued=run.steps?.filter(step=>isProjectReviewStep(step) && ['queued','running'].includes(step.state));
@@ -640,6 +674,7 @@ class ProjectVerification {
       return {writeVersion,lastWriteAt,existing};
     };
     let {writeVersion,lastWriteAt,existing}=lookup();
+    if(force && !reuseOnly && existing?.state!=='running') existing=null;
     const reviews=preReviewReviews();
     const evidenceRetry=!reuseOnly && reviews.find(step=>step.preReviewEvidenceReuse?.attempt===step.attempt &&
       step.preReviewEvidenceReuse?.verificationId);
@@ -773,10 +808,11 @@ class ProjectVerification {
     let workspaceBefore, namedProtection, testProtection, draftPreview;
     const isLive=()=>!this.closing && !this.engine.closing && !signal.aborted &&
       record.state==='running' && this.active.has(record.id);
-    const onLog=log=>{
+    const onLog=(log,position)=>{
       if(!isLive()) return;
       const firstOutput=!record.log;
       record.log=log;
+      this.active.get(record.id).logPosition=position;
       // The panel polls the live record. Only the new log entry point needs a workspace notification.
       if(firstOutput && record.preReview) this.engine.onChange?.(thread.id);
     };
@@ -804,14 +840,11 @@ class ProjectVerification {
               (completed===previous.completed && (!breakdown || hadBreakdown)) ||
               (hadBreakdown && (!breakdown || breakdown.passed<previous.passed || breakdown.failed<previous.failed)))) return;
           stage.suites={completed,total,...(breakdown?{passed:breakdown.passed,failed:breakdown.failed}:{})};
-          // Persist confirmed counts so recovery can use them without a final process result.
-          this.engine.save(thread,{archive:false});
-          return;
         } else return;
       }
-      // Keep observed stage boundaries available if the workbench exits before the final result.
-      this.engine.save(thread,{archive:false});
-      this.engine.onChange?.(thread.id);
+      // Each accepted update must be durable before its one save notification.
+      // Engine and Store fall back to a full save for concurrent or older rounds.
+      this.engine.save(thread,{archive:false,checkpoint:run});
     }:undefined;
     if(preReviewCombination) {
       if(signal.aborted) noteInterruption();

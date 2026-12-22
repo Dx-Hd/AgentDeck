@@ -14,6 +14,8 @@ const {localTests,runLocal,sameList}=require('./project-test-local.cjs');
 const {maxLog,maxStderrLog,stderrHeadLimit,collectTestLog}=require('./project-test-log.cjs');
 const {reviewStageTokenEnv,observeReviewStages}=require('./review-stage-progress.cjs');
 const {terminateProcessTree}=require('./process-tree.cjs');
+const {selfDevelopmentTest}=require('./self-development.cjs');
+const {verifyEntry,recommendTests,isPlaywrightTest}=require('./test-discovery.cjs');
 
 const windows=process.platform==='win32';
 const testLogInterval=500;
@@ -50,11 +52,11 @@ async function scriptList(root) {
     try {body=JSON.parse((await fs.promises.readFile(manifest,'utf8')).replace(/^\uFEFF/,''));}
     catch {throw new Error('项目的 package.json 不是有效 JSON。');}
     const items=Object.entries(body?.scripts ?? {}).filter(([name,cmd])=>name.length<=120 && typeof cmd==='string' && cmd.trim());
-    const group=pattern=>items.filter(([name])=>pattern.test(name)).map(([name])=>({
+    const group=pattern=>items.filter(([name])=>pattern.test(name)).map(([name,cmd])=>({
       id:'npm:'+name,label:name,command:['test','start'].includes(name)?'npm '+name:'npm run '+name,
-      kind:'npm',args:['run',name],
+      kind:'npm',args:['run',name],...(isPlaywrightTest(cmd)?{playwright:true}:{}),
     }));
-    return {tests:group(testName),servers:group(serverName)};
+    return {tests:group(testName),servers:group(serverName),manifest:body};
   }
   const files=[];
   for(const prefix of ['','test','tests']) {
@@ -89,12 +91,25 @@ function findRuntime(candidates,root,match=()=>true) {
 
 function runtime(root,entry) {
   const dirs=[...new Set((process.env.PATH || '').split(path.delimiter).map(item=>item.trim().replace(/^"|"$/g,'')).filter(value=>path.isAbsolute(value)))];
-  if(isLocalProjectTestId(entry.id)) {
+  if(isLocalProjectTestId(entry.id) || entry.kind==='python') {
     const python=entry.kind==='python';
     const names=python?(windows?['python.exe','python3.exe']:['python3','python']):[windows?'go.exe':'go'];
     const binary=findRuntime(names.flatMap(name=>dirs.map(dir=>path.join(dir,name))),root,
       real=>!windows || !/[\\/]WindowsApps[\\/]/i.test(real));
     if(!binary) throw new Error('未找到本机已安装的 '+(python?'Python 3':'Go')+' 运行环境。');
+    if(entry.server) {
+      const env={...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',FLASK_DEBUG:'0',BROWSER:'none'};
+      delete env.PYTHONPATH;
+      delete env.PYTHONHOME;
+      return {binary,args:entry.args,env};
+    }
+    if(entry.id==='python:verify') {
+      // An explicitly selected standalone script, never counted as isolated unittest evidence.
+      const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>
+        /^(?:SYSTEMROOT|SYSTEMDRIVE|WINDIR|TEMP|TMP|TMPDIR|LANG|LC_ALL)$/i.test(name)));
+      env.PATH=path.dirname(binary)+path.delimiter+(windows?path.join(process.env.SystemRoot || 'C:\\Windows','System32'):'/usr/bin:/bin');
+      return {binary,args:entry.args,env};
+    }
     return {binary};
   }
   const name=windows?'node.exe':'node';
@@ -110,6 +125,11 @@ function runtime(root,entry) {
   const npm=findRuntime(installs,root,value=>path.basename(value).toLowerCase()==='npm-cli.js');
   if(!npm) throw new Error('未找到本机 npm，请安装含 npm 的 Node.js 后重新运行。');
   env.npm_config_update_notifier='false';
+  if(entry.server) Object.assign(env,{BROWSER:'none',HOST:'127.0.0.1'});
+  if(entry.playwright) {
+    for(const key of Object.keys(env)) if(/^(PWDEBUG|PLAYWRIGHT_HTML_OPEN)$/i.test(key)) delete env[key];
+    env.PLAYWRIGHT_HTML_OPEN='never';
+  }
   return {binary,args:[npm,...entry.args],env};
 }
 
@@ -153,8 +173,8 @@ function commandProcess(binary,args,root,env) {
 }
 
 class ProjectCommands {
-  constructor({onChange=()=>{},testTimeoutMs=5*60*1000}={}) {
-    this.onChange=onChange;this.testTimeoutMs=testTimeoutMs;
+  constructor({onChange=()=>{},testTimeoutMs=5*60*1000,screen}={}) {
+    this.onChange=onChange;this.testTimeoutMs=testTimeoutMs;this.screen=screen;
     this.servers=new Map();this.active=new Set();this.aliases=new Map();this.closed=false;
   }
   async root(project) {
@@ -164,11 +184,22 @@ class ProjectCommands {
   }
   async catalog(project) {
     const root=await this.root(project);
-    const [items,local]=await Promise.all([scriptList(root),localTests(root)]);
-    return {tests:[...items.tests,...local].map(view),servers:items.servers.map(view)};
+    const [items,local,verify]=await Promise.all([scriptList(root),localTests(root),verifyEntry(root)]);
+    const tests=[...items.tests,...local,...(verify?[verify]:[])];
+    const recommendation=await recommendTests(root,items.manifest,tests);
+    return {tests:tests.map(view),servers:items.servers.map(view),recommendation};
+  }
+  async webScripts(root) {
+    const {servers,manifest}=await scriptList(root);
+    return servers.filter(entry=>!/(?:^|[\s\\/])electron(?:\.exe)?(?:\s|$)|(?:^|\s)--open\b/i.test(manifest.scripts[entry.label])).map(view);
   }
   async entry(root,id,group) {
     if(typeof id!=='string' || id.length>256) throw new Error('请选择本项目声明的命令。');
+    if(group==='tests' && id==='python:verify') {
+      const verify=await verifyEntry(root);
+      if(!verify) throw new Error('verify.py 不在当前项目的测试清单中。');
+      return verify;
+    }
     const entries=group==='tests' && isLocalProjectTestId(id)?await localTests(root):(await scriptList(root))[group];
     const entry=entries.find(item=>item.id===id);
     if(!entry) throw new Error(group==='tests'?'所选测试不在当前项目的测试清单中。':'所选服务不在当前项目的服务清单中。');
@@ -200,6 +231,8 @@ class ProjectCommands {
   launch(root,entry,server,signal,onLog,execution,onReviewStage) {
     if(this.closed) throw new Error('验证服务正在关闭。');
     const {binary,args,env}=execution || runtime(root,entry);
+    const policy=!server && !execution ? selfDevelopmentTest(root,entry.id,this.screen) : null;
+    if(policy) Object.assign(env,policy.env);
     // Match events from this invocation directly on stdout, before log truncation.
     const stageToken=onReviewStage && randomUUID();
     const runtimeId=!server && execution && runtimeKey(binary,entry);
@@ -211,6 +244,7 @@ class ProjectCommands {
     const job={root,child,state,server,done:false,ending:'',probes:0};
     this.active.add(job);
     let started,ended,spawnError;
+    let logPosition=0;
     job.started=new Promise(resolve=>{started=resolve;});
     job.finished=new Promise(resolve=>{ended=resolve;});
     const append=value=>{
@@ -218,6 +252,7 @@ class ProjectCommands {
       const chunk=stripVTControlCharacters(value).replace(/\r\n/g,'\n').replace(/\r/g,'\n');
       if(testLog) {
         testLog.append(chunk);
+        logPosition+=chunk.length;
         if(chunk && onLog && !job.notification && !job.ending && !this.closed && !signal?.aborted) {
           job.notification=setTimeout(()=>{
             job.notification=null;
@@ -225,7 +260,7 @@ class ProjectCommands {
             const log=testLog.read();
             if(log===state.log) return;
             state.log=log;
-            onLog(log);
+            onLog(log,logPosition);
           },testLogInterval);
         }
         return;
@@ -251,7 +286,7 @@ class ProjectCommands {
     child.once('error',error=>{spawnError=error;started();});
     const abort=()=>{void this.stop(job,'cancel');};
     if(!server) {
-      job.timer=setTimeout(()=>{void this.stop(job,'timeout');},this.testTimeoutMs);
+      job.timer=setTimeout(()=>{void this.stop(job,'timeout');},policy?.timeoutMs ?? this.testTimeoutMs);
       signal?.addEventListener('abort',abort,{once:true});
     }
     child.once('close',(code,exitSignal)=>{
@@ -286,6 +321,7 @@ class ProjectCommands {
     return job;
   }
   stop(job,reason) {
+    if(job.closeStatic) return job.closeStatic();
     if(!job.done && !job.ending) {
       job.ending=reason;
       clearTimeout(job.probeTimer);
@@ -326,7 +362,7 @@ class ProjectCommands {
     }});
   }
   async runNamedTest(project,scriptId,tests,{signal,onLog,assertProject}={}) {
-    if(isLocalProjectTestId(scriptId)) throw new Error('具名草稿仅支持已核对的 Node 测试。');
+    if(isLocalProjectTestId(scriptId) || scriptId==='python:verify') throw new Error('具名草稿仅支持已核对的 Node 测试。');
     const root=await this.root(project);
     assertProject?.();
     const entry=await this.entry(root,scriptId,'tests');
@@ -345,13 +381,19 @@ class ProjectCommands {
     return observer.finish(result);
   }
   async startServer(project,scriptId) {
-    const root=await this.root(project),entry=await this.entry(root,scriptId,'servers'),key=keyOf(root);
+    const root=await this.root(project),entry=await this.entry(root,scriptId,'servers');
+    return this.startManaged(root,entry);
+  }
+  async startManaged(root,entry,staticFactory) {
+    const key=keyOf(root);
+    if(this.closed) throw new Error('验证服务正在关闭。');
     const prior=this.servers.get(key);
     if(prior && !prior.done) {
-      if(prior.state.scriptId!==scriptId || prior.ending) throw new Error('本项目已有服务，请先停止后再启动其他服务。');
+      if(prior.state.scriptId!==entry.id || prior.ending) throw new Error('本项目已有服务，请先停止后再启动其他服务。');
       await prior.started;return {...prior.state};
     }
-    const job=this.launch(root,entry,true);
+    const job=staticFactory?staticFactory():this.launch(root,{...entry,server:true},true);
+    if(staticFactory) this.active.add(job);
     this.servers.set(key,job);
     await job.started;return {...job.state};
   }

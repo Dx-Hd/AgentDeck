@@ -464,3 +464,41 @@ test('free chat emits push notifications and assigns stable message ids',async t
   notifiedFree.remove(started.id);
   assert.ok(events.length>=4);
 });
+
+test('free chat streaming keeps prior turns, updated title, replacements and full terminal state',async t=>{
+  const {readChatUpdate}=await import('../ui/free-chat-update.mjs');
+  const {free,talk,engine,ticket}=await fixture(t);
+  const first=await talk('第一轮');
+  const started=Promise.withResolvers(),done=Promise.withResolvers();
+  engine.adapters.runStep=async options=>{
+    options.beforePrompt({model:'test'});
+    started.resolve(options);
+    return done.promise;
+  };
+  const id=first.id;
+  free.start({id,text:'第二轮',ticket,model:'test'});
+  const job=free.jobs.get(id);
+  const {onUpdate}=await started.promise;
+  const api={chatRead:(...args)=>structuredClone(free.readUpdate(...args))};
+  const before=await readChatUpdate(api,id);
+  try {
+    onUpdate({text:'正在考虑'});
+    free.rename(id,'新标题');
+    const next=await readChatUpdate(api,id,before);
+    assert.strictEqual(next.messages[0],before.messages[0]);
+    assert.equal(next.title,'新标题');
+    assert.equal(next.messages[1].answer,'正在考虑');
+    assert.equal(before.messages[1].answer,'');
+    onUpdate({text:'完全替换'});
+    assert.deepEqual(await readChatUpdate(api,id,next),free.read(id));
+    assert.deepEqual(free.readUpdate(id,'stale'),free.read(id));
+    const broken={chatRead:(key,lastId)=>lastId?{...api.chatRead(key,lastId),count:99}:api.chatRead(key)};
+    assert.deepEqual(await readChatUpdate(broken,id,next),free.read(id));
+  } finally {
+    done.resolve({text:'最终答复'});
+    await job.done;
+  }
+  const final=await readChatUpdate(api,id,before);
+  assert.equal(final.messages[1].status,'done');
+  assert.deepEqual(final,free.read(id));
+});

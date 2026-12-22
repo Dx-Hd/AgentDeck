@@ -24,11 +24,13 @@ test('长对话测量 · 准备和短测分离，缺输入、乱序和单帧不�
   assert.throws(()=>verifyActions([{action:'first',frames:1,elapsedMs:1,maxGapMs:1},{action:'expand'}],[],true));
 });
 
-test('长对话测量 · 全部 96 轮、独立草稿、展开和重开正文具有可区分的预期',()=>{
+test('长对话测量 · 全部 96 轮、重开保留未发送的草稿及完整正文',()=>{
   const p=plan(),live=expectedReports(p,false),reopen=expectedReports(p,true);
   assert.equal(live.first,live.returned);
   assert.equal(live.stream,live.finished);
-  assert.equal(new Set([live.first,live.typed,live.short,live.stream,live.expanded,reopen.reopened,reopen.reopenedExpanded]).size,7);
+  assert.equal(new Set([live.first,live.typed,live.short,live.stream,live.expanded]).size,5);
+  assert.equal(reopen.reopened,live.finished);
+  assert.equal(reopen.reopenedExpanded,live.expanded);
   const {long,run}=corpus();
   long.runs.push(run);
   assert.equal(digest(projection(long)),live.first);
@@ -92,14 +94,15 @@ test('长对话测量 · 临时库和真实引擎逐步增量、旧游标拒绝�
     assert.equal(result.rounds,96);
     assert.equal(result.steps,191);
     store=new Store(file);
-    assert.equal(digest(projection(store.threads.get(long.id),'',true)),p.reopenedExpanded);
+    // Drafts are restored by the renderer, separately from the SQLite thread.
+    assert.equal(digest(projection(store.threads.get(long.id),draft,true)),p.reopenedExpanded);
     store.close();
     assert.deepEqual(verifyDatabase(file,true),result);
     const db=new DatabaseSync(file);
     try {
       const row=JSON.parse(db.prepare('SELECT body FROM threads WHERE id=?').get(long.id).body);
       row.runs[0].steps[0].diff+=' · 意外改动';
-      assert.equal(digest(projection(row)),p.reopened);
+      assert.equal(digest(projection(row,draft)),p.reopened);
       db.prepare('UPDATE threads SET body=? WHERE id=?').run(JSON.stringify(row),long.id);
     } finally {db.close();}
     assert.throws(()=>verifyDatabase(file,true),/正文、步骤、差异或状态不符/);

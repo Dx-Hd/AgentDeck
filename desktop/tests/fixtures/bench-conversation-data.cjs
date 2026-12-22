@@ -82,7 +82,7 @@ function plan() {
   assert.ok(step.output.length>2200 && step.output.endsWith('END-096'));
   const expanded=digest(projection(long,draft,true));
   return {views,first,short:digest(projection(short)),typed,sequence,folded:digest(projection(long,draft)),expanded,
-    reopened:digest(projection(long)),reopenedExpanded:digest(projection(long,'',true))};
+    reopened:digest(projection(long,draft)),reopenedExpanded:expanded};
 }
 
 // All 95 archived rounds and the short control include complete step bytes,

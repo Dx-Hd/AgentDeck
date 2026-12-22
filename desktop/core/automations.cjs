@@ -20,6 +20,54 @@ const scheduled = pending => pending?.trigger==='schedule' || pending?.occurrenc
 const expiredGoal=(goal,at)=>goal!=null && (!Number.isSafeInteger(goal.deadline) || goal.deadline<=at);
 const expiredMessage='持续目标已到截止时间，未派发。请重新核对目标和截止时间。';
 const futureSlot=(goal,next)=>next!=null && !expiredGoal(goal,next)?next:null;
+const overlapMessage='上一轮仍在执行，本次已跳过。';
+const routingMessage='连续两次 Codex 工作区路由连接失败且任务没有进展，本次已跳过。最近一次失败 15 分钟后按计划重试，也可手动运行。';
+
+// Use only completed, linked attempts. Never infer a connection outage from
+// arbitrary CLI prose, a partial write snapshot or an ambiguous tool result.
+function routingFailure(run) {
+  if(run?.state!=='failed' || run.steps?.length!==1 || run.taskChanges?.length ||
+      run.verifications?.length || run.supplements?.length || run.namedDraft || run.recovery?.events?.length) return false;
+  const step=run.steps[0],failure=step?.failure;
+  if(step?.state!=='failed' || step.provider!=='codex' || step.attempt!==1 || step.modelDecision ||
+      step.error!==run.error || !/^(?:Error running remote compact task: )?workspace routing discovery (?:failed|timed out)$/i.test(step.error) ||
+      !['network','other'].includes(failure?.kind) || failure.unverifiedTurn || failure.sawReplyText ||
+      failure.observedPermissionDenial || step.output || step.rawOutput || step.diff || step.files?.length ||
+      step.unverifiedFileChanges || step.handoffUnsafe || step.attemptHistory?.length) return false;
+  const evidence=step.changeEvidence;
+  return step.access==='read' || (step.access==='write' && evidence?.captureComplete===true &&
+    evidence.source==='none' && evidence.fileCount===0);
+}
+
+function routingCooldown(store,rule,pending,now) {
+  if(pending.trigger!=='schedule' || rule.schedule.type!=='interval' || rule.schedule.minutes>=15 ||
+      rule.goal || rule.command || rule.workflow || !rule.projectGrant) return false;
+  let latest;
+  for(const entry of rule.history) {
+    if(entry.occurrence===pending.occurrence) continue;
+    if(entry.trigger!=='schedule' || entry.project!==rule.project || entry.at<=rule.updatedAt) return false;
+    if(entry.state==='skipped' && [overlapMessage,routingMessage].includes(entry.error)) continue;
+    if(!entry.threadId || !entry.runId || !Number.isSafeInteger(entry.at)) return false;
+    const threads=store.threads;
+    const thread=threads?.cold?.has(entry.threadId)?threads.read(entry.threadId):threads?.get(entry.threadId);
+    const run=thread?.runs?.[0],source=run?.source;
+    if(thread?.id!==entry.threadId || thread.project!==rule.project || thread.runs?.length!==1 || run?.id!==entry.runId ||
+        source?.kind!=='automation' || source.id!==rule.id || source.occurrence!==entry.occurrence ||
+        source.trigger!=='schedule' || source.projectGrant!==rule.projectGrant || run.prompt!==rule.text ||
+        !routingFailure(run) || !Number.isSafeInteger(run.createdAt) || !Number.isSafeInteger(run.finishedAt) ||
+        run.finishedAt<run.createdAt || run.finishedAt>now) return false;
+    const step=run.steps[0];
+    if(step.roleId!==rule.roleId || !step.role) return false;
+    if(latest) {
+      return latest.id!==run.id && run.finishedAt<=latest.createdAt &&
+        latest.finishedAt-run.finishedAt<15*minute && isDeepStrictEqual(latest.steps[0].role,step.role) &&
+        isDeepStrictEqual(store.projectRoles?.(rule.project).find(role=>role.id===rule.roleId),step.role);
+    }
+    if(now-run.finishedAt>=15*minute) return false;
+    latest=run;
+  }
+  return false;
+}
 function checkGoalWindow(goal,now,nextAt) {
   if(expiredGoal(goal,now)) throw new Error(expiredMessage);
   if(nextAt!=null && expiredGoal(goal,nextAt)) throw new Error('下次运行须早于持续目标的截止时间。');
@@ -526,6 +574,15 @@ class Automations {
           }
           if (!ids) {
             assertDispatch();
+            // Keep project and quota checks, manual requests and durable receipts
+            // ahead of the cooldown. The existing timer owns the next probe.
+            let cooling=false;
+            try {cooling=routingCooldown(this.store,this.get(id),pending,this.now());}
+            catch { /* Stale or unreadable history is not evidence to skip a scheduled task. */ }
+            if(cooling) {
+              this.recordResult(id,pending.occurrence,null,{error:routingMessage},'skipped');
+              return null;
+            }
             // The engine also checks after its asynchronous project lookup,
             // before recording the new run. This function is never persisted.
             ids=await this.dispatch({project,text,roleId:pending.roleId,source,assertDispatch,
@@ -645,7 +702,7 @@ class Automations {
       const next=futureSlot(rule.goal,nextTime(rule.schedule,due));
       const occurrence='schedule:'+due;
       if (this.busy(rule) || this.inFlight.has(rule.id)) {
-        const skipped={occurrence,at:due,trigger:'schedule',state:'skipped',threadId:'',runId:'',error:'上一轮仍在执行，本次已跳过。'};
+        const skipped={occurrence,at:due,trigger:'schedule',state:'skipped',threadId:'',runId:'',error:overlapMessage};
         const {history,archive}=this.append(rule,skipped);
         this.put({...rule,nextAt:next,history},archive);
       } else work.push(this.reserve(rule,'schedule',due,occurrence,next));

@@ -97,6 +97,7 @@ async function assemble(stage) {
     buildUI(path.join(appDesktop, 'compiled')),
   ]);
 
+  await cp(path.join(root,'node_modules','playwright-core'),path.join(appDir,'node_modules','playwright-core'),{recursive:true});
   const ptySource=path.join(root,'node_modules','node-pty');
   const ptyTarget=path.join(appDir,'node_modules','node-pty');
   const arch='win32-'+process.arch;
@@ -109,7 +110,7 @@ async function assemble(stage) {
   }
   const licenses = path.join(stage, 'resources', 'licenses');
   await mkdir(licenses, { recursive: true });
-  for (const name of ['react', 'react-dom', 'scheduler', 'uqr', 'node-pty']) {
+  for (const name of ['react', 'react-dom', 'scheduler', 'uqr', 'node-pty', 'playwright-core']) {
     await cp(path.join(root, 'node_modules', name, 'LICENSE'), path.join(licenses, name + '.txt'));
   }
   for (const [pkg, targetName] of [

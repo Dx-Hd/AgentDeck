@@ -754,6 +754,33 @@ async function verify() {
   await wait('恢复职位后沿用入口恢复可用',async()=>await read('reuse-quick-develop-review','disabled')===false);
   console.log('PASS 沿用上轮分工入口、保留输入、角色改名、停用、文本权限及草稿点名限制回归通过。');
 
+  // The local test process supplies a deterministic fixture, not a second UI suite run.
+  const manifest=path.join(project,'package.json'),logScript=path.join(project,'summary-fixture.cjs');
+  const {passingLog}=require('./fixtures/local-summary-log.cjs');
+  fs.writeFileSync(manifest,JSON.stringify({scripts:{'test:review':'node summary-fixture.cjs'}}),{flag:'wx'});
+  fs.writeFileSync(logScript,'console.log('+JSON.stringify(passingLog())+')',{flag:'wx'});
+  await saveTeam({roleIds:team.roleIds,autoReviewTiming:'before-review',autoReviewTest:'npm:test:review'});
+  preReviewMarker='Node 统计 总数 10';
+  await click('new-thread');
+  await wait('本地汇总输入区',()=>read('insert-mention','tagName'));
+  await draft(quickTask,0);
+  await mouse('insert-mention');
+  await wait('本地汇总快捷项',()=>read(quickCombo,'tagName'));
+  await mouse(quickCombo);
+  await wait('本轮可选择本地汇总',()=>read('quick-local-summary','tagName'));
+  assert.equal(await read('quick-local-summary','checked'),false);
+  await mouse('quick-local-summary');
+  await wait('已勾选本地汇总',()=>read('quick-local-summary','checked'));
+  const localRun=await sendAndWait('本地汇总完成');
+  assert.equal(localRun.state,'completed',localRun.error);
+  assert.equal(localRun.localSummaryRequested,true,'快速派发未传递本轮本地汇总偏好');
+  assert.equal(localRun.steps.at(-1).localSummary,true,'符合条件的模拟组合测试应使用工作台本地汇总');
+  assert.ok(localRun.steps.at(-1).output.includes(localRun.steps[1].preReviewVerificationId));
+  await wait('显示本地交付来源',async()=>(await read('run-'+localRun.id,'textContent'))?.includes('工作台本地汇总'));
+  console.log('PASS 快速入口本地汇总默认关闭，选中后独立审查及本轮测试回执完整保留（模拟组合测试日志）。');
+  preReviewMarker='';
+  fs.unlinkSync(manifest);
+  fs.unlinkSync(logScript);
   await saveTeam(team);
   await exerciseRunContext({project,useProvider:provider=>{contextProvider=provider;},wait,read,click,mouse,setField,draft,text,snapshot});
   const {exerciseDeliveryCriteria}=require('./fixtures/delivery-criteria-ui.cjs');

@@ -569,6 +569,7 @@ class Store {
       if(groups.length) team.modelGroups=Object.fromEntries(groups);
     }
     if(team.autoReviewTest && saved.autoReviewTiming==='before-review') team.autoReviewTiming=saved.autoReviewTiming;
+    if(saved.smartQA===true) team.smartQA=true;
     if(saved.continueOriginalReview===true) team.continueOriginalReview=true;
     if (saved.reviewFallback) {
       try {team.reviewFallback=this.checkedReviewFallback(saved.reviewFallback);}
@@ -661,7 +662,7 @@ class Store {
       this.setMany([[projectTeamsKey,records],[modelDirectoriesKey,bindings]]);
       return null;
     }
-    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','modelGroups','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
+    if (!plainRecord(input) || !Array.isArray(input.roleIds) || Object.keys(input).some(key=>!['roleIds','profiles','modelGroups','smartQA','requiredTest','autoReviewTest','autoReviewTiming','reviewFallback','continueOriginalReview','antigravityQuotaFallback'].includes(key))) {
       throw new Error('请选择参与这个项目的职位。');
     }
     const known=new Map(this.roles.map(role=>[role.id,role]));
@@ -690,6 +691,12 @@ class Store {
       if(groups.length) team.modelGroups=Object.fromEntries(groups);
     }
     if(input.autoReviewTiming) team.autoReviewTiming=input.autoReviewTiming;
+    if(input.smartQA!==undefined && typeof input.smartQA!=='boolean') throw new Error('请选择是否开启智能验收。');
+    if(input.smartQA) {
+      if(!members.has('reviewer') || known.get('reviewer')?.enabled===false) throw new Error('智能验收需要启用项目中的审查员。');
+      this.assertProviderAccess('codex','read');
+      team.smartQA=true;
+    }
     if(input.continueOriginalReview!==undefined && typeof input.continueOriginalReview!=='boolean')
       throw new Error('请选择是否自动继续原审查。');
     if(input.continueOriginalReview) team.continueOriginalReview=true;

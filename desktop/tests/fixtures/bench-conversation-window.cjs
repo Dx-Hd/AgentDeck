@@ -106,7 +106,7 @@ async function observe(win,config,times,shown) {
   }
   const final=sequence.at(-1);
   await shown;
-  await show('first',views.long,'',!reopen,reopen?replyText(final):views.long.expect);
+  await show('first',views.long,reopen?draft:'',!reopen,reopen?replyText(final):views.long.expect);
   times.firstVisibleMs=Number(process.hrtime.bigint()-config.start)/1e6;
   // First paint uses each version's default. Compare editing and memory
   // with the same panel visible, including builds that start collapsed.
@@ -157,7 +157,7 @@ async function observe(win,config,times,shown) {
     } finally {if(web.debugger.isAttached()) web.debugger.detach();}
     await steady('completed');
   }
-  await show('expand',views.long,reopen?'':draft,false,replyText(final,true));
+  await show('expand',views.long,draft,false,replyText(final,true));
   await capture(reopen?'reopenedExpanded':'expanded');
   check();
   assert.equal(probe.feed.engine.hasActiveWork(),false);

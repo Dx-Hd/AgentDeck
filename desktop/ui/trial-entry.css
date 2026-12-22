@@ -1,0 +1,25 @@
+.studio button.trial-entry {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb,var(--accent) 30%,transparent);
+  background: color-mix(in srgb,var(--accent) 11%,var(--surface));
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.studio button.trial-entry:hover { background: color-mix(in srgb,var(--accent) 18%,var(--surface)); }
+.studio .run-foot button.trial-entry { height:26px; }
+@container workspace (max-width: 720px) {
+  .studio .topbar button.trial-entry { padding-inline:6px; gap:2px; }
+  .studio .topbar .studio-wave-toggle {display:none;}
+}
+@container workspace (max-width: 530px) {
+  .studio .topbar button.trial-entry span {display:none;}
+}

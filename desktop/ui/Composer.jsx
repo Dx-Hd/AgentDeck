@@ -39,7 +39,7 @@ function mentionAt(text,caret) {
 }
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
-  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter',noToolsBlocked=false,
+  tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,localSummary=false,onLocalSummary,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter',noToolsBlocked=false,
   api=null,skillIds=[],onSkillIds,onManageSkills,developThenReview:ordered=false,dispatchPreset,
   supplementTarget,onSupplementTarget}) {
   const providerName=useProviderName();
@@ -312,6 +312,11 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       </div>}
       {!supplementing && quickDevelopReview && <div className="quick-develop-review-bar" data-testid="quick-develop-review-active" role="status">
         <span className="quick-develop-review-label" title={description}><Icon name="route" size={14}/>{preReviewConfigured?'已选快速开发后审查 · 跳过规划（开发 → 工作台测试 → 只读审查 → 汇总）':'已选快速开发后审查 · 跳过规划（开发 → 只读审查 → 汇总 · 未配置审查前测试）'}</span>
+        {preReviewConfigured && projectTeam?.autoReviewTest==='npm:test:review' && onLocalSummary &&
+          <label className="quick-local-summary" title="仅本轮生效。组合测试与独立审查通过后，由工作台整理回执和原文。自定义指令、返工或证据不足时仍由经理汇总。">
+            <input type="checkbox" data-testid="quick-local-summary" checked={localSummary}
+              onChange={e=>onLocalSummary(e.target.checked)}/>优先本地汇总
+          </label>}
         <button type="button" className="quick-develop-review-reset" data-testid="quick-develop-review-reset" onMouseDown={e=>e.preventDefault()} onClick={()=>{onClearQuickDevelopReview?.();input.current?.focus();}}>恢复普通入口</button>
       </div>}
       <div className={'composer-tools'+(supplementing?' composer-tools-supplement':'')}>

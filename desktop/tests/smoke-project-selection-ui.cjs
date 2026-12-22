@@ -462,6 +462,10 @@ async function verify() {
     await click('thread-'+threadId,portal);
     await expectOpen({threadId,runId});
     await expectOpen({threadId,runId:followupRunId});
+    const portalDraft='核对上线清单后再提交。';
+    await wait('Portal 对话输入区就绪',()=>readyForProject(portal));
+    await draft(portalDraft);
+    await wait('Portal 对话保留未发送内容',async()=>await prompt()===portalDraft);
     console.log('PASS 侧栏按最近一轮状态筛选普通任务，支持项目词和标题词，保留失败自动化及原对话。');
     await click('thread-'+latest.threadId,portal);
     await expectOpen(latest);
@@ -536,6 +540,12 @@ async function verify() {
       await closeSearch();
     }
     console.log('PASS · 侧栏路径搜索：带双引号的含空格路径在新增首条对话前后一致命中，大小写和斜杠等价，排除 Portal-old。');
+    await search(quotedPathQueries[0]+' '+title,[portal]);
+    assert.equal(await exists('thread-'+daily.id),false);
+    await click('thread-'+threadId,portal);
+    await expectOpen({threadId,runId});
+    await wait('精确路径加标题返回原项目并恢复草稿',async()=>await readyForProject(portal) && await prompt()===portalDraft);
+    console.log('PASS 带引号路径追加任务标题后可跨项目返回原对话并恢复草稿。');
   }
 
   async function verifySidebarSearchComposition() {

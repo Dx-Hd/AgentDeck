@@ -57,13 +57,17 @@ function VisibleReply({step,hit}) {
 }
 
 export function retryable(thread,run,step) {
+  return canRetryStep(run,step,thread?.runs?.at(-1)?.id===run.id,thread?.visualEdits);
+}
+
+function canRetryStep(run,step,isLatest,visualEdits) {
   if(run.goal) return false;
   if(run.parallel && ['discarded','applied','applying'].includes(run.parallel.state)) return false;
   const staleNamedReview=pendingNamedReview(run,step);
-  if(run.needsVisualRevision || isActive(run.state) || (!staleNamedReview && thread?.runs?.at(-1)?.id!==run.id) ||
+  if(run.needsVisualRevision || isActive(run.state) || (!staleNamedReview && !isLatest) ||
       (!canRetry(step.state) && !(staleNamedReview && step.state==='completed'))) return false;
   if(!run.proposalId) return true;
-  return thread.visualEdits?.some(edit=>edit.id===run.proposalId && edit.runId===run.id && edit.state==='failed');
+  return visualEdits?.some(edit=>edit.id===run.proposalId && edit.runId===run.id && edit.state==='failed');
 }
 
 export {reusablePreReviewReceipt};
@@ -109,7 +113,10 @@ export function RetryStep({run,step,onRetry,repairTarget=null,conflictFallback=n
       <textarea rows={2} maxLength={1500} placeholder="例如，点了哪个按钮，页面出现了什么结果" value={note} onChange={e=>setNote(e.target.value)} data-testid={prefix+'retry-note-'+step.id}/>
     </label>}
     <div className="step-retry-actions"><button className={details?'subtle small-button':'retry-link'} disabled={pending} type="button" onClick={()=>onRetry(run,step,reviewing?note:undefined)} data-testid={prefix+'retry-'+step.id}>
-      <Icon name="retry" size={14}/>{reviewing?'重新验收这一处':step.kind==='review' && !step.verdict?'重试审查':'重试这一步'}
+      <Icon name="retry" size={14}/>{reviewing?'重新验收这一处':step.kind==='review' && !step.verdict?'重试审查':
+        !run.source && !run.goal && !run.parallel && !run.workflow && !run.proposalId && !run.namedDraft && !step.parentStepId &&
+        step.access==='write' && step.state==='failed' && step.error==='职位的委派回执不完整，请重试该步骤。' &&
+        run.steps.some(s=>s.kind==='review' && s.state==='queued')?'恢复回执并继续':'重试这一步'}
     </button>
     {deviceTask?<small>仅可按本机确认的原职位和模型重试。</small>:
       <button className="retry-switch" type="button" disabled={pending} onClick={()=>onRetry(run,step,reviewing?note:undefined,{chooseModel:true})} data-testid={prefix+'switch-model-'+step.id}>换模型重试</button>}
@@ -574,10 +581,11 @@ function ExperienceReferences({run,project,onOrigin,revision}) {
   </details>;
 }
 
-const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLatest,providerName,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending}) {
+const RunBlock=React.memo(function RunBlock({onRunExperience,run,threadId,project,projectBusy,visualEdits,relatedThread,hit,relayReadOnly,isLatest,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending}) {
+      const providerName=useProviderName();
       const steps=run.steps || [];
-      const namedReview=steps.find(step=>pendingNamedReview(run,step) && retryable(thread,run,step));
-      const edit=run.proposalId && thread.visualEdits?.find(item=>item.id===run.proposalId);
+      const namedReview=steps.find(step=>pendingNamedReview(run,step) && canRetryStep(run,step,isLatest,visualEdits));
+      const edit=run.proposalId && visualEdits?.find(item=>item.id===run.proposalId);
       const {collaboration,finalReply,saveableReply,browser,test,verification,readOnlyNote,checklist}=finalDeliveryView(run);
       const outcome=runOutcome(run);
       const recovery=recoverySummary(run);
@@ -608,7 +616,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
           <Origin hit={runHit} record={run} anchor="run"/></>:relayReadOnly && run.relayPause?.state==='paused'?
           '交接前已暂停，原步骤和文件记录保留。请按当前交接状态处理。':run.error}</div>;
       const receipt=<DeliveryReceipt run={run} onCheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}
-        onVerification={onVerification} onInspect={onInspect} onFile={onArtifact && (path=>onArtifact(thread.id,path,run.proposalId))}
+        onVerification={onVerification} onInspect={onInspect} onFile={onArtifact && (path=>onArtifact(threadId,path,run.proposalId))}
         pending={pending} isLatest={isLatest}/>;
       const finalChecks=result?[browser,test].filter(record=>verificationStatus[record?.state]):[];
       const gitInHeading=Boolean(result && !ciRepair && run.gitDelivery);
@@ -637,20 +645,21 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
         <CopyDelivery key={saveableReply.id+'-'+(saveableReply.attempt || 1)} runId={run.id} text={saveableReply.output} onCopy={onCopyDelivery} outcome={outcome}/>;
       const saveDelivery=onSaveDelivery && saveableReply?.id && <button type="button" className="workflow-capture" disabled={pending}
         data-testid={'save-delivery-'+run.id}
-        onClick={()=>onSaveDelivery({threadId:thread.id,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
+        onClick={()=>onSaveDelivery({threadId,runId:run.id,stepId:saveableReply.id,attempt:saveableReply.attempt || 1})}>
         <Icon name="file" size={13}/>保存交付记录</button>;
       const reply=step=>{
         const stepFailure=resolveStepFailureDisplay(step);
         return <article key={step.id} className="step-response" data-testid={'reply-'+step.id} data-final-delivery={step===finalReply?'':undefined}>
-          <ModelIcon provider={step.provider} model={step.confirmedModel || step.model} size={22}/>
+          {step.localSummary?<Icon name="route" size={22}/>:<ModelIcon provider={step.provider} model={step.confirmedModel || step.model} size={22}/>}
           <div className="response-content">
-            <div className="response-meta"><strong>{step.roleName}</strong><span>{providerName(step.provider)}</span><button type="button" className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
+            <div className="response-meta"><strong>{step.roleName}</strong><span>{step.localSummary?'工作台本地汇总':providerName(step.provider)}</span><button type="button" className="inspect-link" title="查看执行详情" aria-label={'查看'+step.roleName+'执行详情'} onClick={()=>onInspect(run.id,step.id)}><Icon name="sidebar" size={14}/></button>
               {!result && step===saveableReply && copyDelivery}
               {!result && !issues && step===saveableReply && saveDelivery}
             </div>
             {!result && !issues && step===finalReply && outcome && <div className="run-outcome-line">{outcomeItems}</div>}
             <Delivery step={step} run={run} onInspect={onInspect}
               showVerdict={!(step===(result || finalReply) && step.verdict==='pass' && outcome?.items.some(item=>item.kind==='review' && item.state==='passed'))}/>
+            {step.receiptRecovery?.attempt===(step.attempt || 1) && <div className="run-outcome-line" role="status">已恢复完成回执 · 未重复执行本步骤 · 验收结果请看后续步骤</div>}
             <VisibleReply step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
             <UnverifiedFileChanges records={step.unverifiedFileChanges}/>
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
@@ -667,7 +676,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
             {step===verificationReview && (reviewVerification?
               verificationLink(reviewVerification,archiveId(reviewVerification),verificationKind(reviewVerification),'',reviewContinuation):
               verificationLink(null,undefined,'补做项目验证','',reviewContinuation))}
-            {step!==namedReview && retryable(thread,run,step) && <RetryStep run={run} step={step} onRetry={onRetry} repairTarget={repairDraftFor?.(run,step)} conflictFallback={conflictFallbackFor?.(run,step)} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} pending={pending}/>}
+            {step!==namedReview && canRetryStep(run,step,isLatest,visualEdits) && <RetryStep run={run} step={step} onRetry={onRetry} repairTarget={repairDraftFor?.(run,step)} conflictFallback={conflictFallbackFor?.(run,step)} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair} pending={pending}/>}
           </div>
         </article>;
       };
@@ -675,13 +684,13 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
         <RunSource source={run.source} workflowInfo={run.workflow} onOpen={onSource}/>
         <AsideSource run={run} onOrigin={onOrigin}/>
         {run.parallel && run.source?.trialRunId && <div className="run-source">
-          <button type="button" data-testid={'trial-origin-'+run.id} onClick={()=>onOrigin(thread.id,run.source.trialRunId)}>
+          <button type="button" data-testid={'trial-origin-'+run.id} onClick={()=>onOrigin(threadId,run.source.trialRunId)}>
             查看来源方案<Icon name="chevron" size={12}/>
           </button>
         </div>}
         {run.source?.kind==='diff-review' && <div className="run-source"><button type="button" data-testid={'diff-review-origin-'+run.id} onClick={()=>{
           const source=run.source;
-          const origin=thread.runs.find(item=>item.id===source.runId);
+          const origin=relatedThread.runs.find(item=>item.id===source.runId);
           if(!onFileDiff || run.proposalId || origin?.proposalId || origin?.parallel) onInspect(source.runId,source.stepId);
           else onFileDiff(source.runId,source.stepId,source.file,source);
         }}><Icon name="edit" size={13}/>{run.source.file} · 第 {run.source.startLine}{run.source.endLine>run.source.startLine?'–'+run.source.endLine:''} 行返工</button></div>}
@@ -700,7 +709,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
           {run.namedDraft.error && <p>{run.namedDraft.error}</p>}
           {run.namedDraft.diff && <pre>{run.namedDraft.diff}</pre>}
           {run.namedDraft.state==='ready' && onAcceptNamed && <button type="button" className="subtle small-button"
-            disabled={pending || thread.projectBusy} onClick={()=>onAcceptNamed(run.id,run.namedDraft.version)}>仅采纳授权文件</button>}
+            disabled={pending || projectBusy} onClick={()=>onAcceptNamed(run.id,run.namedDraft.version)}>仅采纳授权文件</button>}
         </details>}
         {namedReview && <button type="button" className="subtle small-button" data-testid={'retry-named-review-'+namedReview.id}
           disabled={pending} onClick={()=>onRetry(run,namedReview)}>重新进行只读审查</button>}
@@ -723,7 +732,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
             <div className="result-utilities">{copyDelivery}{saveDelivery}</div>
           </div>
           {readOnlyNote && <p className="run-access-note" data-testid={'run-access-note-'+run.id}>{readOnlyNote}</p>}
-          <FinalChanges run={run} project={thread.project} onOpen={onFileDiff}/>
+          <FinalChanges run={run} project={project} onOpen={onFileDiff}/>
           {reply(result)}
         </div>}
         {issues && <div className="run-priority" data-run-priority="" data-testid={'run-attention-'+run.id}>
@@ -738,7 +747,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
         {running && <div className="responses">{running.map(reply)}</div>}
         {steps.filter(step=>step.originalReviewContinuation).map(step=><OriginalReviewContinuation key={step.id}
           step={step} run={run} onInspect={onInspect} onVerification={onVerification}/>)}
-        {run.supplements?.length>0 && <RunSupplements thread={thread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
+        {run.supplements?.length>0 && <RunSupplements thread={relatedThread} run={run} hit={runHit} onInspect={onInspect} onReuse={onReuseSupplement}
           onRevise={onReviseSupplement} onSendNext={onSendQueuedSupplement} pending={pending}/>}
         {run.deviceReplies?.length>0 && <DeviceReplies run={run}/>}
         {!issues && runError}
@@ -747,15 +756,18 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
         <RecoveryLog recovery={run.recovery} policy={run.source?.recoveryPolicy} steps={steps} testId={'recovery-log-'+run.id}/>
         {!failedDelivery && receipt}
         {run.parallel && <ParallelSummary run={run} onOpen={onParallel}/>}
-        <ExperienceReferences run={run} project={thread.project} onOrigin={onOrigin} revision={experienceRevision}/>
+        <ExperienceReferences run={run} project={project} onOrigin={onOrigin} revision={experienceRevision}/>
         {!result && readOnlyNote && <p className="run-access-note" data-testid={'run-access-note-'+run.id}>{readOnlyNote}</p>}
         <div className="run-foot"><StateLabel state={run.state}/><span>{steps.length} 个步骤</span>
+          {onRunExperience && run.state==='completed' && !run.proposalId && !run.namedDraft && !run.parallel && steps.some(s=>s.access==='write') &&
+            <button type="button" className="trial-entry" data-testid={'run-experience-'+run.id} onClick={()=>onRunExperience(run.id)}
+              title="运行当前项目文件，包含后续保存的改动"><Icon name="screen" size={14}/>立即体验</button>}
           {!gitInHeading && gitEntry}
           {verification && verification!==singleAutomationFailure && !verificationReview && !attentionChecks && !finalChecks.length &&
             verificationLink(verification,verification.id?undefined:archiveId(verification),verification.preReview?'审查前测试':verification.automaticReview?'自动补测':'项目验证')}
-          {onCapture && canCapture(run,steps,checklist) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(thread.id,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
+          {onCapture && canCapture(run,steps,checklist) && <button type="button" className="workflow-capture" data-testid={'workflow-capture-'+run.id} disabled={pending} onClick={()=>onCapture(threadId,run.id)}><Icon name="route" size={13}/>保存为流程</button>}
           {onExperience && ['completed','failed'].includes(run.state) && <button type="button" className="link-btn"
-            data-testid={'experience-save-'+run.id} disabled={pending} onClick={()=>onExperience(thread.project,{threadId:thread.id,runId:run.id})}>
+            data-testid={'experience-save-'+run.id} disabled={pending} onClick={()=>onExperience(project,{threadId,runId:run.id})}>
             保存经验</button>}
           {onDiscuss && <button type="button" className="link-btn" data-testid={'discuss-run-'+run.id} disabled={pending}
             onClick={()=>onDiscuss(run)}>{isActive(run.state)?'停止并重排':'分叉讨论'}</button>}
@@ -770,8 +782,7 @@ const RunBlock=React.memo(function RunBlock({run,thread,hit,relayReadOnly,isLate
       </section>;
 });
 
-export const Transcript=React.memo(function Transcript({thread,welcomeActions,onboarding=null,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
-  const providerName=useProviderName();
+export const Transcript=React.memo(function Transcript({onRunExperience,thread,welcomeActions,onboarding=null,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
   const atBottom=useRef(true);
@@ -792,13 +803,17 @@ export const Transcript=React.memo(function Transcript({thread,welcomeActions,on
       else el.scrollTop=el.scrollHeight;
     }
   },[thread,visible,hit]);
+  // Streaming replaces the thread object. Only supplements and diff reviews read other rounds.
   const runs=thread?.runs || [];
   return <div ref={scroll} className={'transcript'+(!runs.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
     {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
     {!runs.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}
       {onboarding || <p className="welcome-lead">描述任务或用 @ 指定职位，可按项目要求安排独立审查与验证。</p>}
     </div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>{runs.map((run,index)=>
-      <RunBlock key={run.id} run={run} thread={thread} hit={hit?.runId===run.id?hit:null} relayReadOnly={relayReadOnly} isLatest={index===runs.length-1} providerName={providerName}
+      <RunBlock onRunExperience={onRunExperience} key={run.id} run={run} threadId={thread.id} project={thread.project} projectBusy={thread.projectBusy}
+        visualEdits={run.proposalId?thread.visualEdits:undefined}
+        relatedThread={run.supplements?.length || run.source?.kind==='diff-review'?thread:undefined}
+        hit={hit?.runId===run.id?hit:null} relayReadOnly={relayReadOnly} isLatest={index===runs.length-1}
         onInspect={onInspect} onVisual={onVisual} onSource={onSource} onOrigin={onOrigin} onDiscuss={onDiscuss} canTrial={canTrial}
         onCapture={onCapture} onArtifact={onArtifact} onRecheck={onRecheck} onRemediate={onRemediate} onVerifyCriteria={onVerifyCriteria}
         onVerification={onVerification} onFileDiff={onFileDiff} onParallel={onParallel} onRetry={onRetry}
@@ -835,10 +850,11 @@ function StepDetail({step,run,thread,onInspect,onArtifact,onRetry,repairDraftFor
     <div className="step-connection" data-testid={'step-model-'+step.id}>
       <Icon name="terminal" size={13}/>
       <div className="step-model-lines">
+        {step.localSummary?<span>工作台本地汇总 · 未调用经理模型</span>:<>
         <span>{modelInfo.providerLabel}</span>
         <ProjectConflictFallbackBadge attempt={step}/>
         <span className="step-model-meta" data-testid={'step-requested-model-'+step.id}>请求模型 {modelInfo.requestedModelText} · 思考程度 {modelInfo.requestedEffortText}</span>
-        <span className="step-model-meta" data-testid={'step-actual-model-'+step.id}>工具回报模型 {modelInfo.actualModelText} · 思考程度 {modelInfo.actualEffortText}</span>
+        <span className="step-model-meta" data-testid={'step-actual-model-'+step.id}>工具回报模型 {modelInfo.actualModelText} · 思考程度 {modelInfo.actualEffortText}</span></>}
       </div>
     </div>
     <Delivery step={step} run={run} onInspect={onInspect} details/>

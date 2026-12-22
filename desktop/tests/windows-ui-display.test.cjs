@@ -331,7 +331,7 @@ test('parallelizes only confirmed hidden-window suites on secondary display with
   assert.deepEqual([...HIDDEN_WINDOW_SUITES], [
     'smoke-history-search-ui.cjs',
     'smoke-diff-review.cjs',
-    'smoke-verification-log-ui.cjs',
+    'smoke-composer-order-ui.cjs',
     'smoke-delivery-record-ui.cjs',
   ]);
 
@@ -369,7 +369,7 @@ test('parallelizes only confirmed hidden-window suites on secondary display with
     parallelPlan.groups[1].map(suite => suite.file),
     [
       'smoke-delivery-record-ui.cjs',
-      'smoke-verification-log-ui.cjs',
+      'smoke-composer-order-ui.cjs',
       'smoke-history-search-ui.cjs',
       'smoke-diff-review.cjs',
     ],

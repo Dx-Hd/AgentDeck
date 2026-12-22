@@ -4,13 +4,14 @@ const testName=/^(?:test|check|lint|typecheck|type-check|verify|validate)(?::[\p
 const isLocalProjectTestId=id=>id==='python:unittest' || id==='go:test';
 
 function isProjectTestScriptId(id) {
-  return id==='node:test' || isLocalProjectTestId(id) || (typeof id==='string' && id.length<=124 &&
+  return id==='node:test' || id==='python:verify' || isLocalProjectTestId(id) || (typeof id==='string' && id.length<=124 &&
     id.startsWith('npm:') && testName.test(id.slice(4)) && !/\s/u.test(id));
 }
 
 // A successful process alone cannot establish that the selected test cases
 // actually ran. Recheck stored counts as well as the reporter's complete flag.
 function completeCases(record) {
+  if(record?.scriptId==='python:verify') return false;
   const local=isLocalProjectTestId(record?.scriptId);
   const proof=local?record?.localTest:record?.nodeTest;
   if(record?.caseProof!=null && record.caseProof!==1 || proof?.complete!==true ||

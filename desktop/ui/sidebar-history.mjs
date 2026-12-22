@@ -85,10 +85,13 @@ export function filterHistory(blocks, projectLabel, filter, stateName) {
 }
 
 export function filterProjectGroups(groups, filter, stateName) {
-  const quotedPath = /^"([^"\r\n]+)"$/.exec(filter.trim())?.[1];
+  const quoted = /^"([^"\r\n]+)"(?:\s+(.+))?$/.exec(filter.trim());
+  const quotedPath = quoted?.[1];
   if (quotedPath && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/])/i.test(quotedPath)) {
     const key = projectTeamKey(quotedPath);
-    return groups.filter(group => projectTeamKey(group.path) === key);
+    groups = groups.filter(group => projectTeamKey(group.path) === key);
+    if (!quoted[2]) return groups;
+    filter = quoted[2];
   }
 
   const terms = searchTerms(filter);

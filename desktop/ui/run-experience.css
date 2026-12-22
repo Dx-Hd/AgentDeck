@@ -1,0 +1,68 @@
+.plugin-dialog.experience {
+  width: calc(100vw - 36px);
+  height: calc(100vh - 36px);
+  max-width: none;
+  max-height: none;
+  overflow: auto;
+  font-size: 13px;
+}
+.experience .plugin-dialog-head { flex: none; display: flex; align-items: center; }
+.experience h2, .experience button, .experience-state {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+}
+.experience-project, .experience-path {
+  min-width: 0;
+  flex: 1;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.experience-state { font-size: 12px; color: var(--text-secondary); }
+.experience-state[data-ready=true] { color: var(--success); }
+.experience-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.experience-bar, .experience-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.experience :is(input,select,textarea), .experience-empty code {
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--sidebar);
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+.experience .experience-address { min-width: 140px; flex: 1; color: var(--text-secondary); }
+.experience .experience-stop { color: var(--danger); }
+.experience-error { padding: 10px 16px; color: var(--danger); overflow: auto; max-height: 15vh; overflow-wrap: anywhere; flex: none; }
+.experience iframe, .experience-empty { flex: 1; min-height: 135px; width: 100%; border: none; }
+.experience iframe { background: white; color-scheme: normal; }
+.experience-empty { display: grid; place-items: safe center; overflow: auto; background: var(--surface); }
+.experience-empty > div { padding: 20px; width: min(100%,490px); box-sizing: border-box; }
+.experience-empty h3 { font-size: 16px; margin: 0 0 12px; }
+.experience-empty p { color: var(--text-secondary); overflow-wrap: anywhere; line-height: 1.6; margin: 6px 0; }
+.experience-empty button { margin: 8px 6px 0 0; }
+.experience-empty :is(input,select,code), .experience-feedback textarea { display: block; width: 100%; margin: 8px 0; }
+.experience-empty code { overflow-wrap: anywhere; user-select: text; }
+.experience-log, .experience-feedback { border-top: 1px solid var(--border); border-bottom: 0; }
+.experience-log { flex: none; padding: 9px 16px; }
+.experience-log summary { color: var(--text-secondary); cursor: pointer; }
+.experience-log pre { user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 18vh; margin: 8px 0 0; }
+.experience-feedback label { flex: 1; }
+.experience-feedback span { color: var(--text-muted); font-size: 12px; }
+.experience-feedback textarea { resize: vertical; max-height: 24vh; margin-bottom: 0; }
+@media (max-width: 840px) {
+  .plugin-dialog.experience { width: calc(100vw - 16px); height: calc(100vh - 16px); }
+  .experience-bar { padding: 8px; gap: 4px; }
+  .experience-bar button { font-size: 12px; padding-inline: 8px; }
+}

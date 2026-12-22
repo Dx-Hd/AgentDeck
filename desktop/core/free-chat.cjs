@@ -91,6 +91,16 @@ class FreeChat {
     if(last?.status==='running')last.status='interrupted';
     return chat;
   }
+  // A running job appends one UUID-bound turn. Earlier turns are immutable
+  // until the job finishes. Send full metadata even if the title changed.
+  readUpdate(id,lastId){
+    const chat=this.read(id);
+    if(!lastId || chat.messages.length<2) return chat;
+    const {messages,...info}=chat;
+    const latest=messages.at(-1);
+    if(latest?.status!=='running' || latest.id!==lastId) return chat;
+    return {...info,count:messages.length,latest};
+  }
   save(chat){
     chat.updated=Date.now();
     chat.project=chat.project||'';
