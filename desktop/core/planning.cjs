@@ -465,14 +465,14 @@ function summaryPreReviewReceipt(run,latestReview) {
   return record;
 }
 
-function isValidQuickReviewReceipt(run,step,record) {
+function isValidQuickReviewBaseReceipt(run,step,record) {
   if(!run || run.quickDevelopReview!==true || !ordinaryProjectRun(run) || run.reviewOnly) return false;
   if(!step || step.access!=='read' || (step.kind!=='review' && step.roleId!=='reviewer')) return false;
   if(typeof step.preReviewVerificationId!=='string' || !step.preReviewVerificationId) return false;
   if(!record || record.id!==step.preReviewVerificationId) return false;
   if(!Array.isArray(run.verifications) || !run.verifications.includes(record)) return false;
   if(record.kind!=='test' || record.workbenchTest!==true || record.automaticReview || record.namedDraft) return false;
-  if(record.scriptId!=='npm:test:review' || record.scriptId!==run.autoReviewTest) return false;
+  if(!isProjectTestScriptId(record.scriptId) || record.scriptId!==run.autoReviewTest) return false;
   if(record.state!=='passed' || record.exitCode!==0) return false;
   if(!Number.isFinite(record.startedAt) || !Number.isFinite(record.finishedAt) || record.finishedAt<record.startedAt) return false;
   if(Number.isFinite(step.startedAt) && record.finishedAt>step.startedAt) return false;
@@ -488,6 +488,17 @@ function isValidQuickReviewReceipt(run,step,record) {
     if(record.preReview.lastWriteAt<lastWriteAt) return false;
   }
   return true;
+}
+
+function isValidQuickReviewReceipt(run,step,record) {
+  return isValidQuickReviewBaseReceipt(run,step,record) && record.scriptId==='npm:test:review';
+}
+
+function verifiedStandardQuickReview(record,run,step) {
+  if(!isValidQuickReviewBaseReceipt(run,step,record) || record.scriptId==='npm:test:review') return '';
+  const duration=verifiedPreReviewDuration(record,run,step.preReviewVerificationId);
+  if(!duration || typeof record.log!=='string' || !record.log.trim()) return '';
+  return {scriptId:record.scriptId,duration};
 }
 
 function boardFailureWindowEvidence(summary) {
@@ -753,5 +764,5 @@ function workerPrompt(thread,run,step,peers,supplements=[],preReviewReceipt,exec
   return base.filter(Boolean).join('\n\n');
 }
 
-module.exports={verifiedQuickReview,mentions,reviewOnly,runPermissionPolicy,isReviewRole,noDelegation,planSchema,reviewSchema,jsonReply,validatePlan,plannerPrompt,workerPrompt,upstream,ordinaryProjectRun,bounded,preReviewContext};
+module.exports={verifiedQuickReview,verifiedStandardQuickReview,mentions,reviewOnly,runPermissionPolicy,isReviewRole,noDelegation,planSchema,reviewSchema,jsonReply,validatePlan,plannerPrompt,workerPrompt,upstream,ordinaryProjectRun,bounded,preReviewContext};
 

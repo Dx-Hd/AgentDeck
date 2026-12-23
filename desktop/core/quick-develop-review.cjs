@@ -110,18 +110,32 @@ function localReviewSummary(run,step) {
       !work.output?.trim() || !review.output?.trim() || work.output.length+review.output.length>maxSourceChars ||
       !Number.isFinite(review.startedAt) || !Number.isFinite(review.finishedAt) || !Number.isFinite(work.finishedAt)) return;
   const [record]=run.verifications;
-  const evidence=P.verifiedQuickReview(record,run,review);
-  if(!evidence) return;
-  const {stats,duration,windows}=evidence;
-  if(stats.pass+stats.skipped!==stats.tests) return;
   const files=work.files || [];
   const tool=s=>[s.roleName,s.provider,s.confirmedModel].filter(Boolean).join(' · ');
+  let headerLines;
+  if(record?.scriptId==='npm:test:review') {
+    const evidence=P.verifiedQuickReview(record,run,review);
+    if(!evidence) return;
+    const {stats,duration,windows}=evidence;
+    if(stats.pass+stats.skipped!==stats.tests) return;
+    headerLines=[
+      '工作台本地汇总 · 独立审查通过',
+      '组合测试 '+record.scriptId+' 通过 · 退出码 0 · '+duration,
+      'Node 共 '+stats.tests+' 项，通过 '+stats.pass+'，失败 0，跳过 '+stats.skipped,
+      'Windows UI '+windows,
+      '测试回执 '+record.id,
+    ];
+  } else {
+    const evidence=P.verifiedStandardQuickReview(record,run,review);
+    if(!evidence) return;
+    headerLines=[
+      '工作台本地汇总 · 独立审查通过',
+      '项目测试 '+evidence.scriptId+' 通过 · 退出码 0 · '+evidence.duration,
+      '测试回执 '+record.id,
+    ];
+  }
   const output=[
-    '工作台本地汇总 · 独立审查通过',
-    '组合测试 '+record.scriptId+' 通过 · 退出码 0 · '+duration,
-    'Node 共 '+stats.tests+' 项，通过 '+stats.pass+'，失败 0，跳过 '+stats.skipped,
-    'Windows UI '+windows,
-    '测试回执 '+record.id,
+    ...headerLines,
     files.length?'已记录文件 '+files.join('、'):'未记录文件清单',
     work.changeEvidence?.captureComplete!==true?'工作区采集不完整，请结合开发原文与差异核对。':'',
     '\n'+tool(work)+'\n'+work.output,
