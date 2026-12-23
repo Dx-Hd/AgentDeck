@@ -1,5 +1,5 @@
-.chat-modes { display:flex; align-items:center; flex:none; gap:2px; padding:3px; border:1px solid var(--border-subtle); border-radius:11px; background:var(--sidebar); -webkit-app-region:no-drag; }
-.chat-modes button { display:flex; align-items:center; gap:5px; height:27px; padding:0 10px; border-radius:8px; font-size:12px; color:var(--text-muted); }
+.chat-modes { display:flex; align-items:center; flex:none; gap:2px; height:32px; padding:2px; border:1px solid var(--border-subtle); border-radius:10px; background:var(--sidebar); -webkit-app-region:no-drag; }
+.chat-modes button { display:flex; align-items:center; gap:4px; height:26px; padding:0 9px; border-radius:7px; font-size:12px; color:var(--text-muted); }
 .chat-modes button:hover { color:var(--text); }
 .chat-modes button[aria-pressed=true] { background:var(--raised); box-shadow:0 1px 4px #0002; color:var(--text); font-weight:600; }
 
@@ -193,8 +193,8 @@
 .free-side-rename { display:flex; align-items:center; gap:4px; padding:4px 6px; width:100%; }
 .free-side-rename input { flex:1; min-width:0; height:28px; padding:0 7px; border-radius:6px; border:1px solid var(--accent); background:var(--raised); color:var(--text); font-size:12.5px; }
 
-@container workspace (max-width:820px){
-  .chat-modes button { padding:0 6px; }
+@container workspace (max-width:780px){
+  .chat-modes button { padding:0 7px; }
   .chat-modes svg { display:none; }
 }
 @container workspace (max-width:530px){

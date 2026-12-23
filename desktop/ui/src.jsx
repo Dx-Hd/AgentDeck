@@ -1600,8 +1600,8 @@ function App() {
         {settingsOpen && <button ref={settingsBack} type="button" className="icon-btn" title="返回 (Esc)" aria-label="返回上一页" data-testid="settings-back" onClick={closeSettings}><Icon name="back" size={17}/></button>}
         {!overviewBackInPanel && overviewBack}
         {onChat&&!settingsOpen&&api?.chatStart&&<div className="chat-modes" role="group" aria-label="对话模式">
-          <button type="button" data-testid="mode-free" aria-pressed={free} onClick={()=>setFree(true)}><Icon name="messages" size={15}/>自由对话</button>
-          <button type="button" data-testid="mode-team" aria-pressed={!free} onClick={()=>setFree(false)}><Icon name="roles" size={15}/>团队协作</button>
+          <button type="button" data-testid="mode-free" aria-pressed={free} onClick={()=>setFree(true)}><Icon name="messages" size={14}/>自由对话</button>
+          <button type="button" data-testid="mode-team" aria-pressed={!free} onClick={()=>setFree(false)}><Icon name="roles" size={14}/>团队协作</button>
         </div>}
         <div className="top-title">{(!free||settingsOpen)&&<>{onChat && !settingsOpen && project && <span className="breadcrumb" title={project}><span>{projectName(project)}</span><Icon name="chevron" size={12}/></span>}<h1 title={title}>{hit?.scope==='thread'?<Origin hit={hit} record={thread}/>:title}</h1></>}</div>
         <button type="button" className="icon-btn studio-new" data-testid="new-thread" onClick={composeNew}
@@ -1612,19 +1612,20 @@ function App() {
           <button type="button" className="icon-btn studio-wave-toggle" data-testid="toggle-wave" aria-pressed={waves}
             title={waves?'关闭点阵波浪':'开启点阵波浪'} onClick={()=>toggleWaves()}><Icon name="wave" size={17}/></button>
         </>}
+        {onChat && !free && !settingsOpen && <span className="topbar-sep" aria-hidden="true"/>}
         {onChat && !free && !settingsOpen && project && !projectRemoved && api?.deviceControl && showDeviceShortcut && <Button ref={deviceButtonRef}
           className="inspector-btn device-shortcut" variant="secondary" size="sm" data-testid="devices-button"
           aria-label="设备协作与任务交接" title="设备协作与任务交接" aria-haspopup="dialog" aria-expanded={projectModelsModal?.view==='devices'}
           onClick={()=>setProjectModelsModal({source:'toolbar',view:'devices'})} icon={<Icon name="screen" size={16}/>}>
           <span className="device-shortcut-label">设备协作</span></Button>}
-        {canRun && <button type="button" className="trial-entry" data-testid="run-experience" aria-label="运行体验" aria-haspopup="dialog"
-          title={'运行体验 · '+projectName(project)} onClick={()=>launchTrial()}>
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.7a.8.8 0 0 1 1.21-.69l8.1 5.3a.82.82 0 0 1 0 1.38L5.21 14A.8.8 0 0 1 4 13.3Z"/></svg>
-          <span>运行体验</span></button>}
         {onChat && !free && !settingsOpen && <Button ref={projectModelsButtonRef} className={'inspector-btn project-models-btn'+(toolbarModelsOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label="查看当前项目模型配置" title="查看当前项目模型配置"
           aria-haspopup="dialog" aria-expanded={toolbarModelsOpen} data-testid="project-models-button"
           onClick={openModels} icon={<Icon name="tune" size={17}/>}>项目模型</Button>}
+        {canRun && <button type="button" className="trial-entry" data-testid="run-experience" aria-label="运行体验" aria-haspopup="dialog"
+          title={'运行体验 · '+projectName(project)} onClick={()=>launchTrial()}>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.7a.8.8 0 0 1 1.21-.69l8.1 5.3a.82.82 0 0 1 0 1.38L5.21 14A.8.8 0 0 1 4 13.3Z"/></svg>
+          <span>运行体验</span></button>}
         {onChat && !free && !settingsOpen && <Button className={'inspector-btn'+(railOpen?' is-on':'')} variant="secondary" size="sm"
           aria-label={railOpen?'收起项目面板':'展开环境、执行、预览和差异'} title={railOpen?'收起项目面板':'展开环境、执行、预览和差异'}
           aria-pressed={railOpen} data-testid="toggle-inspector" onClick={()=>setRailOpen(v=>!v)} icon={<Icon name="sidebar" size={16}/>}>项目面板</Button>}

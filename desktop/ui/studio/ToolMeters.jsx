@@ -9,6 +9,7 @@ import {accountRemaining,toolMeterRemaining} from './studio-view.mjs';
 
 const percent=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const format=value=>value>0 && value<.01?'<0.01%':percent.format(value)+'%';
+const formatCompact=value=>value>0 && value<1?'<1%':Math.round(value)+'%';
 
 const resetDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 function Preview({tool,reading,loading,anchor,enter,leave}) {
@@ -50,17 +51,20 @@ function Meter({tool,roles,reading,enter,leave}) {
   },[reading]);
   const value=toolMeterRemaining(tool,reading,roles,now);
   const label=value==null?(tool.available?'已检测':'未就绪'):format(value);
-  return <span className={'studio-meter'+(value!=null&&value<=15?' quota-low':'')} onMouseEnter={enter} onMouseLeave={leave}>
+  const compactPct=value==null?null:formatCompact(value);
+  return <span className={'studio-meter'+(value!=null&&value<=15?' quota-low':'')}
+    title={tool.name+' · '+(value!=null?'剩余 '+label:label)} onMouseEnter={enter} onMouseLeave={leave}>
     <span className="studio-ring">
-      <ModelIcon provider={tool.id} size={14}/>
+      <ModelIcon provider={tool.id} size={13}/>
       <svg viewBox="0 0 30 30" aria-hidden="true">
-        <circle cx="15" cy="15" r="13" fill="none" stroke="currentColor" strokeWidth="2" opacity=".18"/>
+        <circle cx="15" cy="15" r="13" fill="none" stroke="currentColor" strokeWidth="2.2" opacity=".18"/>
         {value!=null && <circle cx="15" cy="15" r="13" pathLength="100" strokeDasharray={value+' 100'}
-          fill="none" stroke="currentColor" strokeWidth="2" transform="rotate(-90 15 15)"/>}
+          fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(-90 15 15)"/>}
       </svg>
+      {value==null && <i aria-label={label} className={tool.available?'detected':''}/>}
     </span>
-    <span>{tool.name}</span>
-    {value!=null ? <strong className="studio-meter-pct">{label}</strong> : <i aria-label={label} className={tool.available?'detected':''}/>}
+    <span className="studio-meter-name">{tool.name}</span>
+    {compactPct!=null && <strong className="studio-meter-pct">{compactPct}</strong>}
   </span>;
 }
 
@@ -107,7 +111,7 @@ export default function ToolMeters({roles,quotas,api,tools,reading,onReading,che
       aria-label="工具状态与剩余额度" onClick={()=>{close();setOpen(true);}}>
       {visible.map(tool=><Meter key={tool.id} tool={tool} roles={roles} reading={tool===codex?reading:quotas?.[tool.id]?.result}
         enter={e=>enter(e,tool.id)} leave={leave}/>)}
-      {tools.length>visible.length && <small>+{tools.length-visible.length}</small>}
+      {tools.length>visible.length && <small className="studio-meters-more">+{tools.length-visible.length}</small>}
     </button>
     {hovered&&!open&&<Preview tool={hovered} anchor={peek.anchor} enter={keep} leave={leave}
       reading={current?.path===hovered.path?current:null} loading={hovered===codex?fetching:quotas?.[hovered.id]?.loading}/>}

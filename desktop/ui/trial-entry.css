@@ -16,10 +16,10 @@
 }
 .studio button.trial-entry:hover { background: color-mix(in srgb,var(--accent) 18%,var(--surface)); }
 .studio .run-foot button.trial-entry { height:26px; }
-@container workspace (max-width: 720px) {
-  .studio .topbar button.trial-entry { padding-inline:6px; gap:2px; }
-  .studio .topbar .studio-wave-toggle {display:none;}
+@container workspace (max-width: 780px) {
+  .studio .topbar button.trial-entry { padding-inline:8px; gap:4px; }
 }
-@container workspace (max-width: 530px) {
+@container workspace (max-width: 600px) {
+  .studio .topbar button.trial-entry { width:30px; padding:0; justify-content:center; }
   .studio .topbar button.trial-entry span {display:none;}
 }

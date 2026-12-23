@@ -942,6 +942,8 @@ async function open() {
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),additionalArguments:['--agentdeck-initial-appearance='+encodeURIComponent(JSON.stringify(initialAppearance))],nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true},
   });
   window.on('resize',syncCaptionSize);
+  window.on('maximize',syncCaptionSize);
+  window.on('unmaximize',syncCaptionSize);
   syncCaptionSize();
   window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   window.webContents.on('will-navigate',event=>event.preventDefault());

@@ -135,7 +135,3 @@
 .relay-panel [data-testid="relay-fingerprint"], .relay-panel [data-testid="relay-pin"] {
   user-select: all; color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 620; letter-spacing: .035em;
 }
-@media (max-width: 1120px) {
-  .device-shortcut-label { display: none; }
-  .topbar .device-shortcut { width: 30px; padding-inline: 6px; }
-}
