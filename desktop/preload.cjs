@@ -2,7 +2,14 @@
 const {contextBridge,ipcRenderer} = require('electron');
 const api={};
 if (process.isMainFrame) {
-  let current=ipcRenderer.sendSync('deck:initialAppearance');
+  let current=null;
+  const argPrefix='--agentdeck-initial-appearance=';
+  const arg=process.argv.find(item=>typeof item==='string' && item.startsWith(argPrefix));
+  if (arg) {
+    try { current=JSON.parse(decodeURIComponent(arg.slice(argPrefix.length))); }
+    catch { current=null; }
+  }
+  if (!current) current=ipcRenderer.sendSync('deck:initialAppearance');
   api.initialAppearance=current;
   const apply=()=>{
     const root=document.documentElement;
@@ -86,6 +93,12 @@ api.subscribeFreeChat=callback=>{
   const listener=(_event,payload)=>callback(payload);
   ipcRenderer.on('deck:freeChat',listener);
   return ()=>ipcRenderer.removeListener('deck:freeChat',listener);
+};
+api.subscribeStreamDelta=callback=>{
+  if(typeof callback!=='function') return ()=>{};
+  const listener=(_event,payload)=>callback(payload);
+  ipcRenderer.on('deck:streamDelta',listener);
+  return ()=>ipcRenderer.removeListener('deck:streamDelta',listener);
 };
 api.subscribeNavigation=callback=>{
   if(typeof callback!=='function') return ()=>{};

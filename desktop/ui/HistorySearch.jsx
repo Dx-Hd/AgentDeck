@@ -3,8 +3,9 @@ import {Icon,projectName} from './components.jsx';
 import {formatIpcError} from './errors.mjs';
 import './history-search.css';
 
+import {emptySearch} from './history-search-defaults.mjs';
 export const searchKinds={all:'全部字段',title:'对话标题',prompt:'任务要求',reply:'职位答复',file:'文件路径',diff:'文件差异',verification:'验证记录',error:'错误原因'};
-export const emptySearch={query:'',kind:'all',project:'',searchProjectKey:'',offset:0,includeArchived:true};
+export {emptySearch};
 const limit=30;
 const cleanError=error=>formatIpcError(error,'未能读取历史记录。');
 const resultKey=hit=>JSON.stringify([hit.threadId,hit.runId,hit.stepId,hit.field,hit.scope,hit.recordId,hit.attempt,hit.valuePath]);

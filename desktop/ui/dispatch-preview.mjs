@@ -58,13 +58,14 @@ function testPlan(team,permission,hasPluginCommands,acceptance) {
 // Resolve the draft with the same policy, project roles and active provider
 // overrides as Engine.send. A manager plan has no fixed participants yet.
 export function dispatchPreview({text,roles,allRoles=roles,team,overrides,acceptance,
-  hasPluginCommands=false,continuesNamedDraft=false,developThenReview=false,quickDevelopReview=false}) {
+  hasPluginCommands=false,continuesNamedDraft=false,developThenReview=false,quickDevelopReview=false,explicitAccess='auto'}) {
   const prompt=text.trim();
   const blank={assignment:'',access:'',tests:'',permission:null,error:'',named:[]};
   if(!prompt) return blank;
   if(prompt.length>24000) return {...blank,error:'任务超过 24000 字，请精简。'};
+  const cleanAccess=explicitAccess==='read' || explicitAccess==='write'?explicitAccess:'auto';
   const policy=resolveDispatchPermissions(prompt,roles,{
-    source:hasPluginCommands?{kind:'plugin'}:null,continuesNamedDraft,
+    source:hasPluginCommands?{kind:'plugin'}:null,continuesNamedDraft,explicitAccess:cleanAccess,
   });
   let named=[],error='';
   try {
@@ -83,7 +84,9 @@ export function dispatchPreview({text,roles,allRoles=roles,team,overrides,accept
     const execution=roles.map(role=>({...role,provider:overrides?.[role.id]?.provider || role.provider}));
     const canPrepare=!error && canPrepareNamedDraft(request,requested,execution,team,acceptance);
     permission={kind:'named-files',canPrepare,request};
-  } else if(policy.reviewOnly) permission={kind:'round-read-only'};
+  } else if(policy.explicitAccess==='read') permission={kind:'round-read-only',explicit:true};
+  else if(policy.explicitAccess==='write') permission={kind:'explicit-write'};
+  else if(policy.reviewOnly) permission={kind:'round-read-only'};
   else if(restricted.length) permission={kind:'reviewer-only',roles:restricted};
   if(error) return {...blank,error,named,permission};
 

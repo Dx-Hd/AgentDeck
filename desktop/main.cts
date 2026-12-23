@@ -10,7 +10,7 @@ type RoleInput = {id: string; name: string; prompt: string; provider: Provider; 
 type CommandRef = {pluginId:string; pluginVersion?:string; packId?:string; packVersion?:string; commandId:string; values?:Record<string,string>; roleId?:string};
 type Acceptance = {path?: string; contains?: string; replyContains?: string; freshness?: 'any'|'changed'} |
   {version:1; items:Array<{id:string;text:string;required:boolean;kind:'file'|'reply'|'browser'|'test'|'manual'}>};
-type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean; localSummary?:boolean; skillIds?:string[]};
+type SendInput = {threadId?: string; text: string; modelOverrides?: Record<string, ModelChoice>; pluginCommands?:CommandRef[]; acceptance?:Acceptance; developThenReview?:boolean; quickDevelopReview?:boolean; localSummary?:boolean; skillIds?:string[]; explicitAccess?:'auto'|'read'|'write'};
 type AppearancePatch = {mode?:'system'|'light'|'dark'; accent?:'graphite'|'blue'|'teal'|'violet'; fontSize?:'small'|'standard'|'large'};
 
 const {app,BrowserWindow,clipboard,dialog,ipcMain,shell,Menu,Tray,powerMonitor,nativeTheme} = require('electron');
@@ -854,6 +854,11 @@ async function open() {
   agyAccounts=require('./core/agy-accounts.cjs').createAccounts(store,dataDir);
   adapters=providers.createProviders(store,{agyAccounts});
   engine=new Engine(store,adapters,broadcast,new ProposalWorkspaces(dataDir,store.relayLock),observeDraft);
+  engine.onStreamDelta=(payload:Record<string,unknown>)=>{
+    if(window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send('deck:streamDelta',payload);
+    }
+  };
   engine.autoAdaptInitialRoles=true;
   engine.autoDiscoverBundled=true;
   globalInstructions=require('./core/global-instructions.cjs').createGlobalInstructions(store,dataDir);
@@ -894,7 +899,7 @@ async function open() {
   engine.autoReviewValidation=(...args)=>verification.runAutomaticReviewTest(...args);
   engine.preReviewValidation=(...args)=>verification.runPreReviewTest(...args);
   engine.qaChecks=(project:string,signal:AbortSignal,receipt:unknown)=>require('./core/smart-qa.cjs')
-    .collectEvidence({project,signal,receipt,dataDir,commands:verification.commands});
+    .collectEvidence({project,signal,receipt,dataDir,commands:verification.commands,BrowserWindow});
   parallel=new ParallelJobs({engine,workspaces:new ParallelWorkspaces(dataDir,store.relayLock),commands:verification.commands});
   verification.recover();
   plugins=new Plugins({store,builtinDir:path.join(__dirname,'extensions'),onChange:broadcast});
@@ -917,7 +922,7 @@ async function open() {
     rule.costApproval===version && rule.costClaim===source.occurrence && rule.goal?.allowMetered===true);
   engine.pauseGoalRule=(id:string)=>{if(automations.rules.some(rule=>rule.id===id && rule.enabled)) automations.toggle(id,false);};
   engine.automationCodexReserve=(id:string)=>automations.rules.find(rule=>rule.id===id)?.codexReservePercent;
-  startupPreference=readStartup();
+  startupPreference={supported:false,enabled:false};
   labsPrefs=require('./core/labs-preferences.cjs').createLabsPreferences(store,{
     features,
     relayStates:relayDisplay().relayStates,
@@ -926,18 +931,15 @@ async function open() {
   labsPrefs.initialize();
   const background=app.commandLine.hasSwitch('background');
   if(background && !automations.hasScheduled()){app.quit();return;}
-  await engine.recoverVisual();
-  await engine.recoverDeliveries();
-  await parallel.recover();
-  await engine.recoverAutomationRuns();
   if(!store.settings.has('project')) await engine.setProject(sampleProject(),{remember:false});
   registerHandlers();
+  const initialAppearance=appearance();
   window=new BrowserWindow({
     title:'AgentDeck · 协作工作台',width:1340,height:870,minWidth:775,minHeight:555,
     icon:path.join(__dirname,'scripts','agentdeck.ico'),
     ...(process.platform==='win32'?{titleBarStyle:'hidden',titleBarOverlay:windowOverlay()}:{}),
     backgroundColor:windowColor(),show:false,
-    webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true},
+    webPreferences:{preload:path.join(__dirname,'preload.cjs'),additionalArguments:['--agentdeck-initial-appearance='+encodeURIComponent(JSON.stringify(initialAppearance))],nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true},
   });
   window.on('resize',syncCaptionSize);
   syncCaptionSize();
@@ -993,7 +995,19 @@ async function open() {
   void engine.refreshTools().catch(error=>{
     if(!closing) console.error('工具连接检测失败',error?.message || String(error));
   });
-  await window.loadFile(index);
+  const loadPromise=window.loadFile(index);
+  const recoveryPromise=(async()=>{
+    await engine.recoverVisual();
+    await engine.recoverDeliveries();
+    await parallel.recover();
+    await engine.recoverAutomationRuns();
+  })();
+  setImmediate(()=>{
+    if(closing) return;
+    startupPreference=readStartup();
+    broadcastSettings(()=>({startupPreference}));
+  });
+  await Promise.all([loadPromise,recoveryPromise]);
   if(closing) return;
   if(app.isPackaged && dataDir.toLowerCase()===ordinaryProfile.toLowerCase()) {
     try { await require('./core/receipt-resume.cjs').resumeOnce(engine,dataDir); }

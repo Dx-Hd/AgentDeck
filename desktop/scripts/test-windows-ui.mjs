@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -434,7 +434,7 @@ async function sourceFingerprint() {
   return fingerprint.digest('hex');
 }
 
-async function stageApp(bundle) {
+async function stageApp(bundle, fingerprint) {
   const { buildMain } = await import('./build-main.mjs');
   const { buildUI } = await import('./build-ui.mjs');
   const target = path.join(bundle, 'desktop');
@@ -443,6 +443,20 @@ async function stageApp(bundle) {
   for (const entry of stagedEntries) {
     await cp(path.join(desktop, entry), path.join(target, entry), { recursive: true });
   }
+  const cacheRoot = path.join(os.tmpdir(), 'agentdeck-stage-cache-v2');
+  const cacheDir = fingerprint ? path.join(cacheRoot, fingerprint) : '';
+  const cacheMarker = cacheDir ? path.join(cacheDir, '.ready') : '';
+  if (cacheDir && await stat(cacheMarker).then(s => s.isFile()).catch(() => false)) {
+    await mkdir(path.join(target, 'core'), { recursive: true });
+    await Promise.all([
+      cp(path.join(cacheDir, 'main.cjs'), path.join(target, 'main.cjs')),
+      cp(path.join(cacheDir, 'compiled'), path.join(target, 'compiled'), { recursive: true }),
+      cp(path.join(cacheDir, 'main-named-browser-smoke.cjs'), path.join(target, 'main-named-browser-smoke.cjs')),
+      cp(path.join(cacheDir, 'core', 'device-network-client.js'), path.join(target, 'core', 'device-network-client.js')),
+      cp(path.join(cacheDir, 'core', 'device-network-licenses.txt'), path.join(target, 'core', 'device-network-licenses.txt')),
+    ]);
+    return;
+  }
   await buildMain(path.join(target, 'main.cjs'));
   await buildUI(path.join(target, 'compiled'));
   // The named-draft smoke shares the model transport fixture with the real main handlers.
@@ -450,6 +464,23 @@ async function stageApp(bundle) {
   const main = await readFile(path.join(desktop, 'main.cts'), 'utf8');
   const { code } = await transform(main, { loader: 'ts', format: 'cjs', target: 'node24' });
   await writeFile(path.join(target, 'main-named-browser-smoke.cjs'), code);
+  if (cacheDir) {
+    try {
+      await mkdir(cacheRoot, { recursive: true });
+      const stageCache = await mkdtemp(path.join(cacheRoot, 'tmp-'));
+      await mkdir(path.join(stageCache, 'core'), { recursive: true });
+      await Promise.all([
+        cp(path.join(target, 'main.cjs'), path.join(stageCache, 'main.cjs')),
+        cp(path.join(target, 'compiled'), path.join(stageCache, 'compiled'), { recursive: true }),
+        cp(path.join(target, 'main-named-browser-smoke.cjs'), path.join(stageCache, 'main-named-browser-smoke.cjs')),
+        cp(path.join(target, 'core', 'device-network-client.js'), path.join(stageCache, 'core', 'device-network-client.js')),
+        cp(path.join(target, 'core', 'device-network-licenses.txt'), path.join(stageCache, 'core', 'device-network-licenses.txt')),
+      ]);
+      await writeFile(path.join(stageCache, '.ready'), fingerprint + '\n');
+      await rm(cacheDir, { recursive: true, force: true }).catch(() => {});
+      await rename(stageCache, cacheDir).catch(() => rm(stageCache, { recursive: true, force: true }));
+    } catch { /* Caching is best-effort only. */ }
+  }
 }
 
 async function runSmoke(suite, execute) {
@@ -489,7 +520,7 @@ async function runSmoke(suite, execute) {
   }
 }
 
-async function main(suites) {
+async function main(suites, fingerprint) {
   if (process.platform !== 'win32') throw new Error('Windows 界面回归仅支持 Windows。');
   const { reviewStageTokenEnv, reviewStageLine } = reviewStageProgress;
   const token = process.env[reviewStageTokenEnv];
@@ -525,7 +556,7 @@ async function main(suites) {
         (inactive ? ' · 不激活模式（不验证系统前台焦点）' : ' · 原生焦点模式'));
     }
     const bundle = path.join(scratch, 'app');
-    await stageApp(bundle);
+    await stageApp(bundle, fingerprint);
     const runElectron = (prefix, ...reopenSwitches) => async script => {
       const root = path.join(scratch, prefix + randomUUID().replaceAll('-', ''));
       const profile = path.join(root, 'profile');
@@ -643,7 +674,7 @@ async function run(suites) {
   let fingerprint, finalFingerprint;
   try {
     fingerprint = await sourceFingerprint();
-    await main(suites);
+    await main(suites, fingerprint);
   } catch (error) {
     const formatted = formatWindowsUiFailure(error);
     if (formatted) {

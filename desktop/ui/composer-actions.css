@@ -31,6 +31,33 @@
 .composer-route:disabled { cursor: default; }
 .composer-route:enabled:hover { border-color: var(--accent-line); }
 .composer-plan .composer-route { width: 106px; flex: none; }
+.explicit-access-pills {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--raised);
+  gap: 2px;
+}
+.explicit-access-pill {
+  border: 0;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+.explicit-access-pill:disabled { cursor: default; opacity: 0.6; }
+.explicit-access-pill:enabled:hover { color: var(--text); background: var(--hover); }
+.explicit-access-pill.is-active {
+  color: var(--text);
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
 .composer-recipient,
 .supplement-goal {
   display: flex;

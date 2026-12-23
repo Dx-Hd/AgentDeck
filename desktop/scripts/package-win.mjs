@@ -87,17 +87,22 @@ async function assemble(stage) {
     description: meta.description, main: meta.main,
   };
   await writeFile(path.join(appDir, 'package.json'), JSON.stringify(appManifest, null, 2) + '\n');
-  for (const name of ['preload.cjs', 'core', 'sample', 'extensions', 'cli-examples', 'CLI-ADAPTERS.md']) {
+  for (const name of ['preload.cjs', 'sample', 'extensions', 'cli-examples', 'CLI-ADAPTERS.md']) {
     await cp(path.join(desktop, name), path.join(appDesktop, name), { recursive: true });
   }
+  const appCore = path.join(appDesktop, 'core');
+  await mkdir(path.join(appCore, 'windows-job'), { recursive: true });
+  await Promise.all([
+    cp(path.join(desktop, 'core', 'agy-login-terminal.cjs'), path.join(appCore, 'agy-login-terminal.cjs')),
+    cp(path.join(desktop, 'core', 'windows-job', 'AgentDeck.ProjectJob.exe'), path.join(appCore, 'windows-job', 'AgentDeck.ProjectJob.exe')),
+  ]);
   await mkdir(path.join(appDesktop,'scripts'), {recursive:true});
   await cp(path.join(import.meta.dirname,'agentdeck.ico'),path.join(appDesktop,'scripts','agentdeck.ico'));
   await Promise.all([
-    buildMain(path.join(appDesktop, 'main.cjs')),
+    buildMain(path.join(appDesktop, 'main.cjs'), { bundle: true }),
     buildUI(path.join(appDesktop, 'compiled')),
   ]);
 
-  await cp(path.join(root,'node_modules','playwright-core'),path.join(appDir,'node_modules','playwright-core'),{recursive:true});
   const ptySource=path.join(root,'node_modules','node-pty');
   const ptyTarget=path.join(appDir,'node_modules','node-pty');
   const arch='win32-'+process.arch;
@@ -110,7 +115,7 @@ async function assemble(stage) {
   }
   const licenses = path.join(stage, 'resources', 'licenses');
   await mkdir(licenses, { recursive: true });
-  for (const name of ['react', 'react-dom', 'scheduler', 'uqr', 'node-pty', 'playwright-core']) {
+  for (const name of ['react', 'react-dom', 'scheduler', 'uqr', 'node-pty']) {
     await cp(path.join(root, 'node_modules', name, 'LICENSE'), path.join(licenses, name + '.txt'));
   }
   for (const [pkg, targetName] of [

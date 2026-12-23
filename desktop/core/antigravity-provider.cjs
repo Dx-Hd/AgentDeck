@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { openRpc, deferred, LocalReplyTimeout, LocalSessionResumeTimeout } = require('./rpc.cjs');
+const { defaultPool } = require('./rpc-pool.cjs');
 const { antigravityEmpty, AntigravityEmptyAfterDenial } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { catalogue, selectModel, stateOf, confirmedStateOf, selectedLimits } = require('./acp-models.cjs');
@@ -374,16 +375,29 @@ async function listAntigravityModels({ agyProfile,binary, project, signal }) {
   await agyProfile?.validate?.(binary);
   const profile = await installProfile(false,agyProfile);
   const configObserver = createConfigObserver();
-  const rpc = openAntigravity(binary, project, profile, signal, agyProfile, {
-    onNotify(method, params) {
-      if (method !== 'session/update' || !params.sessionId) return;
-      configObserver.observeNotification(params.sessionId, params.update || {});
+  const leased = await defaultPool.acquireExclusive({
+    key: JSON.stringify(['antigravity', 'models', binary, profile, agyProfile?.gemini || '']),
+    provider: 'antigravity',
+    poolable: true,
+    openFn: openRpc,
+    open: () => ({
+      binary, env: agyProfile?.env,
+      args: ['acp', ...(agyProfile?.args || []), '--sandbox', '--include-default-customizations=false', '--cli_dir_name', profile],
+      cwd: project, version: true,
+    }),
+    initialize: rpc => initializeAntigravity(rpc, false),
+    handlers: {
+      signal,
+      onNotify(method, params) {
+        if (method !== 'session/update' || !params.sessionId) return;
+        configObserver.observeNotification(params.sessionId, params.update || {});
+      },
     },
   });
-  let session, canClose = false;
+  const rpc = leased.rpc;
+  const hello = leased.init;
+  let session, canClose = Boolean(hello.agentCapabilities?.sessionCapabilities?.close), healthy = false;
   try {
-    const hello = await initializeAntigravity(rpc, false);
-    canClose = Boolean(hello.agentCapabilities?.sessionCapabilities?.close);
     let sessionResponseSeq = 0;
     session = await rpc.request('session/new', { cwd: project, mcpServers: [] }, undefined, undefined, () => {
       sessionResponseSeq = configObserver.beginSessionRequest();
@@ -391,10 +405,12 @@ async function listAntigravityModels({ agyProfile,binary, project, signal }) {
     if (!session.sessionId) throw new Error('Antigravity 未建立模型列表查询会话。');
     configObserver.acceptSessionResponse(session.sessionId, session.configOptions, sessionResponseSeq);
     session = configObserver.applyToSession(session);
-    return await catalogue(rpc, session,configObserver);
+    const result = await catalogue(rpc, session, configObserver);
+    healthy = true;
+    return result;
   } finally {
-    if (canClose && session?.sessionId && !signal?.aborted) await rpc.request('session/close', { sessionId: session.sessionId }, 1500).catch(() => {});
-    await rpc.close();
+    if (canClose && session?.sessionId && !signal?.aborted) await rpc.request('session/close', { sessionId: session.sessionId }, 1500).catch(() => { healthy = false; });
+    await leased.release(healthy && !signal?.aborted);
   }
 }
 
@@ -644,13 +660,27 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
     }
   }
 
-  const rpc = openAntigravity(binary, project, profile, signal, agyProfile, {
-    onRequest, onNotify, onLifecycle,
-    onCancel(client) { if (activeSession) client.notify('session/cancel', { sessionId: activeSession }); },
+  const leased = await defaultPool.acquireExclusive({
+    key: JSON.stringify(['antigravity', 'exec', binary, profile, agyProfile?.gemini || '']),
+    provider: 'antigravity',
+    poolable: true,
+    openFn: openRpc,
+    open: () => ({
+      binary, env: agyProfile?.env,
+      args: ['acp', ...(agyProfile?.args || []), '--sandbox', '--include-default-customizations=false', '--cli_dir_name', profile],
+      cwd: project, version: true,
+    }),
+    initialize: rpc => initializeAntigravity(rpc, true),
+    handlers: {
+      signal, onRequest, onNotify, onLifecycle,
+      onCancel(client) { if (activeSession) client.notify('session/cancel', { sessionId: activeSession }); },
+    },
   });
-  let response, promptError;
+  const rpc = leased.rpc;
+  const hello = leased.init || {};
+  const canClose = Boolean(hello.agentCapabilities?.sessionCapabilities?.close);
+  let response, promptError, healthy = false;
   try {
-    const hello = await initializeAntigravity(rpc, true);
     const sessionParams = { cwd: project, mcpServers: [] };
     let session, sessionResponseSeq = 0;
     if (!sessionId) {
@@ -720,11 +750,15 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
     if(failure) throw Object.assign(new Error(failure),{providerOutput:text,observedPermissionDenial:deniedDuringPrompt});
     response = { text, sessionId: activeSession, model, effort,
       confirmedModel: confirmedModel || null, confirmedEffort: confirmedEffort || null, ...context };
+    healthy = true;
   } catch (error) {
     promptError = error;
   } finally {
     streaming = false;
-    try { await rpc.close(); } catch (error) { promptError ||= error; }
+    if (canClose && activeSession && !signal?.aborted) {
+      await rpc.request('session/close', { sessionId: activeSession }, 1500).catch(() => { healthy = false; });
+    }
+    try { await leased.release(healthy && !signal?.aborted && !promptError); } catch (error) { promptError ||= error; }
   }
   const receipt = fileReceipt();
   if (!promptError) return { ...response, ...receipt };

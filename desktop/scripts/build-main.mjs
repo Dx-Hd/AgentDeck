@@ -1,4 +1,4 @@
-import { writeFile, readdir, readFile } from 'node:fs/promises';
+import { writeFile, readdir, readFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -30,22 +30,41 @@ async function buildIdentity() {
 
 export async function buildMain(output = path.join(desktop, 'main.cjs'), options = {}) {
   const dev = Boolean(options.dev ?? (process.env.DEV === '1'));
+  const bundle = Boolean(options.bundle ?? false);
   await build({
     entryPoints: [path.join(desktop, 'main.cts')],
     outfile: output,
     platform: 'node',
     target: 'node24',
     format: 'cjs',
+    ...(bundle ? { bundle: true, external: ['electron', 'node-pty'] } : {}),
     define: { __AGENTDECK_BUILD__: JSON.stringify(await buildIdentity()) },
     sourcemap: dev ? 'inline' : false,
   });
   const target = path.dirname(path.resolve(output));
-  if (target !== desktop) await stageDeviceClient(path.join(target, 'core'));
-  else await writeFile(path.join(desktop, 'device-network-client.js'), await buildDeviceClient());
+  if (target !== desktop) {
+    const coreOut = path.join(target, 'core');
+    await mkdir(coreOut, { recursive: true });
+    const tasks = [stageDeviceClient(coreOut)];
+    if (bundle) {
+      tasks.push(build({
+        entryPoints: [path.join(desktop, 'core', 'history-search-worker.cjs')],
+        outfile: path.join(coreOut, 'history-search-worker.cjs'),
+        bundle: true,
+        platform: 'node',
+        target: 'node24',
+        format: 'cjs',
+        external: ['electron', 'node-pty'],
+        sourcemap: dev ? 'inline' : false,
+      }));
+    }
+    await Promise.all(tasks);
+  } else await writeFile(path.join(desktop, 'device-network-client.js'), await buildDeviceClient());
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dev = process.argv.includes('--dev') || process.env.DEV === '1';
-  await buildMain(undefined, { dev });
+  const bundle = process.argv.includes('--bundle');
+  await buildMain(undefined, { dev, bundle });
   console.log('Built desktop/main.cjs');
 }

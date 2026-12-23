@@ -1,11 +1,12 @@
-import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import React, {Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Avatar, Icon, projectName, useProviderName} from './components.jsx';
 import {Button} from './affectui/index.jsx';
 import {RoundModels, draftContext, modelName, roleProfile, useVisibleCatalogs} from './ModelChoices.jsx';
 import {ChatConditions} from './DeliveryConditions.jsx';
-import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
+import {newParallelDraft} from './parallel-draft.mjs';
 import SkillPicker,{SkillChips} from './SkillPicker.jsx';
-import {isReviewRole} from '../core/permission-policy.cjs';
+const ParallelStart=lazy(()=>import('./ParallelStart.jsx'));
+import {isReviewRole} from '../core/role-mentions.cjs';
 import {dispatchPreview,buildPreset,presetBody,reviewSelection,developThenReviewLine,hasDevelopThenReviewLine} from './dispatch-preview.mjs';
 import {supplementRecipients,resolveRecipient} from './supplement-recipient.mjs';
 import {buildReuseQuickDraftText,resolveReuseQuickDispatch} from '../core/reuse-quick-dispatch.cjs';
@@ -18,7 +19,8 @@ export {isReviewRole,developThenReviewLine,hasDevelopThenReviewLine};
 function PermissionPreview({preview}) {
   return <div className="compose-permissions" id="task-permissions" data-testid="dispatch-permission-preview"
     data-scope={preview.kind} role="status">
-    {preview.kind==='round-read-only' && <><strong>整轮只读</strong><span>所有职位仅可查看和分析。</span></>}
+    {preview.kind==='round-read-only' && <><strong>{preview.explicit?'已锁定整轮只读':'整轮只读'}</strong><span>所有职位仅可查看和分析。</span></>}
+    {preview.kind==='explicit-write' && <><strong>已锁定允许写入</strong><span>仅具备写权的职位可改文件，只读职位仍保持只读。</span></>}
     {preview.kind==='reviewer-only' && <><strong>{preview.roles.map(role=>role.name).join('、')}只读</strong><span>其余职位沿用项目权限。</span></>}
     {preview.kind==='named-files' && <>
       <strong>具名文件保护</strong>
@@ -40,13 +42,13 @@ function mentionAt(text,caret) {
 
 export default function Composer({text, setText, roles, project, activeRun, pending, onSend, onSupplement, onCancel, onProject, onFiles, resetKey, catalogs, modelRole, overrides, onModelRole, onProfile,acceptance,onAcceptance,
   tools,mentionRoles,parallelDraft,onParallelDraft,onParallelStart,onQueue,onSteer,onAskAside,quickDevelopReview=false,onClearQuickDevelopReview,localSummary=false,onLocalSummary,hasPluginCommands=false,preReviewConfigured=false,projectTeam,thread=null,continuesNamedDraft=false,sendShortcut='enter',noToolsBlocked=false,
-  api=null,skillIds=[],onSkillIds,onManageSkills,developThenReview:ordered=false,dispatchPreset,
+  api=null,skillIds=[],onSkillIds,onManageSkills,developThenReview:ordered=false,dispatchPreset,explicitAccess='auto',onExplicitAccess,
   supplementTarget,onSupplementTarget}) {
   const providerName=useProviderName();
   const preview=useMemo(()=>project && !activeRun?
     dispatchPreview({text,roles,allRoles:mentionRoles || roles,team:projectTeam,overrides,acceptance,
-      hasPluginCommands,continuesNamedDraft,developThenReview:ordered,quickDevelopReview}):null,
-  [project,activeRun,text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft,ordered,quickDevelopReview]);
+      hasPluginCommands,continuesNamedDraft,developThenReview:ordered,quickDevelopReview,explicitAccess}):null,
+  [project,activeRun,text,roles,mentionRoles,projectTeam,overrides,acceptance,hasPluginCommands,continuesNamedDraft,ordered,quickDevelopReview,explicitAccess]);
   const permissionPreview=preview?.permission;
   const reuseQuick=useMemo(()=>project?
     resolveReuseQuickDispatch({thread,text,roles,allRoles:mentionRoles || roles,mentionRoles:mentionRoles || roles,tools,overrides,activeRun,pending,hasPluginCommands,continuesNamedDraft}):null,
@@ -293,6 +295,14 @@ export default function Composer({text, setText, roles, project, activeRun, pend
           <option value="read">只读分析</option>
           <option value="ordered" disabled={!selection?.members}>开发后审查{!selection?.members?' · '+(selection?.hint || '需要可用的开发和审查职位'):''}</option>
         </select>
+        {onExplicitAccess && <div className="explicit-access-pills" role="group" aria-label="本轮权限模式" data-testid="explicit-access-pills">
+          {[['auto','自动','按任务语义判断权限'],['read','只读','强制整轮只读，跳过正则判定'],['write','可写','允许具备写权的职位修改文件，只读职位保持只读']].map(([value,label,title])=>
+            <button key={value} type="button" disabled={pending} title={title}
+              aria-pressed={explicitAccess===value}
+              className={'explicit-access-pill'+(explicitAccess===value?' is-active':'')}
+              data-testid={'explicit-access-'+value}
+              onClick={()=>onExplicitAccess(value)}>{label}</button>)}
+        </div>}
         <span className={'composer-plan-summary'+(preview.error?' has-error':'')} id="dispatch-summary" data-testid="dispatch-summary" role="status">
           {description || (selection?.members?'可切换为只读分析或开发后审查':'可切换为只读分析')}
         </span>
@@ -360,6 +370,6 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       <div className="composer-hint">{!supplementing && <><span>{activeRun?'任务正在执行':shortcut+' 发送'}</span><i/></>}{sendShortcut==='ctrl+enter'?'Enter 换行':'Shift + Enter 换行'}</div>
     </div>
     {project && <div className="studio-directory" title={project}>工作目录　{project}</div>}
-    {parallelOpen && parallelDraft && <ParallelStart key={resetKey} value={parallelDraft} onChange={onParallelDraft} roles={roles} tools={tools} project={project} catalogs={catalogs} onProject={onProject} onStart={onParallelStart} onClose={()=>setParallelOpen(false)}/>}
+    {parallelOpen && parallelDraft && <Suspense fallback={null}><ParallelStart key={resetKey} value={parallelDraft} onChange={onParallelDraft} roles={roles} tools={tools} project={project} catalogs={catalogs} onProject={onProject} onStart={onParallelStart} onClose={()=>setParallelOpen(false)}/></Suspense>}
   </div>;
 }

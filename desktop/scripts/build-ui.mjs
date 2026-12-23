@@ -14,7 +14,7 @@ export async function buildUI(output = path.join(desktop, 'compiled'), options =
   await mkdir(output, { recursive: true });
   for (const entry of await readdir(output, { withFileTypes: true })) {
     if (
-      ['ui.js', 'ui.js.map', 'ui.css', 'ui.css.map', 'index.html', 'assets', 'studio'].includes(entry.name) ||
+      ['ui.js', 'ui.js.map', 'ui.css', 'ui.css.map', 'index.html', 'assets', 'chunks', 'studio'].includes(entry.name) ||
       /\.css$/i.test(entry.name)
     ) {
       await rm(path.join(output, entry.name), { recursive: true, force: true });
@@ -25,11 +25,13 @@ export async function buildUI(output = path.join(desktop, 'compiled'), options =
     entryPoints: ['src.jsx'],
     outdir: output,
     entryNames: 'ui',
+    chunkNames: 'chunks/[name]-[hash]',
     assetNames: 'assets/[name]-[hash]',
     bundle: true,
+    splitting: true,
     platform: 'browser',
     target: 'chrome150',
-    format: 'iife',
+    format: 'esm',
     jsx: 'automatic',
     minify: !dev,
     sourcemap: dev ? 'linked' : false,

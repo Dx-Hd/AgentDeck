@@ -1,7 +1,14 @@
 'use strict';
 
+const fs=require('node:fs');
 const path=require('node:path');
 const {Worker}=require('node:worker_threads');
+
+function resolveWorkerScript(name) {
+  const direct=path.join(__dirname,name);
+  if(fs.existsSync(direct)) return direct;
+  return path.join(__dirname,'core',name);
+}
 
 // SQLite index work lives outside Electron's main thread. The sidebar never
 // starts a worker, even when opening an old profile for the first time.
@@ -17,7 +24,7 @@ class HistorySearch {
   }
   open() {
     if(this.worker) return this.worker;
-    const worker=new Worker(path.join(__dirname,'history-search-worker.cjs'),{
+    const worker=new Worker(resolveWorkerScript('history-search-worker.cjs'),{
       workerData:{database:this.database,latest:this.latest.buffer}
     });
     this.worker=worker;

@@ -5,9 +5,10 @@ import {ModelField,EffortField,useVisibleCatalogs} from './ModelChoices.jsx';
 import {readConditions} from './DeliveryConditions.jsx';
 import {excerpt} from '../core/run-context.cjs';
 import {formatIpcError} from './errors.mjs';
+import {newParallelDraft} from './parallel-draft.mjs';
+export {newParallelDraft};
 
 const writable=roles=>roles.filter(role=>role.enabled!==false && role.access==='write');
-const assignment=roleId=>({key:crypto.randomUUID(),roleId:roleId || '',goal:'',provider:'',model:'',effort:''});
 const emptyContract=()=>({path:'',contains:'',freshness:'changed'});
 function prepareAssignment(item,index) {
   const result={roleId:item.roleId,goal:item.goal.trim()};
@@ -21,12 +22,6 @@ function prepareAssignment(item,index) {
     } catch(error) {throw new Error('目标 '+(index+1)+' · '+error.message);}
   }
   return result;
-}
-export function newParallelDraft(roles,{trial=false}={}) {
-  const writers=writable(roles);
-  const assignments=[assignment(writers[0]?.id)];
-  if(!trial) assignments.push(assignment((writers[1] || writers[0])?.id));
-  return {title:'',assignments};
 }
 
 export default function ParallelStart({value,onChange,roles,tools,catalogs,project,onProject,onStart,onClose,discussion}) {

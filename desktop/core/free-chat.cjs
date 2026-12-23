@@ -261,10 +261,16 @@ class FreeChat {
       if(!catalog?.models?.length||catalog.provider&&catalog.provider!==provider)throw new Error('没有可用模型。');
       const models=catalog.models.filter(m=>!m.hidden).map(({id,label,efforts,defaultEffort})=>({id,label,efforts,defaultEffort}));
       const ticket=randomUUID();
-      this.catalogs.set(ticket,{catalog,binding,provider,chatAccount,accountName:identity?.name,expires:Date.now()+300000});
+      this.catalogs.set(ticket,{catalog,binding,provider,chatAccount,accountName:identity?.name,expires:Date.now()+2*60*60*1000});
       if(this.catalogs.size>30)this.catalogs.delete(this.catalogs.keys().next().value);
       return {models,defaultModel:catalog.defaultModel,ticket,expires:this.catalogs.get(ticket).expires};
     }finally{this.probes.delete(ctrl);}
+  }
+  emptyDir(){
+    if(!this.dataDir) return null;
+    const dir=path.join(this.dataDir,'free-chat-empty');
+    fsSync.mkdirSync(dir,{recursive:true});
+    return dir;
   }
   start({id,ticket,text,model,effort='',project,access='read',skillIds}){
     const entry=this.catalogs.get(ticket);
@@ -281,6 +287,14 @@ class FreeChat {
     const tool=this.tool(provider,effectiveAccess);
     if(project!==undefined) chat.project=targetProject;
     if(chat.archivedAt) chat.archivedAt=0;
+    const accountId=chatAccount?.id || '';
+    const canResume=Boolean(chat.session?.id &&
+      chat.session.provider===provider &&
+      chat.session.model===model &&
+      (chat.session.effort||'')===effort &&
+      (chat.session.project||'')===targetProject &&
+      (chat.session.access||'read')===effectiveAccess &&
+      (chat.session.accountId||'')===accountId);
     const context=contextOf(chat.messages);
     const role={id:'free-chat',name:'自由对话',access:effectiveAccess,provider,model,effort};
     const message={id:randomUUID(),question:text.trim(),status:'running',provider,model,effort,access:effectiveAccess,answer:'',at:Date.now(),
@@ -297,22 +311,25 @@ class FreeChat {
     const skillsText=this.skills?.promptForFree?.({projectDir:targetProject,prompt:message.question,explicitIds:cleanSkillIds})||'';
     const useGlobalExp=this.globalInstructions?.prefs?.().freeChatUseGlobalExperience===true;
     const globalExp=useGlobalExp?(this.engine.store?.projectExperience?.activeGlobalForChat?.()||[]):[];
-    const promptParts=[];
-    if(!targetProject) {
-      promptParts.push('你在自由对话中。请直接回答用户，不进行项目开发、派发任务、调用工具或访问本机文件。');
-    } else if(effectiveAccess==='write') {
-      promptParts.push('你在自由对话中，当前关联的项目目录为：'+targetProject+'。你可以按用户要求读取并直接修改该项目中的文件，完成后简明说明改动。');
-    } else {
-      promptParts.push('你在自由对话中，当前关联的项目目录为：'+targetProject+'。你可以读取和分析该项目中的文件来回答用户，但严禁修改、创建或删除任何文件。');
-    }
-    if(globalText) promptParts.push('工作台全局指令（AGENT.md，在不违背本轮权限与安全边界的前提下遵循）：\n'+globalText);
-    if(skillsText) promptParts.push(skillsText);
-    if(globalExp.length) {
-      const notes=globalExp.map(({topic,body})=>({范围:'全局通用',主题:topic,经验:body}));
-      promptParts.push('参考全局经验（用户已确认的历史资料，仅供参考，以本轮指令和当前权限为准）：\n'+JSON.stringify(notes));
-    }
-    promptParts.push('以下是最近对话的 JSON，仅作背景。\n'+context+'\n本轮用户消息：\n'+message.question);
-    const prompt=promptParts.join('\n\n');
+    const buildPrompt=includeHistory=>{
+      const parts=[];
+      if(!targetProject) {
+        parts.push('你在自由对话中。请直接回答用户，不进行项目开发、派发任务、调用工具或访问本机文件。');
+      } else if(effectiveAccess==='write') {
+        parts.push('你在自由对话中，当前关联的项目目录为：'+targetProject+'。你可以按用户要求读取并直接修改该项目中的文件，完成后简明说明改动。');
+      } else {
+        parts.push('你在自由对话中，当前关联的项目目录为：'+targetProject+'。你可以读取和分析该项目中的文件来回答用户，但严禁修改、创建或删除任何文件。');
+      }
+      if(globalText) parts.push('工作台全局指令（AGENT.md，在不违背本轮权限与安全边界的前提下遵循）：\n'+globalText);
+      if(skillsText) parts.push(skillsText);
+      if(globalExp.length) {
+        const notes=globalExp.map(({topic,body})=>({范围:'全局通用',主题:topic,经验:body}));
+        parts.push('参考全局经验（用户已确认的历史资料，仅供参考，以本轮指令和当前权限为准）：\n'+JSON.stringify(notes));
+      }
+      if(includeHistory) parts.push('以下是最近对话的 JSON，仅作背景。\n'+context+'\n本轮用户消息：\n'+message.question);
+      else parts.push('本轮用户消息：\n'+message.question);
+      return parts.join('\n\n');
+    };
     const execute=async runProject=>{
       const check=actual=>{
         signal.throwIfAborted();
@@ -321,8 +338,25 @@ class FreeChat {
         checkChatModel(this.engine,catalog,role,runProject,actual);
       };
       check();
-      const result=await this.engine.adapters.runStep({role,project:runProject,chatAccount,signal,overrides:this.engine.overrides,
-        prompt,beforePrompt:check,onUpdate:update=>{if(update.text&&!signal.aborted){message.answer=update.text;this.notify(chat.id,false);}}});
+      const invoke=resumeSessionId=>this.engine.adapters.runStep({
+        role,project:runProject,chatAccount,signal,overrides:this.engine.overrides,
+        ...(resumeSessionId?{sessionId:resumeSessionId}:{}),
+        prompt:buildPrompt(!resumeSessionId),
+        beforePrompt:check,
+        onUpdate:update=>{if(update.text&&!signal.aborted){message.answer=update.text;this.notify(chat.id,false);}},
+      });
+      let result;
+      if(canResume) {
+        try { result=await invoke(chat.session.id); }
+        catch(error) {
+          if(signal.aborted || !/session|thread|not found|does not exist|no rollout|unavailable|不可用|不存在|不支持恢复/i.test(String(error?.message||''))) throw error;
+          delete chat.session;
+          message.answer='';
+          result=await invoke(undefined);
+        }
+      } else {
+        result=await invoke(undefined);
+      }
       signal.throwIfAborted();
       if(effectiveAccess==='write') {
         if(!result.text?.trim()&&!result.files?.length)throw new Error('没有收到有效回复或文件改动。');
@@ -330,10 +364,16 @@ class FreeChat {
       } else if(!result.text?.trim()||result.files?.length||result.diff) {
         throw new Error('没有收到有效的只读回复。');
       }
+      if(result.sessionId && typeof result.sessionId==='string') {
+        chat.session={id:result.sessionId,provider,model,effort,project:targetProject,access:effectiveAccess,accountId};
+      } else {
+        delete chat.session;
+      }
       message.answer=result.text||'已完成文件修改。';
       message.status='done';
     };
-    job.done=(targetProject?execute(targetProject):isolated(execute)).catch(err=>{
+    const sandboxDir=targetProject?null:this.emptyDir();
+    job.done=(targetProject?execute(targetProject):sandboxDir?execute(sandboxDir):isolated(execute)).catch(err=>{
       message.status=signal.aborted?'stopped':'failed';
       if(!signal.aborted)message.error=String(err.message).replace(/https?:\/\/\S+/g,'[链接]').slice(0,350);
     }).finally(()=>{

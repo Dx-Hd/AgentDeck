@@ -1,5 +1,16 @@
 # AgentDeck Windows 版本记录
 
+## 2.6.0-beta.4
+
+2026-12-23 · 公开测试版
+
+- **首屏与打包**：启用 UI ESM 分包与首帧后后台预加载（`ui.js` 主入口由 `1,306.2 KB` 降至 `347.7 KB`，切页零闪烁）。发布包将主进程与历史搜索 Worker 分别打包为单文件，开发与实窗测试保持模块注入兼容。
+- **常驻 CLI 进程池**：新增 Codex / Antigravity 常驻 RPC 池，支持空闲回收与退出清理，显著缩短模型列表与后续会话启动耗时；自由对话支持同配置会话复用，减少重复上下文传递。
+- **工作区与并发**：为 Git 仓库新增脏文件快路径并保留完整读取核验；`ProposalWorkspaces` 与 `ParallelWorkspaces` 改为自顶向下目录校验与 16 并发拷贝，并移除逐 blob `fsync`；单元测试按 CPU 核数并发调度并新增 `npm run test:affected`。
+- **流式渲染与构建缓存**：流式正文改用 16ms 合批单向推送（`deck:streamDelta`）与步骤级精准订阅，长对话历史轮次启用 `content-visibility: auto`；Windows UI 回归按源文件指纹复用构建缓存。
+- **原生 CDP 网页验收**：彻底移除 `playwright-core`（约 `13.5 MB`）外部依赖，网页智能验收改用内置 Electron 沙箱 `BrowserWindow` 原生 CDP，纯 Node 测试自动回退本机无头 Chrome + Node 24 原生 `WebSocket`。
+- **显式权限胶囊**：输入框新增「自动 / 只读 / 可写」显式权限切换。纯只读路径直接 O(1) 短路跳过正则策略引擎，写模式与自动模式继续严格执行 `aside`/`inbox`/`device`、具名文件保护与只读职位上限。
+
 ## 2.6.0-beta.3
 
 2026-12-22 · 公开测试版

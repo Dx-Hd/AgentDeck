@@ -42,6 +42,8 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   const pending = new Map();
   const handling = new Set();
   let seq = 0, buffer = '', diagnostic = '', failure, closing = false;
+  let activeSignal = signal;
+  let handlers = { onRequest, onNotify, onCancel, onLifecycle };
 
   function send(message, onWritten) {
     if (failure) throw failure;
@@ -67,7 +69,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     }, timeout);
     pending.set(id, {...item,onResponse});
     try {
-      const promptSubmission = method === 'session/prompt' && onLifecycle;
+      const promptSubmission = method === 'session/prompt' && handlers.onLifecycle;
       send({id,method,params}, timeoutError || promptSubmission ? error => {
         if (error) return;
         written = true;
@@ -76,7 +78,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
           catch (error) { item.reject(error); }
         }
       } : undefined);
-      if (method === 'turn/start') onLifecycle?.({type:'submitted',pid:child.pid,method});
+      if (method === 'turn/start') handlers.onLifecycle?.({type:'submitted',pid:child.pid,method});
     } catch (error) { item.reject(error); }
     return item.promise.finally(() => { pending.delete(id); clearTimeout(timer); });
   }
@@ -87,10 +89,10 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     if (!message || typeof message !== 'object' || closing || failure) return;
     const hasId = Object.hasOwn(message, 'id');
     if (typeof message.method === 'string') {
-      if (!hasId) { onNotify?.(message.method, message.params || {}); return; }
+      if (!hasId) { handlers.onNotify?.(message.method, message.params || {}); return; }
       let response;
       try {
-        const result = await onRequest?.(message.method, message.params || {});
+        const result = await handlers.onRequest?.(message.method, message.params || {});
         response = result === undefined
           ? { error: { code: -32601, message: 'This client does not provide this method.' } }
           : { result };
@@ -135,7 +137,7 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   child.stdin.on('error', error => { if (!closing) fail(new Error('CLI 输入连接已中断。' + printable(error.message))); });
   child.once('error', error => fail(new Error('无法启动 CLI。' + printable(error.message))));
   child.once('close', (code, sig) => {
-    onLifecycle?.({type:'closed',pid:child.pid,code,signal:sig});
+    handlers.onLifecycle?.({type:'closed',pid:child.pid,code,signal:sig});
     ended.resolve();
     if (!closing) {
       const line = diagnostic.trim().split(/\r?\n/).filter(Boolean).at(-1);
@@ -144,14 +146,52 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
   });
 
   const cancel = () => {
-    if(child.pid && child.exitCode===null && child.signalCode===null) onLifecycle?.({type:'stopping',pid:child.pid,method:'stop-local-session'});
-    try { onCancel?.({ request, notify }); } catch { /* The process may already have exited. */ }
+    if(child.pid && child.exitCode===null && child.signalCode===null) handlers.onLifecycle?.({type:'stopping',pid:child.pid,method:'stop-local-session'});
+    try { handlers.onCancel?.({ request, notify }); } catch { /* The process may already have exited. */ }
     fail(abortError());
   };
-  signal?.addEventListener('abort', cancel, { once: true });
+  activeSignal?.addEventListener('abort', cancel, { once: true });
+
+  function setHandlers(next = {}) {
+    activeSignal?.removeEventListener('abort', cancel);
+    activeSignal = next.signal;
+    handlers = {
+      onRequest: next.onRequest,
+      onNotify: next.onNotify,
+      onCancel: next.onCancel,
+      onLifecycle: next.onLifecycle,
+    };
+    if (activeSignal?.aborted) cancel();
+    else activeSignal?.addEventListener('abort', cancel, { once: true });
+  }
+
+  function isAlive() {
+    return !closing && !failure && child.exitCode === null && child.signalCode === null && Boolean(child.stdin?.writable);
+  }
+
+  function unref() {
+    child.unref?.();
+    child.stdin?.unref?.();
+    child.stdout?.unref?.();
+    child.stderr?.unref?.();
+  }
+
+  function ref() {
+    child.ref?.();
+    child.stdin?.ref?.();
+    child.stdout?.ref?.();
+    child.stderr?.ref?.();
+  }
+
+  function killSync() {
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    } catch { /* The process may already have exited during shutdown. */ }
+  }
 
   async function close() {
-    signal?.removeEventListener('abort', cancel);
+    activeSignal?.removeEventListener('abort', cancel);
+    activeSignal = undefined;
     closing = true;
     fail(new Error('CLI 的协议连接已关闭。'));
     child.stdin.end();
@@ -174,7 +214,10 @@ function openRpc({ binary, args, cwd, env, version, signal, onRequest, onNotify,
     } finally { clearTimeout(timer); }
   }
 
-  return { request, notify, close, stopped: stopped.promise };
+  return { request, notify, close, setHandlers, isAlive, unref, ref, killSync, stopped: stopped.promise };
 }
+
+const realOpenRpcs = (globalThis[Symbol.for('agentdeck.realOpenRpcs')] ||= new WeakSet());
+realOpenRpcs.add(openRpc);
 
 module.exports = { openRpc, deferred, printable, abortError, LocalReplyTimeout, LocalSessionResumeTimeout };

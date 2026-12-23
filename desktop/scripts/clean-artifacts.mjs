@@ -40,7 +40,7 @@ async function entrySize(target) {
 export async function cleanArtifacts({
   root = defaultRoot,
   currentVersion,
-  keepRuns = 10,
+  keepRuns = 3,
   dryRun = false,
   allOverview = false,
 } = {}) {
@@ -114,7 +114,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const dryRun = args.includes('--dry-run');
   const allOverview = args.includes('--all-overview');
   const keepArg = args.find((arg) => arg.startsWith('--keep='));
-  const keepRuns = keepArg ? Number(keepArg.slice('--keep='.length)) : 10;
+  const keepRuns = keepArg ? Number(keepArg.slice('--keep='.length)) : 3;
   if (!Number.isSafeInteger(keepRuns) || keepRuns < 0) {
     throw new Error('--keep must be a non-negative integer.');
   }

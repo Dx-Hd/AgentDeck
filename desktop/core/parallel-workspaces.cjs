@@ -127,13 +127,38 @@ async function installPrivate(root,file,data,replace=false) {
   finally {await fs.rm(tmp,{force:true});}
 }
 
+async function runBounded(items,limit,fn) {
+  let next=0;
+  const workers=Array.from({length:Math.min(limit,items.length)},async()=>{
+    while(next<items.length) {
+      const idx=next++;
+      await fn(items[idx],idx);
+    }
+  });
+  await Promise.all(workers);
+}
+
 async function copyTree(to,files,get) {
-  for(const [file,hash] of files) {
+  const entries=[...files.entries()];
+  const dirCache=new Map([['',to]]);
+  const dirs=new Set();
+  for(const [file] of entries) {
     W.assertTracked(file,true);
+    const parts=file.split('/').slice(0,-1);
+    let cur='';
+    for(const part of parts) {cur=cur?cur+'/'+part:part;dirs.add(cur);}
+  }
+  for(const dir of [...dirs].sort((a,b)=>a.split('/').length-b.split('/').length || (a<b?-1:1))) {
+    const slash=dir.lastIndexOf('/');
+    const parent=slash===-1?'':dir.slice(0,slash);
+    const name=slash===-1?dir:dir.slice(slash+1);
+    dirCache.set(dir,await W.checkedFolder(dirCache.get(parent),name,true));
+  }
+  await runBounded(entries,16,async([file,hash])=>{
     const data=await get(file,hash);
     if(data?.hash!==hash) throw stale();
-    await installPrivate(to,file,data);
-  }
+    await fs.writeFile(path.join(to,file),data.bytes,{flag:'wx',mode:data.mode | 0o600});
+  });
 }
 
 // A reviewed directory is a cache. It must match the approved file list
@@ -195,11 +220,11 @@ class ParallelWorkspaces {
           await copyTree(seed,base,(file,hash)=>readRevision(loc.cwd,file,hash));
           const parents=await W.checkedFolder(tmp,'branches',true);
           const identities={};
-          for(const [index,def] of defs.entries()) {
+          await Promise.all(defs.map(async(def,index)=>{
             const dir=await W.checkedFolder(parents,'w'+(index+1),true);
             await copyTree(dir,base,(file,hash)=>readRevision(seed,file,hash));
             identities[W.keyFor(def.id)]=W.identity(await W.statAt(dir));
-          }
+          }));
           await W.checkedFolder(tmp,'views',true);await W.checkedFolder(tmp,'tests',true);
           await W.writeJSON(path.join(tmp,'group.json'),{version:1,id,project:loc.identity,branches:defs,identities,baseIdentity:W.identity(await W.statAt(seed)),...(trial?{trial:true}:{}),
             baseline:[...base],baseDigest:sha(JSON.stringify(order(base.keys()).map(name=>[name,base.get(name)])))});

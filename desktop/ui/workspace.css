@@ -413,6 +413,10 @@
 .step-response { gap: 10px; margin-block: 19px; }
 .response-meta { flex-wrap: wrap; row-gap: 2px; }
 .run-block { margin-bottom: 28px; }
+.transcript-inner.is-long-thread > .run-block:not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
 .inline-file {
   display: inline;
   padding: 1px 4px;

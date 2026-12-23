@@ -3,6 +3,7 @@ const {mergeModelLimits}=require('./model-limits.cjs');
 
 const path = require('node:path');
 const { openRpc, deferred, printable, LocalReplyTimeout } = require('./rpc.cjs');
+const { defaultPool } = require('./rpc-pool.cjs');
 const { CodexWorkspaceRoutingError } = require('./provider-errors.cjs');
 const { within } = require('./workspace.cjs');
 const { version } = require('../../package.json');
@@ -84,15 +85,50 @@ function codexRateLimitsResult(result, reservePercent) {
   return {status: 'ready', windows, aboveReserve, minimumRemainingPercentText: remainingPercentText, triggeredWindows};
 }
 
+function codexSharedSpec(binary, cwd, signal) {
+  return {
+    key: JSON.stringify(['codex', 'shared', binary]),
+    provider: 'codex',
+    poolable: true,
+    openFn: openRpc,
+    signal,
+    open: () => ({
+      binary,
+      args: ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'features.hooks=false'],
+      cwd,
+      env: clientEnvironment(),
+    }),
+    initialize: initializeCodex,
+  };
+}
+
+function codexExclusiveSpec(binary, project, signal, handlers) {
+  return {
+    key: JSON.stringify(['codex', 'exec', binary]),
+    provider: 'codex',
+    poolable: true,
+    openFn: openRpc,
+    open: () => ({
+      binary,
+      args: ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.apps=false', '-c', 'features.plugins=false', '-c', 'features.hooks=false'],
+      cwd: project,
+      env: clientEnvironment(),
+    }),
+    initialize: initializeCodex,
+    handlers: { ...handlers, signal },
+  };
+}
+
 async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
   if (reservePercent !== undefined && (!Number.isFinite(reservePercent) || reservePercent < 0 || reservePercent > 100)) return {status: 'invalid'};
   const deadline = AbortSignal.timeout(8000);
   const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  let rpc;
   try {
-    rpc = openCodex(binary, cwd, bounded);
-    await initializeCodex(rpc);
-    const result = await rpc.request('account/rateLimits/read');
+    if (bounded.aborted) return {status: signal?.aborted ? 'cancelled' : 'timeout'};
+    const result = await defaultPool.withShared(codexSharedSpec(binary, cwd, bounded), async rpc => {
+      bounded.throwIfAborted();
+      return rpc.request('account/rateLimits/read', undefined, 8000);
+    });
     return codexRateLimitsResult(result, reservePercent) ?? {status: 'invalid'};
   } catch (error) {
     if (signal?.aborted) return {status: 'cancelled'};
@@ -103,8 +139,6 @@ async function readCodexRateLimits({binary, cwd, signal, reservePercent}) {
     }
     if (/缺少结果|无效的 JSON 协议消息/.test(error.message)) return {status: 'invalid'};
     return {status: 'failed'};
-  } finally {
-    await rpc?.close();
   }
 }
 
@@ -231,12 +265,11 @@ function effortOptions(model) {
 }
 
 async function listCodexModels({ binary, project, signal, profile }) {
-  const rpc = openCodex(binary, project, signal);
-  try {
-    await initializeCodex(rpc);
+  return defaultPool.withShared(codexSharedSpec(binary, project, signal), async rpc => {
     const rows = [], aliases = new Map(), cursors = new Set();
     let cursor, limits={};
     do {
+      signal?.throwIfAborted();
       const page = await rpc.request('model/list', { limit: 100, ...(cursor ? { cursor } : {}) });
       if (!Array.isArray(page.data)) throw new Error('Codex 未返回有效的模型目录。');
       limits=mergeModelLimits(limits,page,page.limits);
@@ -285,7 +318,7 @@ async function listCodexModels({ binary, project, signal, profile }) {
       catalog.resolvedProfile = { model: probed.model, effort: probed.reasoningEffort,...sessionLimits(probed) };
     }
     return catalog;
-  } finally { await rpc.close(); }
+  });
 }
 
 function workspaceRoutingError(error) {
@@ -494,7 +527,7 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     }
   }
 
-  const rpc = openCodex(binary, project, signal, {
+  const leased = await defaultPool.acquireExclusive(codexExclusiveSpec(binary, project, signal, {
     onNotify, onLifecycle,
     onRequest(method, params) {
       const response = declineApproval(method);
@@ -506,11 +539,11 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       return response;
     },
     onCancel(client) { if (threadId && turnId) client.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {}); },
-  });
+  }));
+  const rpc = leased.rpc;
 
-  let deadline, closeProfileProbe;
+  let deadline, closeProfileProbe, healthy = false;
   try {
-    await initializeCodex(rpc);
     const selection = quotaHandoff?.selection;
     const usesCliDefaults = selection && (!selection.model || !selection.effort);
     if (usesCliDefaults) await verifyHandoffProfile(rpc, quotaHandoff, role, project);
@@ -598,7 +631,9 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
       completed.reject(!signal?.aborted && !sawReplyText && !sawTurnError && !sandboxFailure && !approvalDenied()
         ? new LocalReplyTimeout(message) : new Error(message));
     }, 30 * 60_000);
-    return await Promise.race([completed.promise, rpc.stopped]);
+    const outcome = await Promise.race([completed.promise, rpc.stopped]);
+    healthy = true;
+    return outcome;
   } catch (error) {
     if (approvalDenied()) error.observedPermissionDenial = true;
     if (!turnId && (overflow || early.some(([method]) => method !== 'thread/tokenUsage/updated')) ||
@@ -622,8 +657,8 @@ async function runCodex({ binary, role, project, prompt, sessionId, signal, onUp
     awaitingTurn = false;
     onSteerReady?.(null);
     clearTimeout(deadline);
-    if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => {});
-    await Promise.all([rpc.close(), closeProfileProbe]);
+    if (threadId && !signal?.aborted) await rpc.request('thread/unsubscribe', {threadId}, 1500).catch(() => { healthy = false; });
+    await Promise.all([leased.release(healthy && !signal?.aborted && !otherCompletion), closeProfileProbe]);
   }
 }
 

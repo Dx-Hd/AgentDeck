@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import React, {Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Icon, Mark, ProviderDirectoryContext, isActive, projectName, stateName} from './components.jsx';
 import {Button} from './affectui/index.jsx';
@@ -7,13 +7,9 @@ import {boardProjectOptions,projectGroups} from './project-groups.mjs';
 import {WorkspaceHistory} from './workspace-history.mjs';
 import {formatIpcError} from './errors.mjs';
 import TeamStrip from './studio/TeamStrip.jsx';
-import RunExperience from './RunExperience.jsx';
 import './trial-entry.css';
 import {useAccountQuotas} from './AccountQuota.jsx';
 import ToolMeters from './studio/ToolMeters.jsx';
-import FreeChat from './FreeChat.jsx';
-import FreeSidebar from './FreeSidebar.jsx';
-import SettingsCenter from './SettingsCenter.jsx';
 import Wave from './studio/Wave.jsx';
 import {matchesStatus,statusGroups,threadStatus} from './studio/studio-view.mjs';
 import EventReminder from './EventReminder.jsx';
@@ -41,24 +37,9 @@ import {projectTeamKey,projectRolesFor} from '../core/project-team.cjs';
 import Composer, {hasDevelopThenReviewLine, isReviewRole} from './Composer.jsx';
 import {Inspector, StarterActions, Transcript} from './Conversation.jsx';
 import RunStatusBar from './RunStatusBar.jsx';
-import {ProjectPanel} from './ProjectPanel.jsx';
-import EnvironmentPanel from './EnvironmentPanel.jsx';
-import ProjectModelsDialog from './ProjectModelsDialog.jsx';
-import DeviceControl from './DeviceControl.jsx';
-import ProjectTeam from './ProjectTeam.jsx';
-import ProjectExperience from './ProjectExperience.jsx';
-import {Roles, Tools} from './Settings.jsx';
 import {draftContext, roleProfile, useModelCatalogs} from './ModelChoices.jsx';
-import RetryModelDialog from './RetryModelDialog.jsx';
-import {RoundQuestionDialog} from './RunContext.jsx';
-import ParallelStart,{newParallelDraft} from './ParallelStart.jsx';
-import Appearance from './Appearance.jsx';
-import Automations from './Automations.jsx';
-import {OverviewBack} from './AutomationRecovery.jsx';
-import Plugins from './Plugins.jsx';
-import Workflows, {WorkflowCapture} from './Workflows.jsx';
-import HistorySearch,{emptySearch} from './HistorySearch.jsx';
-import TaskBoard from './TaskBoard.jsx';
+import {newParallelDraft} from './parallel-draft.mjs';
+import {emptySearch} from './history-search-defaults.mjs';
 import PluginDialog from './PluginDialog.jsx';
 import {HistoryHitContext,Origin,hasHistoryOrigin} from './HistoryOrigin.jsx';
 import ErrorBoundary from './ErrorBoundary.jsx';
@@ -71,8 +52,45 @@ import './affectui/affectui.css';
 import './workspace.css';
 import './checklist-receipt.css';
 
+function lazyWithPreload(loader) {
+  let resolved=null, promise=null;
+  const load=()=>{
+    if(!promise) promise=loader().then(mod=>{resolved=mod.default;return mod;});
+    return promise;
+  };
+  const Lazy=lazy(load);
+  function Preloaded(props) {
+    return resolved?React.createElement(resolved,props):React.createElement(Lazy,props);
+  }
+  Preloaded.preload=load;
+  return Preloaded;
+}
+
+const RunExperience=lazy(()=>import('./RunExperience.jsx'));
+const FreeChat=lazy(()=>import('./FreeChat.jsx'));
+const FreeSidebar=lazy(()=>import('./FreeSidebar.jsx'));
+const SettingsCenter=lazyWithPreload(()=>import('./SettingsCenter.jsx'));
+const ProjectPanel=lazyWithPreload(()=>import('./ProjectPanel.jsx').then(m=>({default:m.ProjectPanel})));
+const EnvironmentPanel=lazy(()=>import('./EnvironmentPanel.jsx'));
+const ProjectModelsDialog=lazy(()=>import('./ProjectModelsDialog.jsx'));
+const DeviceControl=lazy(()=>import('./DeviceControl.jsx'));
+const ProjectTeam=lazy(()=>import('./ProjectTeam.jsx'));
+const ProjectExperience=lazy(()=>import('./ProjectExperience.jsx'));
+const Roles=lazyWithPreload(()=>import('./Settings.jsx').then(m=>({default:m.Roles})));
+const Tools=lazyWithPreload(()=>import('./Settings.jsx').then(m=>({default:m.Tools})));
+const RetryModelDialog=lazy(()=>import('./RetryModelDialog.jsx'));
+const RoundQuestionDialog=lazy(()=>import('./RunContext.jsx').then(m=>({default:m.RoundQuestionDialog})));
+const ParallelStart=lazy(()=>import('./ParallelStart.jsx'));
+const Automations=lazyWithPreload(()=>import('./Automations.jsx'));
+const OverviewBack=lazyWithPreload(()=>import('./AutomationRecovery.jsx').then(m=>({default:m.OverviewBack})));
+const Plugins=lazyWithPreload(()=>import('./Plugins.jsx'));
+const Workflows=lazyWithPreload(()=>import('./Workflows.jsx'));
+const WorkflowCapture=lazy(()=>import('./Workflows.jsx').then(m=>({default:m.WorkflowCapture})));
+const HistorySearch=lazyWithPreload(()=>import('./HistorySearch.jsx'));
+const TaskBoard=lazyWithPreload(()=>import('./TaskBoard.jsx'));
+
 const empty={project:'',selectedProjects:[],removedProjects:[],pinnedProjects:[],roles:[],tools:[],threads:[],connectionChecks:{},compatibility:{},plugins:[],packs:[],workflows:[],automations:{rules:[]},launchNotice:null};
-const emptyDraft={text:'',overrides:{},focus:'',acceptance:null,developThenReview:false,quickDevelopReview:false,skillIds:[]};
+const emptyDraft={text:'',overrides:{},focus:'',acceptance:null,developThenReview:false,quickDevelopReview:false,skillIds:[],explicitAccess:'auto'};
 const freeDraftStore=createDraftStore(FREE_DRAFTS_STORAGE_KEY);
 
 function canKeepQuickDevelopReview(text,context,roles,tools,overrides,hasPluginCommands,continuesNamedDraft) {
@@ -474,6 +492,14 @@ function samplePrompt(roles,tools=[]) {
 }
 
 function App() {
+  useEffect(()=>{
+    const id=setTimeout(()=>{
+      for(const component of [Roles,Tools,Automations,Workflows,Plugins,TaskBoard,HistorySearch,SettingsCenter,ProjectPanel,OverviewBack]) {
+        void component.preload().catch(()=>{});
+      }
+    },20);
+    return ()=>clearTimeout(id);
+  },[]);
   const [history]=useState(()=>new WorkspaceHistory(api,empty));
   const historyView=useSyncExternalStore(history.subscribe,history.read);
   const {workspace:snapshot,loaded}=historyView;
@@ -1090,12 +1116,14 @@ function App() {
       const activeOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
       const result=await api.send({threadId:thread?.id || '',text:prompt,modelOverrides:activeOverrides,pluginCommands:draft.pluginCommands,
         acceptance:draft.acceptance || null,...(draft.developThenReview?{developThenReview:true}:{}),...(draft.quickDevelopReview && !draft.pluginCommands?.length?{quickDevelopReview:true,...(draft.localSummary?{localSummary:true}:{})}:{}),
-        ...(draft.skillIds?.length?{skillIds:draft.skillIds}:{})});
+        ...(draft.skillIds?.length?{skillIds:draft.skillIds}:{}),
+        ...(draft.explicitAccess==='read' || draft.explicitAccess==='write'?{explicitAccess:draft.explicitAccess}:{})});
       setDrafts(all=>{
         const current=all[draftKey] || emptyDraft;
         const unchanged=current.text===text;
         return {...all,[draftKey]:{...current,text:unchanged?'':current.text,pluginCommands:unchanged?[]:current.pluginCommands,
           skillIds:unchanged?[]:(current.skillIds || []),
+          explicitAccess:unchanged?'auto':(current.explicitAccess || 'auto'),
           dispatchPreset:unchanged?null:current.dispatchPreset,
           acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,
           developThenReview:!unchanged && current.developThenReview,quickDevelopReview:!unchanged && current.quickDevelopReview,
@@ -1365,7 +1393,7 @@ function App() {
   const emptyChat=!thread?.runs?.length;
   const showPanel=onChat && !free && railOpen && !waitingForHistory;
   const canReturnToOverview=onChat && !settingsOpen && overviewNavigation?.threadId===selected;
-  const overviewBack=canReturnToOverview?<OverviewBack onClick={returnToOverview}/>:null;
+  const overviewBack=canReturnToOverview?<Suspense fallback={null}><OverviewBack onClick={returnToOverview}/></Suspense>:null;
   const overviewBackInPanel=narrow && showPanel;
   const validHit=useMemo(()=>hasHistoryOrigin(searchFocus,thread),[searchFocus,thread]);
   const hit=onChat && !settingsOpen && validHit?searchFocus:null;
@@ -1529,7 +1557,7 @@ function App() {
         if(result.ok) putNotice('已打开官方登录，完成后请重新检测。','success');
       }:undefined}/>
     :null;
-  const freeSidebarView=onChat && free && !settingsOpen ? <FreeSidebar
+  const freeSidebarView=onChat && free && !settingsOpen ? <Suspense fallback={null}><FreeSidebar
     items={freeHistory} projects={registeredProjectGroups}
     selectedId={freeId} selectedProject={freeProject}
     focusArchivedRequest={archiveJump.free}
@@ -1547,7 +1575,7 @@ function App() {
     }}
     onArchive={archiveFreeChat}
     onDelete={item=>setDeletingDialog({kind:'free',item,error:''})}
-  /> : null;
+  /></Suspense> : null;
   const labs=snapshot.labs || {deviceCollaboration:true,longGoals:true};
   const showDeviceShortcut=Boolean(labs.deviceCollaboration || relayInfo);
   const showLongGoals=Boolean(snapshot.features?.longGoals===true && labs.longGoals);
@@ -1609,7 +1637,7 @@ function App() {
           !snapshot.removedProjects?.includes(projectTeamKey(reminderProject))}
         inbox={page==='board' && !boardRecent?visibleInbox:null}/>
       {notice && <div className={'notice '+notice.kind} role={notice.kind==='error'?'alert':'status'} data-testid="workbench-notice"><span>{notice.message}</span>{notice.action && <button type="button" className="subtle small-button" data-testid={notice.action.testId} onClick={()=>{const fn=notice.action.onClick;setNotice(null);fn();}}>{notice.action.label}</button>}<button type="button" className="icon-btn" title="关闭提示" aria-label="关闭提示" data-testid="dismiss-notice" onClick={()=>setNotice(null)}><Icon name="close" size={14}/></button></div>}
-      {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><ErrorBoundary title="设置页面出现异常" resetKey={settingsOpen}><SettingsCenter
+      {settingsOpen && <div className="appearance-page-slot" data-testid="settings-page"><ErrorBoundary title="设置页面出现异常" resetKey={settingsOpen}><Suspense fallback={<div className="loading" role="status">正在打开设置…</div>}><SettingsCenter
         api={api}
         appearance={snapshot.appearance || api?.initialAppearance} onAppearanceChange={changeAppearance}
         closeBehavior={snapshot.closeBehavior} onCloseBehavior={api?.setCloseBehavior?value=>act('closeBehavior',()=>api.setCloseBehavior(value)):null}
@@ -1638,10 +1666,11 @@ function App() {
         onOpenArchivedTeam={()=>{setSettingsOpen(false);setFree(false);setPage('chat');setArchiveJump(v=>({...v,team:v.team+1}));}}
         onOpenArchivedFree={()=>{setSettingsOpen(false);setFree(true);setPage('chat');setArchiveJump(v=>({...v,free:v.free+1}));}}
         onClearArchived={(api?.threadDelete || api?.chatDelete)?()=>setDeletingDialog({kind:'clear-archived',error:''}):undefined}
-      /></ErrorBoundary></div>}
+      /></Suspense></ErrorBoundary></div>}
       <div className="workbench-body" hidden={settingsOpen}>
       <ErrorBoundary title="当前页面出现异常" resetKey={`${page}:${free?'free':'team'}:${freeId}:${selected}`}
         onHome={()=>{setFree(false);selectThread('');}}>
+      <Suspense key={page} fallback={<div className="loading" role="status">正在载入页面…</div>}>
       {!loaded && api ? <div className="loading" role="status">{notice?.kind==='error'?<button type="button" className="subtle small-button" onClick={()=>refresh().catch(error=>putNotice(briefError(error)))}>重新载入工作区</button>:'正在载入工作区…'}</div>
         :onChat&&free?<FreeChat api={api} tools={snapshot.tools} id={freeId} onSelect={setFreeId}
           draftStore={freeDraftStore} project={snapshot.project}
@@ -1701,6 +1730,7 @@ function App() {
         <Composer text={text} setText={changeText} roles={enabledRoles} project={project} activeRun={active} pending={pending.size>0 || contextBusy} onSend={send} onSupplement={api.addRunSupplement?sendSupplement:undefined} onCancel={()=>cancelRun()} onProject={pickProject} resetKey={draftKey} catalogs={catalogs} modelRole={modelRole} overrides={overrides} onModelRole={id=>updateDraft(old=>({...old,focus:id}))} onProfile={selectProfile}
           onQueue={api?.sendQueuedSupplement?()=>sendSupplement('next'):undefined} onSteer={api?.steerRunSupplement?(id,attempt)=>sendSupplement('steer',id,attempt):undefined}
           developThenReview={draft.developThenReview} dispatchPreset={draft.dispatchPreset}
+          explicitAccess={draft.explicitAccess || 'auto'} onExplicitAccess={explicitAccess=>updateDraft(old=>({...old,explicitAccess}))}
           supplementTarget={draft.supplementTarget} onSupplementTarget={supplementTarget=>updateDraft(old=>({...old,supplementTarget}))}
           onAskAside={api?.askAside && active?()=>askAside(active.id,text,{fromComposer:true}):undefined}
           acceptance={draft.acceptance} onAcceptance={acceptance=>updateDraft(old=>({...old,acceptance}))}
@@ -1718,7 +1748,7 @@ function App() {
           parallelDraft={draft.parallel} onParallelDraft={parallel=>updateDraft(old=>({...old,parallel}))} onParallelStart={startParallel}/>
         </>}
       </div>:page==='search'?<HistorySearch api={api} threads={snapshot.threads} filters={searchFilters} onFilters={updateSearchFilters} onOpen={openSearchHit} lastOpened={lastSearchHit}
-        visible={!settingsOpen} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} goalRevision={snapshot.threads} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
+        visible={!settingsOpen && page==='search'} focusRequest={searchRequest} revision={historyView.searchRevision}/>:page==='automations'?<Automations key={automationVisit} goalRevision={snapshot.threads} automations={snapshot.automations} roles={snapshot.roles} project={project} workflowTemplates={snapshot.workflows || []} plugins={snapshot.plugins || []} onOpenPack={id=>openSource('packs',id)} initialCommand={initialCommand} onConsumeCommand={consumeCommand} initialWorkflow={initialWorkflow} onOpenThread={openExecution} onOpenWorkflow={id=>openSource('workflows',id)} focusRuleId={pageTarget} api={api} startupPreference={snapshot.startupPreference} onStartupChange={enabled=>api.setStartupPreference(enabled)}
         nightPower={(labs.longGoals || snapshot.nightPower?.active)?snapshot.nightPower:null} onOpenOverviewTask={openOverviewExecution} onOpenOriginalReview={openOriginalReview} initialOverview={overviewNavigation?.view} showOverview={showAutomationOverview}
         tools={snapshot.tools} checks={snapshot.connectionChecks} catalogs={connectionCatalogs}/>
         :page==='workflows'?<Workflows trial={showLongGoals} workflows={snapshot.workflows || []} project={project} automations={snapshot.automations} focusId={pageTarget} onOpenThread={openExecution} onOpenPack={id=>openSource('packs',id)} onAutomate={automateWorkflow} api={api}/>
@@ -1747,11 +1777,13 @@ function App() {
             if(id==='codex') setReading(null);
             return toolsAction('login',id);
           }}/>}
+      </Suspense>
       </ErrorBoundary>
       </div>
     </main>
     {showPanel && <><button type="button" className="inspector-shade" aria-label="收起详情面板" onClick={()=>setRailOpen(false)}/>
       <ErrorBoundary title="详情面板出现异常" resetKey={thread?.id || project}>
+      <Suspense fallback={null}>
       <ProjectPanel key={thread?.id || project} project={project} thread={thread} runId={inspected.run} stepId={inspected.step} inspectRequest={inspected} roles={enabledRoles} visualFocus={visualFocus} onVisualSubmit={submitVisual} onVisualAccept={id=>decideVisual('visualAccept',id)} onVisualDiscard={id=>decideVisual('visualDiscard',id)} onRetry={retry} onClose={()=>setRailOpen(false)}
         initialChoice={panelChoice && panelChoice.project===project && panelChoice.thread===thread?.id ? panelChoice : null}
         onTabSelect={(tab,proposalId)=>setPanelChoice({project,thread:thread?.id,tab,proposalId})}
@@ -1760,7 +1792,8 @@ function App() {
           tools={snapshot.tools} busy={Boolean(active || contextBusy)} onSelect={selectEnvironment} refresh={refresh}/>}>
         <Inspector project={project} thread={thread} runId={inspected.run} stepId={inspected.step} originalReview={inspected.originalReview} openSupplementReview={Boolean(inspected.openSupplementReview)}
           onInspect={txHandlers.onInspect} onOpenProject={txHandlers.onOpenProject} onArtifact={txHandlers.onArtifact} onRetry={txHandlers.onRetry} repairDraftFor={txHandlers.repairDraftFor} conflictFallbackFor={txHandlers.conflictFallbackFor} onDraftRepair={txHandlers.onDraftRepair} onCopyRepair={txHandlers.onCopyRepair} onVerification={txHandlers.onVerification} pending={pending.size>0 || contextBusy} onClose={()=>setRailOpen(false)}/>
-      </ProjectPanel></ErrorBoundary></>}
+      </ProjectPanel></Suspense></ErrorBoundary></>}
+    <Suspense fallback={null}>
     {retryRequest && <RetryModelDialog request={retryRequest} tools={snapshot.tools} checks={snapshot.connectionChecks}
       catalogs={catalogs} onSubmit={submitRetryModel} onClose={()=>setRetryRequest(null)}/>}
     {discussionRun && discussion.trial && <ParallelStart value={discussion.trial} discussion={discussionRun}
@@ -1829,6 +1862,7 @@ function App() {
       onSource={({threadId,runId})=>{closeExperience();openExecution(threadId,runId);}}/>}
     {trialActive && <RunExperience api={api} {...trialView} onClose={()=>setTrialView(null)} onFeedback={sendTrialFeedback}/>}
     {workflowPreview && <WorkflowCapture preview={workflowPreview} onPreview={api.previewWorkflow} onClose={()=>setWorkflowPreview(null)} onSave={saveWorkflow}/>}
+    </Suspense>
   </div></ProviderDirectoryContext.Provider></HistoryHitContext.Provider>;
 }
 

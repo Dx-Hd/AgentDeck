@@ -1,9 +1,7 @@
 'use strict';
 
-const {extractRoleMentions}=require('./mention-text.cjs');
 const {compactReferenceEvidenceBlocks}=require('./evidence-block.cjs');
-
-const mentions=(text,roles)=>extractRoleMentions(compactReferenceEvidenceBlocks(text),roles,{strict:true});
+const {mentions,reviewRoleNames,isReviewRole}=require('./role-mentions.cjs');
 
 const continuationLead='(?:^|[。！？；;\\n]|[，,](?=\\s*请))\\s*(?:请\\s*)?(?:(?:(?:请|让|由)\\s*)?(?:[@＠][\\p{L}\\p{N}_-]+[\\s、，,]+|(?:开发|设计|前端|后端|全栈|架构|工程|测试|项目)(?:工程师|设计师|人员|经理)[\\s、，,]*))*(?:请\\s*)?(?:(?:(?:先|直接|实际)\\s*){0,2}(?:继续|接着|接续)\\s*(?:(?:先|直接|实际)\\s*){0,2}(?:在(?:当前)?[^。！？；;，,\\r\\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\\s*(?:(?:先|直接|实际)\\s*){0,2})?|(?:在(?:当前)?[^。！？；;，,\\r\\n]{0,40}?(?:项目|目录|工作区|工作树|仓库)\\s*)(?:(?:先|直接|实际)\\s*){0,2}(?:继续|接着|接续)\\s*(?:(?:先|直接|实际)\\s*){0,2})';
 const continuationCodeTarget='(?:代码|源码|文件|脚本|配置|样式|接口|函数|方法|模块|组件|逻辑|实现|功能|特性|入口|路径|路由|页面|界面|弹窗|按钮|菜单|表单|列表|文案|标题|副标题|提示(?:语|文案|文字|内容|信息)?|标签|占位符|文档|注释|测试|单测|用例|日志|构建|依赖|补丁|问题|错误|报错|故障|异常|缺陷|漏洞|(?<![a-z])bug|[a-z0-9_.-]+\\.(?:cjs|mjs|js|ts|tsx|jsx|json|md|html|css|scss|less|py|yml|yaml|txt))';
@@ -286,6 +284,7 @@ const directedEditProhibition=/(?:禁止|不允许|不准|不可|不能|不应�
 const currentImplementationCheck=/((?:^|[。！？；;，,：:\r\n「『“"（(]|但|因为|由于)\s*(?:当前|现有)实现\s*)(?:只|仅)(?=\s*检查)/gu;
 const inheritedRoleRestriction=/(?:^|[。！？；;，,\r\n])\s*(?:而|并且?|同时|另外|此外|且)?\s*[@＠]?[\p{L}\p{N}_-]{1,40}\s*(?:(?:也|亦|同样|均|都|一律)\s*(?:一样|如此|相同|受限|只读|保持只读|保持一致|一致|照此|按此|遵循|遵守|适用|继承|沿用|不应|不应该|不可|不能|不得|不许|不准|无权)|(?:同理|同上|亦然|照此|按此(?:执行|办理|处理|约束|限制)?|保持一致|(?:与|跟|和)(?:审查员|审查角色|其|此|上述)(?:一样|一致|相同)|(?:遵循|遵守|适用|继承|沿用|受)(?:同样|相同|同等|一致|上述|该|此)?(?:限制|约束|权限|规则|要求)))/u;
 const otherRoleRestriction=new RegExp(`(?:^|[。！？；;，,\\r\\n])\\s*(?:而|并且?|同时|另外|此外)?\\s*[@＠]?[\\p{L}\\p{N}_-]{1,30}\\s*(?:(?:也|亦|同样|均|都|一律)\\s*)?(?:(?:只|仅)(?:能|可|许|准|要|需|需要|允许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?(?:查看|检查|核对|阅读|读取|查阅|检视|浏览|复核|审查|排查|调查|诊断|审阅|梳理|定位|核查|验证|看(?!到|见)|读|分析|${advisoryAction}|${runTestOnlyAction})|(?:${generalRestrictiveAdverbial})(?:(?:保持|使用|沿用|保留|维持|处于|按|为|是)\\s*)?(?:只读|(?:只|仅)(?:能|可|许|准|要|需|需要|允许|可以|限于|限|做|进行)?\\s*(?:查看|检查|核对|阅读|读取|查阅|检视|浏览|复核|审查|排查|调查|诊断|审阅|梳理|定位|核查|验证|看(?!到|见)|读|分析|${advisoryAction}|${runTestOnlyAction}))|(?:不要|别|勿|严禁|禁止|不得|不能|不可|不允许|不许|不准|不应|不应该|无权|避免)\\s*(?:直接|自行|任何|额外)?\\s*(?:写|改|动|修改|编辑|变更|落盘)|(?:没有|无|不具备|不拥有)\\s*(?:写|写入|修改|编辑)(?:权限|能力))`,'iu');
+const reviewOnlyPattern=new RegExp(`(?:只读|保持查看权限|(?<!不|不要|并非|不是)(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?(?:检查|核对|查看|阅读|读取|查阅|复核|审查|检视|浏览|排查|调查|诊断|审阅|梳理|定位|核查|看(?!到|见)|读|分析|${advisoryAction})|(?<!不|不要|并非|不是)(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*${reviewerEvidenceAdverbial}\\s*验证|(?:^|[。！？；;，,\\r\\n])\\s*(?:而|并且?|同时|另外|此外|请|让|由)?\\s*${explicitRoleOrAllSubject}\\s*(?:(?:也|亦|同样|均|都|一律)\\s*)?(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?${runTestOnlyAction}|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何|项目)*文件|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看|再决定)|\\bread.only\\b|\\bdo not (?:edit|write|modify) (?:any )?files\\b)`,'iu');
 
 function scopeReviewerConstraints(text,concreteEdit=false) {
   if(!concreteEdit && !explicitlyRequestsEdit(text) && !explicitlyRequestsBoardEdit(text)) return {text,restrictedRoleIds:[]};
@@ -574,7 +573,7 @@ function evaluateReviewOnly(text,{allowContentPreservation=true}={}) {
     if(allowContentPreservation) scoped=scopeLiteralTargets(scoped);
   }
 
-  const isReviewOnly=new RegExp(`(?:只读|保持查看权限|(?<!不|不要|并非|不是)(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?(?:检查|核对|查看|阅读|读取|查阅|复核|审查|检视|浏览|排查|调查|诊断|审阅|梳理|定位|核查|看(?!到|见)|读|分析|${advisoryAction})|(?<!不|不要|并非|不是)(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*${reviewerEvidenceAdverbial}\\s*验证|(?:^|[。！？；;，,\\r\\n])\\s*(?:而|并且?|同时|另外|此外|请|让|由)?\\s*${explicitRoleOrAllSubject}\\s*(?:(?:也|亦|同样|均|都|一律)\\s*)?(?:只|仅)(?:允许|需要|需|能|可|许|要|准|准许|可以|限于|限|做|进行)?\\s*(?:${generalRestrictiveAdverbial})?${runTestOnlyAction}|只(?:要|出|给|做)(?:一个|一版|个)?(?:方案|计划|分析)|不(?:改|修改|编辑)(?:任何|项目)*文件|方案.{0,12}(?:我来看看|给我看看|等我确认|等我看|再决定)|\\bread.only\\b|\\bdo not (?:edit|write|modify) (?:any )?files\\b)`,'iu').test(scoped)
+  const isReviewOnly=reviewOnlyPattern.test(scoped)
     || (/先(?:出|给|给出|写|做|提交|提供|提|提出|说明|解释).{0,6}(?:方案|计划|建议|意见|原因|思路|看法|方向)/u.test(scoped) && !/(?:然后|接着|随后|再).{0,12}(?:实施|实现|开发|修改|改动|修复|改|写入|执行|做完)/u.test(scoped));
   if(isReviewOnly && allowContentPreservation) {
     const uiCopyPolicy=isolatedUiCopyEdit(originalText);
@@ -644,16 +643,20 @@ function noDelegation(text) {
   return !isolatedUiCopyDelegationAllowed(visible);
 }
 
-const reviewRoleNames=new Set(['审查员','审查角色','审查同事','验收员','验收角色','验收同事','质检员','质检角色','质检同事','reviewer']);
-
-function isReviewRole(role) {
-  if(!role || typeof role!=='object') return false;
-  if(role.id==='reviewer') return true;
-  return reviewRoleNames.has(String(role.name || '').trim().toLowerCase());
-}
+const policyCache=new Map();
+const POLICY_CACHE_MAX=64;
 
 function runPermissionPolicy(text,{allowContentPreservation=true}={}) {
-  return evaluateReviewOnly(text,{allowContentPreservation});
+  const key=(allowContentPreservation?'1:':'0:')+String(text ?? '');
+  const hit=policyCache.get(key);
+  if(hit) return {reviewOnly:hit.reviewOnly,restrictedRoleIds:[...hit.restrictedRoleIds]};
+  const result=evaluateReviewOnly(text,{allowContentPreservation});
+  if(policyCache.size>=POLICY_CACHE_MAX) {
+    const oldest=policyCache.keys().next().value;
+    if(oldest!==undefined) policyCache.delete(oldest);
+  }
+  policyCache.set(key,{reviewOnly:result.reviewOnly,restrictedRoleIds:[...result.restrictedRoleIds]});
+  return result;
 }
 
 module.exports={mentions,reviewOnly,runPermissionPolicy,isReviewRole,noDelegation,reviewRoleNames};

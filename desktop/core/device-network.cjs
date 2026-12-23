@@ -95,15 +95,14 @@ async function deviceNetwork(network,{windowsOnly=false,iosOnly=false}={}) {
 }
 
 async function networkClient() {
-  for (const candidate of [
-    path.join(__dirname,'device-network-client.js'),
-    path.join(__dirname,'..','device-network-client.js'),
-  ]) {
-    try {return await filesystem.readFile(candidate,'utf8');}
-    catch(error) {if(error.code!=='ENOENT') throw error;}
-  }
-  const {buildDeviceClient}=await import('../scripts/build-device-network.mjs');
-  return buildDeviceClient();
+  const clientFile=await filesystem.readFile(path.join(__dirname,'device-network-client.js'),'utf8').catch(async error=>{
+    if(error.code!=='ENOENT') throw error;
+    return filesystem.readFile(path.join(__dirname,'..','device-network-client.js'),'utf8');
+  }).catch(error=>{
+    if(error.code==='ENOENT') throw new Error('缺少设备网络客户端脚本，请先运行 npm run build:main。');
+    throw error;
+  });
+  return clientFile;
 }
 
 module.exports={listDevicePeers,deviceNetwork,networkClient};

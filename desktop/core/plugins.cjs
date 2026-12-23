@@ -116,8 +116,14 @@ function builtinsFrom(dir) {
   return new Map(manifests.map(item=>[item.id,item]));
 }
 
+function defaultBuiltinDir() {
+  const direct=path.join(__dirname,'extensions');
+  if(fs.existsSync(direct)) return direct;
+  return path.join(__dirname,'..','extensions');
+}
+
 class Plugins {
-  constructor({store,builtinDir=path.join(__dirname,'..','extensions'),onChange=()=>{}}) {
+  constructor({store,builtinDir=defaultBuiltinDir(),onChange=()=>{}}) {
     this.store=store;
     this.onChange=onChange;
     this.builtins=builtinsFrom(builtinDir);

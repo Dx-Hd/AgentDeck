@@ -157,9 +157,14 @@ function diagnosticSummary(raw) {
   }
   return [...new Set(result)].slice(-4);
 }
+function resolveTerminalScript() {
+  const direct=path.join(__dirname,'agy-login-terminal.cjs');
+  if(fs.existsSync(direct)) return direct;
+  return path.join(__dirname,'core','agy-login-terminal.cjs');
+}
 function beginLogin(binary,p) {
   const terminal=process.platform==='win32';
-  const child=terminal?spawn(process.execPath,[path.join(__dirname,'agy-login-terminal.cjs'),binary,p.gemini],{
+  const child=terminal?spawn(process.execPath,[resolveTerminalScript(),binary,p.gemini],{
     cwd:p.home,env:{...p.env,ELECTRON_RUN_AS_NODE:'1'},windowsHide:true,stdio:'pipe'
   }):spawn(binary,[...p.args,'login','--no-browser'],{cwd:p.home,env:p.env,windowsHide:true,stdio:'pipe'});
   const stop=()=>{if(terminal)child.stdin.end();else child.kill();};

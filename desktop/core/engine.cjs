@@ -114,6 +114,7 @@ class Engine {
     this.store=store; this.adapters=adapters; this.onChange=onChange;
     this.tools=[]; this.toolRefresh=0; this.pending=[]; this.active=new Map(); this.busyProjects=new Set();
     this.timers=new Map(); this.closing=false; this.stopped=false;
+    this.onStreamDelta=null; this.streamDeltaQueue=new Map();
     this.goalQueueTimer=null;
     this.storageErrors=new Map();
     this.dispatchProfiles=new WeakMap();
@@ -266,6 +267,7 @@ class Engine {
   async setBinary(provider,value) {
     if (!builtinProvider(provider)) throw new Error('请重新导入适配器以更改其程序路径。');
     await this.connections.invalidate(provider);
+    await this.adapters.invalidatePools?.(provider);
     if(provider==='codex') this.cancelCodexRateLimits();
     this.store.set('tools',{...this.overrides,[provider]:value});
     return this.refreshTools();
@@ -331,6 +333,46 @@ class Engine {
   clearStream(id) {
     const batch=this.timers.get(id);
     if(batch) {clearTimeout(batch.timer);this.timers.delete(id);}
+    const prefix=id+':';
+    for(const [key,entry] of this.streamDeltaQueue) {
+      if(key.startsWith(prefix)) {clearTimeout(entry.timer);this.streamDeltaQueue.delete(key);}
+    }
+  }
+  clearStepStreamDelta(threadId,runId,stepId) {
+    const key=threadId+':'+runId+':'+stepId;
+    const entry=this.streamDeltaQueue.get(key);
+    if(entry) {clearTimeout(entry.timer);this.streamDeltaQueue.delete(key);}
+  }
+  emitStreamDelta(thread,run,step) {
+    if(typeof this.onStreamDelta!=='function' || this.stopped || this.closing || !thread?.id || !run?.id || !step?.id) return;
+    const key=thread.id+':'+run.id+':'+step.id;
+    const payload={
+      threadId:thread.id,
+      runId:run.id,
+      stepId:step.id,
+      attempt:step.attempt || 1,
+      output:step.output || '',
+      detail:step.detail || '',
+      model:step.model,
+      effort:step.effort,
+      confirmedModel:step.confirmedModel,
+      confirmedEffort:step.confirmedEffort,
+      contextUsage:step.contextUsage,
+    };
+    let entry=this.streamDeltaQueue.get(key);
+    if(!entry) {
+      entry={payload,timer:null};
+      entry.timer=setTimeout(()=>{
+        if(this.streamDeltaQueue.get(key)!==entry) return;
+        this.streamDeltaQueue.delete(key);
+        if(this.stopped || this.closing || typeof this.onStreamDelta!=='function') return;
+        try {this.onStreamDelta(entry.payload);} catch { /* Renderer may be closing. */ }
+      },16);
+      entry.timer.unref?.();
+      this.streamDeltaQueue.set(key,entry);
+    } else {
+      entry.payload=payload;
+    }
   }
   storageFailure(thread,error) {
     const reason=error?.code==='STALE_THREAD'?error.message:'对话保存失败，已停止派发。请检查磁盘空间和数据库占用，重开工作台后核对文件与回执。';
@@ -389,15 +431,17 @@ class Engine {
   }
   stream(thread,run,step) {
     if(this.stopped || this.closing || this.storageErrors.has(thread.id)) return;
+    this.emitStreamDelta(thread,run,step);
     let batch=this.timers.get(thread.id);
     if(!batch) {
       batch={steps:new Map(),full:false};
+      const delayMs=typeof this.onStreamDelta==='function'?1000:220;
       batch.timer=setTimeout(()=>{
         if(this.timers.get(thread.id)!==batch) return;
         thread.updatedAt=now();
         try {this.persistThread(thread,batch.full?undefined:Array.from(batch.steps.values()));}
         catch(error) {if(!this.storageErrors.has(thread.id)) this.storageFailure(thread,error);}
-      },220);
+      },delayMs);
       this.timers.set(thread.id,batch);
     }
     if(!run?.id || !step?.id) batch.full=true;
@@ -448,7 +492,7 @@ class Engine {
       return [...new Set(valid.map(item=>item.trim()))].slice(0,20);
     } finally {this.criteriaSuggestions.delete(root);this.deliveryJobs.delete(job);}
   }
-  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview,localSummary,skillIds}={},source=null,chat=null) {
+  async send({threadId='',text,modelOverrides,acceptance,developThenReview,quickDevelopReview,localSummary,skillIds,explicitAccess}={},source=null,chat=null) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的任务。');
     text=text.trim();
     const cleanSkillIds=Array.isArray(skillIds)?[...new Set(skillIds.filter(id=>typeof id==='string').map(id=>id.trim()).filter(id=>id && id.length<=64))].slice(0,3):[];
@@ -474,8 +518,9 @@ class Engine {
       });
       if(!check.ok) throw new Error(check.error);
     }
+    const cleanAccess=explicitAccess==='read' || explicitAccess==='write'?explicitAccess:'auto';
     const ordered=!isQuick && developThenReview===true && named.includes('developer') && named.some(id=>P.isReviewRole(roles.find(role=>role.id===id)));
-    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context,cleanSkillIds,localSummary===true);
+    return this.startRun(thread,text,roles,named,null,source,acceptance,null,null,ordered,isQuick,modelOverrides,chat?.context,cleanSkillIds,localSummary===true,cleanAccess);
   }
   async askAside({threadId,runId,text,afterStop=false}={}) {
     if(typeof text!=='string' || !text.trim() || text.length>24000) throw new Error('请输入 1 至 24000 字的独立提问。');
@@ -597,16 +642,18 @@ class Engine {
     thread.title=workflow.name.slice(0,100);
     return this.startRun(thread,workflow.text,roles,roles.map(role=>role.id),null,recorded,workflow.acceptance,{...workflow,goal:config});
   }
-  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext,skillIds=[],localSummary=false) {
+  startRun(thread,text,roles,named,edit=null,source=null,criteria=source?.acceptance,workflow=null,parallel=null,developThenReview=false,quickDevelopReview=false,modelOverrides,chatContext,skillIds=[],localSummary=false,explicitAccess='auto') {
     this.store.assertProjectAvailable(thread.project);
     goals.assertCanAppend(thread);
     if(this.contextJobs.has(thread.id)) throw new Error('该对话正在处理上下文，请稍后派活。');
     if(this.closing || thread.runs.some(r=>live(r.state))) throw new Error('当前对话暂时无法接受新任务。');
     const requested=named.filter(id=>id!=='manager');
     const rework=source?.kind==='diff-review',ciRepair=source?.kind==='ci-repair',aside=['aside','inbox','device'].includes(source?.kind);
+    const cleanAccess=explicitAccess==='read' || explicitAccess==='write'?explicitAccess:'auto';
     const permission=resolveDispatchPermissions(source?.kind==='relay'?source.instruction:text,roles,{
       source,
       ordinary:!edit && !workflow && !parallel,continuesNamedDraft:Boolean(thread.runs.at(-1)?.namedDraft),
+      explicitAccess:cleanAccess,
     });
     const {namedRequest}=permission;
     const effectiveRoles=permission.restrictedRoleIds.length
@@ -614,6 +661,7 @@ class Engine {
       : roles;
     const run={id:randomUUID(),prompt:text,roles:effectiveRoles,mentions:requested,reviewOnly:permission.reviewOnly,noDelegation:aside || ciRepair || rework || source?.kind==='relay' || P.noDelegation(text),handoffVersion:aside || source?.kind==='relay'?0:1,
       ...(permission.restrictedRoleIds.length?{restrictedRoleIds:permission.restrictedRoleIds}:{}),
+      ...(permission.explicitAccess==='read' || permission.explicitAccess==='write'?{explicitAccess:permission.explicitAccess}:{}),
       createdAt:now(),state:'queued',error:'',steps:[]};
     if(chatContext)run.chatContext=chatContext;
     if(Array.isArray(skillIds) && skillIds.length) run.skillIds=skillIds.slice(0,3);
@@ -2650,6 +2698,7 @@ class Engine {
         if(routing.planFor(run,step)) step.explicitRetryModel=routing.profile(control.transfer);
         (step.toolTransfers ||= []).push({at:now(),from,to:control.transfer,attempt:step.attempt,verification:verificationRef(transferCheck(run))});
       }
+      this.clearStepStreamDelta(thread.id,run.id,step.id);
       this.save(thread,{checkpoint:run});
     }
     return deniedReview;
@@ -2697,6 +2746,7 @@ class Engine {
     const until=performance.now()+6500;
     while(this.active.size && performance.now()<until) await new Promise(r=>setTimeout(r,70));
     await Promise.allSettled(this.deliveryRecordJobs.values());
+    await this.adapters.closePools?.();
     for (const thread of this.store.threads.loaded?.() || this.store.threads.values()) {
       if(this.storageErrors.has(thread.id)) continue;
       for (const run of thread.runs) {

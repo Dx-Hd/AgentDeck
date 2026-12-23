@@ -125,7 +125,7 @@ async function putBlob(dir,data) {
   const temp=path.join(dir,'blob-'+randomUUID()+'.tmp');
   const h=await fs.open(temp,'wx',0o600);
   try {
-    try { await h.writeFile(data.bytes); await h.sync(); } finally { await h.close(); }
+    try { await h.writeFile(data.bytes); } finally { await h.close(); }
     await renameWithRetry(temp,blob);
   } finally { await fs.rm(temp,{force:true}); }
 }
@@ -211,13 +211,100 @@ function containsCredentials(file,bytes,development=false) {
     Boolean(source && (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(source) || /(?:^|\n)\s*(?:export\s+)?(?:api_key|private_key|refresh_token|client_secret|access_token)\s*[:=]\s*["'][^$"'\s]{8,}/i.test(source)));
 }
 
+async function verifySegment(full, rel) {
+  const stat = await statAt(full);
+  if (!stat) return null;
+  if (stat.isSymbolicLink() || !samePath(full, await fs.realpath(full))) throw new Error(`路径包含链接或目录重定向：${rel}`);
+  return stat;
+}
+
+async function readRegularAt(full, rel, stat) {
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error(`不是可采纳的普通文件：${rel}`);
+  if (stat.size > BigInt(maxFile)) throw new Error(`文件超过草稿的单文件 64 MiB 限制：${rel}`);
+  const handle = await fs.open(full, 'r');
+  try {
+    const first = await handle.stat({ bigint:true });
+    if (!first.isFile() || identity(first) !== identity(stat) || first.size !== stat.size) throw new Error(`文件在读取时已变化：${rel}`);
+    const bytes = Buffer.alloc(Number(first.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length-offset, offset);
+      if (!bytesRead) throw new Error(`文件在读取时已变化：${rel}`);
+      offset += bytesRead;
+    }
+    const last = await handle.stat({ bigint:true }), named = await verifySegment(full, rel);
+    if (!named || identity(named) !== identity(first) || first.size !== last.size || first.mtimeNs !== last.mtimeNs || first.ctimeNs !== last.ctimeNs) throw new Error(`文件在读取时已变化：${rel}`);
+    return { hash:sha(bytes), bytes, mode:Number(first.mode & 0o777n), identity:identity(first),
+      version:[String(first.mtimeNs),String(first.ctimeNs)], links:first.nlink };
+  } finally { await handle.close(); }
+}
+
+async function runBounded(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 async function inventory(root, copyTo, blobs,development=false,protectedFiles,strict,transaction) {
-  const entries = new Map(), folded = new Set();
+  const entries = new Map(), folded = new Set(), createdDirs = new Set();
   let count = 0, size = 0;
+  async function ensureCopyDir(rel) {
+    if (!copyTo) return;
+    const dir = path.dirname(rel);
+    if (!dir || dir === '.' || createdDirs.has(dir)) return;
+    await fs.mkdir(path.join(copyTo, dir), { recursive: true });
+    createdDirs.add(dir);
+  }
+  async function flushPending(pending) {
+    if (!pending.length) return;
+    const fetched = await runBounded(pending, 16, async item => {
+      const linkInfo = await verifySegment(item.full, item.rel);
+      const expectedLink = transaction?.installed.get(item.rel);
+      if (linkInfo?.nlink > 1n && !expectedLink) {
+        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(item.rel))) throw new Error(`草稿包含硬链接，请换成独立文件：${item.rel}`);
+        return { skip: true };
+      }
+      const data = await readRegularAt(item.full, item.rel, linkInfo);
+      if (!data) throw new Error(`文件在复制时已变化：${item.rel}`);
+      if (strict && (expectedLink
+        ? data.links !== 2n || data.identity !== expectedLink
+        : data.links !== 1n || item.npmSettings && !/^loglevel=(?:silent|error|warn|notice|http|info|verbose|silly)\r?\n?$/u.test(data.bytes.toString('utf8')))) {
+        throw new Error(`具名草稿包含无法安全复制的文件：${item.rel}`);
+      }
+      if (containsCredentials(item.rel, data.bytes, development)) {
+        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(item.rel))) throw new Error(`草稿文件含有凭据字段，已停止采纳：${item.rel}`);
+        return { skip: true };
+      }
+      return { skip: false, item, data };
+    });
+    for (const row of fetched) {
+      if (row.skip) continue;
+      const { item, data } = row;
+      size += data.bytes.length;
+      if (entries.size >= maxFiles || size > maxTotal) throw new Error('静态项目超过 8000 个受管文件或 256 MiB，请选择较小的网页项目。');
+      entries.set(item.rel, data.hash);
+      if (strict) strict.set(item.rel, { hash: data.hash, identity: data.identity, version: data.version, mode: data.mode });
+    }
+    const toPersist = fetched.filter(row => !row.skip);
+    if (blobs) await runBounded(toPersist, 16, row => putText(blobs, row.item.rel, row.data, development));
+    if (copyTo) {
+      for (const row of toPersist) await ensureCopyDir(row.item.rel);
+      await runBounded(toPersist, 16, row => fs.writeFile(path.join(copyTo, row.item.rel), row.data.bytes, { flag: 'wx', mode: row.data.mode | 0o600 }));
+    }
+    pending.length = 0;
+  }
   async function walk(relative, depth) {
     if (depth > 40) throw new Error('项目目录超过 40 层，请选择较小的静态网页项目。');
     const directory = path.join(root, relative);
-    if (relative && !(await inspect(root, relative))?.isDirectory()) throw new Error(`目录发生变化：${relative}`);
+    const pending = [];
     for await (const item of await fs.opendir(directory)) {
       const name = item.name;
       if (++count > maxEntries) throw new Error('项目超过 30000 个目录项，请选择更具体的网页项目。');
@@ -239,39 +326,19 @@ async function inventory(root, copyTo, blobs,development=false,protectedFiles,st
       const key = rel.normalize('NFC').toLowerCase();
       if (folded.has(key)) throw new Error(`项目文件名存在大小写或 Unicode 冲突：${rel}`);
       folded.add(key);
+      const full = path.join(directory, name);
       if (item.isDirectory()) {
-        if(strict) strict.set(rel,{identity:identity(await inspect(root,rel))});
-        if(copyTo && strict) await fs.mkdir(path.join(copyTo,rel));
+        await flushPending(pending);
+        const dirStat = await verifySegment(full, rel);
+        if (!dirStat?.isDirectory()) throw new Error(`目录发生变化：${rel}`);
+        if(strict) strict.set(rel,{identity:identity(dirStat)});
+        if(copyTo && strict) { await fs.mkdir(path.join(copyTo,rel)); createdDirs.add(rel); }
         await walk(rel,depth+1);continue;
       }
-      const linkInfo=await inspect(root,rel);
-      const expectedLink=transaction?.installed.get(rel);
-      if (linkInfo?.nlink>1n && !expectedLink) {
-        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿包含硬链接，请换成独立文件：${rel}`);
-        continue;
-      }
-      const data = await readRegular(root,rel);
-      if (!data) throw new Error(`文件在复制时已变化：${rel}`);
-      if(strict && (expectedLink
-        ?data.links!==2n || data.identity!==expectedLink
-        :data.links!==1n || npmSettings && !/^loglevel=(?:silent|error|warn|notice|http|info|verbose|silly)\r?\n?$/u.test(data.bytes.toString('utf8')))) {
-        throw new Error(`具名草稿包含无法安全复制的文件：${rel}`);
-      }
-      if (containsCredentials(rel,data.bytes,development)) {
-        if (strict || !copyTo && (!protectedFiles || protectedFiles.has(rel))) throw new Error(`草稿文件含有凭据字段，已停止采纳：${rel}`);
-        continue;
-      }
-      size += data.bytes.length;
-      if (entries.size >= maxFiles || size > maxTotal) throw new Error('静态项目超过 8000 个受管文件或 256 MiB，请选择较小的网页项目。');
-      entries.set(rel,data.hash);
-      if(strict) strict.set(rel,{hash:data.hash,identity:data.identity,version:data.version,mode:data.mode});
-      if (blobs) await putText(blobs,rel,data,development);
-      if (copyTo) {
-        const target = path.join(copyTo,rel);
-        await fs.mkdir(path.dirname(target),{recursive:true});
-        await fs.writeFile(target,data.bytes,{flag:'wx',mode:data.mode | 0o600});
-      }
+      pending.push({ rel, full, npmSettings });
+      if (pending.length >= 16) await flushPending(pending);
     }
+    await flushPending(pending);
   }
   await walk('',0);
   return entries;

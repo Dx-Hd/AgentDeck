@@ -1,7 +1,7 @@
 {
   "name": "agentdeck",
   "productName": "AgentDeck",
-  "version": "2.6.0-beta.3",
+  "version": "2.6.0-beta.4",
   "private": true,
   "description": "Windows 多 AI 职位协作工作台",
   "main": "desktop/main.cjs",
@@ -9,7 +9,8 @@
     "node": ">=24.5.0"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=4 desktop/tests/*.test.cjs desktop/sample/search.test.cjs",
+    "test": "node desktop/scripts/run-tests.mjs",
+    "test:affected": "node desktop/scripts/run-tests.mjs --affected",
     "test:windows-ui": "node desktop/scripts/test-windows-ui.mjs",
     "test:review": "node desktop/scripts/test-review.mjs",
     "build": "npm run build:main && npm run build:ui",
@@ -28,7 +29,6 @@
     "esbuild": "0.28.2",
     "jsqr": "1.4.0",
     "node-pty": "1.1.0",
-    "playwright-core": "1.66.1",
     "rcedit": "5.0.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",

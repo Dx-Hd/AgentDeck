@@ -2,6 +2,7 @@ import React, {useContext,useEffect,useId,useLayoutEffect, useMemo, useRef, useS
 import {EmptyNote, Icon, RichText, SnowflakeSpinner, StateLabel, canRetry, isActive, projectName, useProviderName, stateName, timeText} from './components.jsx';
 import ModelIcon from './studio/ModelIcon.jsx';
 import {runTimingView} from './run-status-view.mjs';
+import {useStreamDelta} from './stream-store.mjs';
 import {Badge,Button} from './affectui/index.jsx';
 import {effortName} from './ModelChoices.jsx';
 import {stepModelDisplay} from './step-model-display.mjs';
@@ -44,13 +45,16 @@ export function StarterActions({onSample,onProject,onPreview,onFree,sampleActive
   </div>;
 }
 
-function VisibleReply({step,hit}) {
+function VisibleReply({threadId,runId,step,hit}) {
   const [expanded,setExpanded]=useState(false);
-  const output=String(step.output || '');
+  const delta=useStreamDelta(step.state==='running'?threadId:'',runId,step.id);
+  const activeDelta=delta && step.state==='running' && (delta.attempt || 1)===(step.attempt || 1)?delta:null;
+  const output=String(activeDelta && activeDelta.output!==undefined?activeDelta.output:(step.output || ''));
+  const detail=activeDelta && activeDelta.detail?activeDelta.detail:step.detail;
   const long=output.length>2200;
   if(hit) return <div className="rich-text history-raw-output"><Origin hit={hit} record={step} anchor="step"/></div>;
-  if (!output && step.state==='running') return <span className="step-brief is-running" data-testid={'step-thinking-'+step.id}><SnowflakeSpinner size={14}/><span>{step.detail || '正在处理…'}</span></span>;
-  if (!output) return <span className="step-brief">{step.detail || (step.state==='queued'?'等待调度':'')}</span>;
+  if (!output && step.state==='running') return <span className="step-brief is-running" data-testid={'step-thinking-'+step.id}><SnowflakeSpinner size={14}/><span>{detail || '正在处理…'}</span></span>;
+  if (!output) return <span className="step-brief">{detail || (step.state==='queued'?'等待调度':'')}</span>;
   return <><RichText text={long && !expanded?output.slice(0,1900)+'…':output}/>
     {long && <button className="link-btn" type="button" onClick={()=>setExpanded(!expanded)}>{expanded?'收起长回复':'展开完整回复'}<Icon name={expanded?'down':'chevron'} size={13}/></button>}
   </>;
@@ -660,7 +664,7 @@ const RunBlock=React.memo(function RunBlock({onRunExperience,run,threadId,projec
             <Delivery step={step} run={run} onInspect={onInspect}
               showVerdict={!(step===(result || finalReply) && step.verdict==='pass' && outcome?.items.some(item=>item.kind==='review' && item.state==='passed'))}/>
             {step.receiptRecovery?.attempt===(step.attempt || 1) && <div className="run-outcome-line" role="status">已恢复完成回执 · 未重复执行本步骤 · 验收结果请看后续步骤</div>}
-            <VisibleReply step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
+            <VisibleReply threadId={threadId} runId={run.id} step={step} hit={selected?.scope==='step' && selected.stepId===step.id && selected.field==='reply' && selected.valuePath?.at(-1)==='output'?selected:null}/>
             <UnverifiedFileChanges records={step.unverifiedFileChanges}/>
             {run.parallel && <BranchChatReceipt step={step} runId={run.id} onOpen={onParallel}/>}
             {step.error && <div className="inline-error">{step.error}</div>}

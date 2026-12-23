@@ -63,10 +63,15 @@ async function usableNpmCodexAsync(candidate) {
   return valid;
 }
 
+let cachedPackages;
+const packagesTtlMs = 5_000;
 async function registeredCodexPackagesAsync() {
+  if (cachedPackages && cachedPackages.env === process.env.PATH && performance.now() < cachedPackages.expires) return cachedPackages.rows;
   try {
     const { stdout } = await exec(...codexPackageCommand());
-    return parseCodexPackages(stdout);
+    const rows = parseCodexPackages(stdout);
+    cachedPackages = { rows, env: process.env.PATH, expires: performance.now() + packagesTtlMs };
+    return rows;
   } catch { return []; }
 }
 
@@ -505,9 +510,20 @@ async function findClaudeCodeBinaryAsync(env = process.env, home = os.homedir())
   return null;
 }
 
+function resolveBundledScript(rel) {
+  const base = typeof __dirname === 'string' ? __dirname : (typeof module === 'object' && module?.filename ? path.dirname(module.filename) : '');
+  for (const candidate of [
+    path.join(base, 'cli-examples', rel),
+    path.join(base, '..', 'cli-examples', rel),
+  ]) {
+    if (fs.existsSync?.(candidate)) return candidate;
+  }
+  return path.join(base, '..', 'cli-examples', rel);
+}
+
 const bundledProviders=new Map([
-  ['claude-code',{script:require.resolve('../cli-examples/claude-code.cjs'),title:'选择 Claude Code 的 claude.exe 或 npm 入口',filter:{name:'Claude Code 程序',extensions:['exe']}}],
-  ['muse-web',{script:require.resolve('../cli-examples/muse-web/adapter.cjs'),title:'选择 Muse 网页应用快捷方式',filter:{name:'Windows 快捷方式',extensions:['lnk']}}],
+  ['claude-code',{script:resolveBundledScript('claude-code.cjs'),title:'选择 Claude Code 的 claude.exe 或 npm 入口',filter:{name:'Claude Code 程序',extensions:['exe']}}],
+  ['muse-web',{script:resolveBundledScript(path.join('muse-web','adapter.cjs')),title:'选择 Muse 网页应用快捷方式',filter:{name:'Windows 快捷方式',extensions:['lnk']}}],
 ]);
 
 function bundledProviderSelection(id) {
@@ -694,6 +710,8 @@ function createProviders(store,{probeBuiltins=probeTools,agyAccounts}={}) {
       return builtin(options.provider)?routed(options,listModels):bridge.describe(need(options.provider),options.signal);
     },
     runStep:dispatchStep,
+    invalidatePools:provider=>require('./rpc-pool.cjs').defaultPool.invalidate(provider),
+    closePools:()=>require('./rpc-pool.cjs').defaultPool.closeAll(),
     async compactContext(options) {
       if(!builtin(options.role?.provider)) throw new Error('此适配器协议未提供手动压缩。');
       return routed(options,compactContext);
