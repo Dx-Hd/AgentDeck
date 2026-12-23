@@ -421,6 +421,7 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
   const calls = new Map();
   const anonymousCalls = new Map();
   const fileVersions = new Map();
+  const approvedEditCalls = new Map();
   const writeReceipts = new Map();
   const context = {}, earlyContext = new Map();
   const configObserver = createConfigObserver(sessionId);
@@ -537,7 +538,13 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
       }
       const option = options.find(choice => choice.kind === (permitted ? 'allow_once' : 'reject_once'));
       if (permitted && option) {
-        for (const [key, version] of approved) if (!fileVersions.has(key)) fileVersions.set(key, version);
+        const callId = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : '';
+        const tracked = callId && approved.size ? (approvedEditCalls.get(callId) || new Map()) : null;
+        for (const [key, version] of approved) {
+          if (!fileVersions.has(key)) fileVersions.set(key, version);
+          if (tracked) tracked.set(key, fileVersions.get(key));
+        }
+        if (tracked?.size) approvedEditCalls.set(callId, tracked);
       }
       if (!permitted || !option) {
         recordDenial(duringPrompt, permitted ? 'missing-allow-once' : reason);
@@ -576,6 +583,12 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
         try {
           const expected = fileVersions.get(key);
           if (!expected) throw fileAccessDenied('写入前需要读取目标文件或获准编辑该路径。');
+          for (const [callId, pending] of approvedEditCalls) {
+            if (pending.get(key) === expected) {
+              pending.delete(key);
+              if (!pending.size) approvedEditCalls.delete(callId);
+            }
+          }
           await fileCommit.commit(file, expected, Buffer.from(params.content), () => Boolean(signal?.aborted || !streaming), outcome => {
             recorded = Boolean(outcome);
             return recordWrite(file, outcome, operation);
@@ -651,6 +664,19 @@ async function runAntigravity({ agyProfile,binary, role, project, prompt, sessio
     }
     const toolUpdate = update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update';
     if (promptStarted && toolUpdate) observeToolCall(update, true);
+    if (streaming && toolUpdate && typeof update.toolCallId === 'string' && update.toolCallId) {
+      const pending = approvedEditCalls.get(update.toolCallId);
+      if (pending) {
+        if (update.status === 'completed') {
+          approvedEditCalls.delete(update.toolCallId);
+          for (const [key, baseline] of pending) {
+            if (fileVersions.get(key) === baseline) fileVersions.delete(key);
+          }
+        } else if (update.status === 'failed' || update.status === 'cancelled') {
+          approvedEditCalls.delete(update.toolCallId);
+        }
+      }
+    }
     if (!streaming) return;
     if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
       text += update.content.text || '';

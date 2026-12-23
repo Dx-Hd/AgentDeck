@@ -278,6 +278,95 @@ test('Antigravity ACP records only explicit write conflicts and missing single a
   });
 });
 
+test('Antigravity ACP clears stale baselines only when approved native edits complete', windowsCommitOnly, async t => {
+  await t.test('sequential approved native edits succeed without self-conflict while bare write stays denied', async t => {
+    const {provider,opts}=await fixture(t,async(method,_,notify,requestFile,request)=>{
+      if(method!=='session/prompt') return;
+      assert.deepEqual(await requestFile('fs/read_text_file','seq.txt'),{content:'v0'});
+      assert.equal((await approveEdit(request,'seq.txt','native-1')).outcome.optionId,'allow');
+      await fs.writeFile(path.join(opts.project,'seq.txt'),'v1');
+      notify({sessionUpdate:'tool_call_update',toolCallId:'native-1',status:'completed'});
+      assert.equal((await approveEdit(request,'seq.txt','native-2')).outcome.optionId,'allow');
+      await fs.writeFile(path.join(opts.project,'seq.txt'),'v2');
+      notify({sessionUpdate:'tool_call_update',toolCallId:'native-2',status:'completed'});
+      await assert.rejects(requestFile('fs/write_text_file','seq.txt','unauthorized'),{code:'EACCES'});
+      notify(chunk('fixture-done'));
+      return {stopReason:'end_turn'};
+    });
+    await fs.writeFile(path.join(opts.project,'seq.txt'),'v0');
+    const result=await provider.runAntigravity({...opts,role:{access:'write'},prompt:'连续原生编辑'});
+    assert.equal(result.text,'fixture-done');
+    assert.equal(await fs.readFile(path.join(opts.project,'seq.txt'),'utf8'),'v2');
+  });
+
+  await t.test('external edit after fresh read following native edits still triggers write-conflict', async t => {
+    const {provider,opts}=await fixture(t,async(method,_,notify,requestFile,request)=>{
+      if(method!=='session/prompt') return;
+      assert.deepEqual(await requestFile('fs/read_text_file','seq.txt'),{content:'v0'});
+      assert.equal((await approveEdit(request,'seq.txt','native-1')).outcome.optionId,'allow');
+      await fs.writeFile(path.join(opts.project,'seq.txt'),'v1');
+      notify({sessionUpdate:'tool_call_update',toolCallId:'native-1',status:'completed'});
+      assert.deepEqual(await requestFile('fs/read_text_file','seq.txt'),{content:'v1'});
+      await fs.writeFile(path.join(opts.project,'seq.txt'),'external');
+      assert.equal((await approveEdit(request,'seq.txt','native-3')).outcome.optionId,'deny');
+      return {stopReason:'end_turn'};
+    });
+    await fs.writeFile(path.join(opts.project,'seq.txt'),'v0');
+    await assert.rejects(provider.runAntigravity({...opts,role:{access:'write'},prompt:'外部冲突'}),error=>{
+      assert.equal(error.message,antigravityEmptyAfterDenial);
+      assert.deepEqual(error.denialReasons,['write-conflict']);
+      assert.ok(error.unverifiedFileChanges.some(record=>
+        record.status==='conflict' && record.conflictStage==='permission-check' &&
+        record.conflictReason==='content-changed' && record.paths?.[0]==='seq.txt'));
+      return true;
+    });
+  });
+
+  await t.test('late completed notification after fs/write_text_file and re-read does not clear fresh baseline', async t => {
+    const {provider,opts}=await fixture(t,async(method,_,notify,requestFile,request)=>{
+      if(method!=='session/prompt') return;
+      assert.deepEqual(await requestFile('fs/read_text_file','late.txt'),{content:'v0'});
+      assert.equal((await approveEdit(request,'late.txt','late-call')).outcome.optionId,'allow');
+      assert.deepEqual(await requestFile('fs/write_text_file','late.txt','committed'),{});
+      assert.deepEqual(await requestFile('fs/read_text_file','late.txt'),{content:'committed'});
+      notify({sessionUpdate:'tool_call_update',toolCallId:'late-call',status:'completed'});
+      await fs.writeFile(path.join(opts.project,'late.txt'),'external');
+      assert.equal((await approveEdit(request,'late.txt','late-next')).outcome.optionId,'deny');
+      return {stopReason:'end_turn'};
+    });
+    await fs.writeFile(path.join(opts.project,'late.txt'),'v0');
+    await assert.rejects(provider.runAntigravity({...opts,role:{access:'write'},prompt:'迟到完成通知'}),error=>{
+      assert.equal(error.message,antigravityEmptyAfterDenial);
+      assert.deepEqual(error.denialReasons,['write-conflict']);
+      assert.ok(error.unverifiedFileChanges.some(record=>
+        record.status==='conflict' && record.conflictStage==='permission-check' &&
+        record.conflictReason==='content-changed' && record.paths?.[0]==='late.txt'));
+      return true;
+    });
+  });
+
+  await t.test('failed notification on approved edit does not clear observed baseline', async t => {
+    const {provider,opts}=await fixture(t,async(method,_,notify,requestFile,request)=>{
+      if(method!=='session/prompt') return;
+      assert.deepEqual(await requestFile('fs/read_text_file','failed.txt'),{content:'v0'});
+      assert.equal((await approveEdit(request,'failed.txt','failed-call')).outcome.optionId,'allow');
+      notify({sessionUpdate:'tool_call_update',toolCallId:'failed-call',status:'failed'});
+      await fs.writeFile(path.join(opts.project,'failed.txt'),'external');
+      assert.equal((await approveEdit(request,'failed.txt','failed-next')).outcome.optionId,'deny');
+      return {stopReason:'end_turn'};
+    });
+    await fs.writeFile(path.join(opts.project,'failed.txt'),'v0');
+    await assert.rejects(provider.runAntigravity({...opts,role:{access:'write'},prompt:'失败编辑通知'}),error=>{
+      assert.equal(error.message,antigravityEmptyAfterDenial);
+      assert.deepEqual(error.denialReasons,['write-conflict']);
+      assert.ok(error.unverifiedFileChanges.some(record=>
+        record.status==='conflict' && record.conflictStage==='permission-check' &&
+        record.conflictReason==='content-changed' && record.paths?.[0]==='failed.txt'));
+      return true;
+    });
+  });
+});
+
 test('Antigravity ACP keeps reply text distinct from denial and ignores denials after the prompt response', async t => {
   const warning='⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 52m28s.';
   const {provider,opts}=await fixture(t,async(method,params,notify,requestFile,request,onResponse)=>{
