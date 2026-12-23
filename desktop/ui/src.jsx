@@ -44,7 +44,7 @@ import PluginDialog from './PluginDialog.jsx';
 import {HistoryHitContext,Origin,hasHistoryOrigin} from './HistoryOrigin.jsx';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import CliOnboardingCard from './CliOnboardingCard.jsx';
-import {createDraftStore} from './draft-store.mjs';
+import {createDraftStore,createRecordDraftStore} from './draft-store.mjs';
 import {resolveReviewRepairTarget} from '../core/review-repair-draft.cjs';
 import {resolveAntigravityWriteConflictFallback} from '../core/provider-errors.cjs';
 import {quickDraftRestriction} from '../core/reuse-quick-dispatch.cjs';
@@ -92,6 +92,22 @@ const TaskBoard=lazyWithPreload(()=>import('./TaskBoard.jsx'));
 const empty={project:'',selectedProjects:[],removedProjects:[],pinnedProjects:[],roles:[],tools:[],threads:[],connectionChecks:{},compatibility:{},plugins:[],packs:[],workflows:[],automations:{rules:[]},launchNotice:null};
 const emptyDraft={text:'',overrides:{},focus:'',acceptance:null,developThenReview:false,quickDevelopReview:false,skillIds:[],explicitAccess:'auto'};
 const freeDraftStore=createDraftStore(FREE_DRAFTS_STORAGE_KEY);
+const teamDraftStore=createRecordDraftStore(TEAM_DRAFTS_STORAGE_KEY,emptyDraft);
+const pagePreloaders={
+  roles:()=>Roles.preload(),
+  tools:()=>Tools.preload(),
+  automations:()=>Promise.all([Automations.preload(),OverviewBack.preload()]),
+  workflows:()=>Workflows.preload(),
+  plugins:()=>Plugins.preload(),
+  board:()=>TaskBoard.preload(),
+  search:()=>HistorySearch.preload(),
+  settings:()=>SettingsCenter.preload(),
+  project:()=>ProjectPanel.preload(),
+};
+function preloadPage(id) {
+  const loader=pagePreloaders[id];
+  if(loader) void loader().catch(()=>{});
+}
 
 function canKeepQuickDevelopReview(text,context,roles,tools,overrides,hasPluginCommands,continuesNamedDraft) {
   if(hasPluginCommands) return false;
@@ -176,7 +192,7 @@ function HistoryThread({thread,run,at,groupKey,chosen,rowRef,onOpen,onArchive,on
 // those rows live across midnight and timezone changes.
 const PlainHistoryThread=React.memo(HistoryThread);
 
-const Sidebar=React.memo(function Sidebar({page,relayStates,threads,archivedThreads=[],selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onNewProject,onAddProject,onThread,onArchiveThread,onDeleteThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,focusArchivedRequest=0,actionButtonsRef,open,onClose,freeView,children}) {
+const Sidebar=React.memo(function Sidebar({page,relayStates,threads,archivedThreads=[],selected,project,activeProject,selectedProjects,removedProjects,pinnedProjects,groups:providedGroups,online,onPage,onPreloadPage,onNewProject,onAddProject,onThread,onArchiveThread,onDeleteThread,onTools,onSettings,onSwitchProject,onPinProject,onViewProjectTasks,onViewProjectModels,onRemoveProject,focusArchivedRequest=0,actionButtonsRef,open,onClose,freeView,children}) {
   const [query,setQuery]=useState('');
   const [searchDraft,setSearchDraft]=useState(null);
   const searchComposing=useRef(false);
@@ -460,16 +476,17 @@ const Sidebar=React.memo(function Sidebar({page,relayStates,threads,archivedThre
       </>}
       <nav className={'side-nav'+(expandedNav?' expanded':'')} id="studio-nav" aria-label="主导航">
         {nav.map(([id,icon,label])=><button key={id} type="button" className={page===id?'active':''}
+          onPointerEnter={()=>onPreloadPage?.(id)} onFocus={()=>onPreloadPage?.(id)}
           onClick={()=>onPage(id)} title={label} aria-label={label} aria-current={page===id?'page':undefined}
           data-testid={'nav-'+id}><Icon name={icon} size={16}/><span>{label}</span></button>)}
       </nav>
       <div className="sidebar-bottom">
       <button className="studio-expand" type="button" aria-expanded={expandedNav} aria-controls="studio-nav"
         onClick={()=>setExpandedNav(value=>{const next=!value;storageWrite(NAV_EXPANDED_STORAGE_KEY,next?'on':'off');return next;})}>工作台工具<Icon name={expandedNav?'down':'chevron'} size={12}/></button>
-      <button type="button" className="sidebar-footer" onClick={onTools} title="查看本机 CLI" aria-label="查看本机 CLI">
+      <button type="button" className="sidebar-footer" onPointerEnter={()=>onPreloadPage?.('tools')} onFocus={()=>onPreloadPage?.('tools')} onClick={onTools} title="查看本机 CLI" aria-label="查看本机 CLI">
         <span className="machine"><Icon name="screen" size={16}/></span><span className="footer-text"><strong>本机工作区</strong><small title={project}>{project?projectName(project):'选择项目'}</small></span><span className={'footer-status'+(online?' found':'')}/>
       </button>
-      <button type="button" className={'sidebar-settings'+(page==='settings'?' active':'')} aria-current={page==='settings'?'page':undefined} title="设置 (Ctrl+,)" onMouseDown={e=>{if(e.button===0)e.preventDefault();}} onClick={onSettings} data-testid="nav-settings"><Icon name="settings" size={17}/><span>设置</span></button>
+      <button type="button" className={'sidebar-settings'+(page==='settings'?' active':'')} aria-current={page==='settings'?'page':undefined} title="设置 (Ctrl+,)" onPointerEnter={()=>onPreloadPage?.('settings')} onFocus={()=>onPreloadPage?.('settings')} onMouseDown={e=>{if(e.button===0)e.preventDefault();}} onClick={onSettings} data-testid="nav-settings"><Icon name="settings" size={17}/><span>设置</span></button>
       </div>
     </aside>
   </>;
@@ -492,17 +509,19 @@ function samplePrompt(roles,tools=[]) {
 }
 
 function App() {
-  useEffect(()=>{
-    const id=setTimeout(()=>{
-      for(const component of [Roles,Tools,Automations,Workflows,Plugins,TaskBoard,HistorySearch,SettingsCenter,ProjectPanel,OverviewBack]) {
-        void component.preload().catch(()=>{});
-      }
-    },20);
-    return ()=>clearTimeout(id);
-  },[]);
   const [history]=useState(()=>new WorkspaceHistory(api,empty));
   const historyView=useSyncExternalStore(history.subscribe,history.read);
   const {workspace:snapshot,loaded}=historyView;
+  useEffect(()=>{
+    if(!loaded) return;
+    const warm=()=>{preloadPage('settings');preloadPage('project');};
+    if(typeof window.requestIdleCallback==='function') {
+      const id=window.requestIdleCallback(warm,{timeout:2000});
+      return ()=>window.cancelIdleCallback?.(id);
+    }
+    const id=setTimeout(warm,1500);
+    return ()=>clearTimeout(id);
+  },[loaded]);
   const [page,setPage]=useState('chat');
   const [free,setFree]=useState(()=>storageRead(WORKBENCH_MODE_STORAGE_KEY)==='free');
   const [freeId,setFreeId]=useState(()=>storageRead(FREE_LAST_CHAT_STORAGE_KEY) || '');
@@ -547,20 +566,6 @@ function App() {
   const settingsReturnFocus=useRef(null);
   const settingsBack=useRef(null);
   const [selected,setSelected]=useState(()=>storageRead('agentdeck:last-thread'));
-  const [drafts,setDrafts]=useState(()=>{
-    const saved=readDraftMap(TEAM_DRAFTS_STORAGE_KEY);
-    const out={};
-    for(const [k,text] of Object.entries(saved)) out[k]={...emptyDraft,text};
-    return out;
-  });
-  useEffect(()=>{
-    const timer=setTimeout(()=>{
-      const textMap={};
-      for(const [k,d] of Object.entries(drafts)) if(d?.text?.trim()) textMap[k]=d.text;
-      writeDraftMap(TEAM_DRAFTS_STORAGE_KEY,textMap);
-    },300);
-    return ()=>clearTimeout(timer);
-  },[drafts]);
   const [inspected,setInspected]=useState({run:null,step:null});
   // Opening Settings releases the chat detail. Remember only the selected tab
   // for this inspection, never a copy of the project data or preview.
@@ -791,7 +796,9 @@ function App() {
   const sidebarModelProject=projectModelsModal?.source==='sidebar'?projectModelsModal.project:'';
   const sidebarModelCatalogs=useModelCatalogs(api,sidebarModelProject,'',snapshot.tools,true);
   const draftKey=selected?'thread:'+selected:newDraftKey(project);
-  const draft=drafts[draftKey] || emptyDraft;
+  const subscribeDraft=useCallback(listener=>teamDraftStore.subscribe(draftKey,listener),[draftKey]);
+  const getDraft=useCallback(()=>teamDraftStore.get(draftKey),[draftKey]);
+  const draft=useSyncExternalStore(subscribeDraft,getDraft);
   const {text,overrides}=draft;
   const projectTeam=snapshot.projectTeams?.[projectTeamKey(project)];
   const enabledRoles=useMemo(()=>projectRolesFor(snapshot.roles,projectTeam).filter(role=>role.enabled!==false),[snapshot.roles,projectTeam]);
@@ -807,7 +814,7 @@ function App() {
   const historyError=historyView.id===selected?historyView.detailError:'';
   const contextBusy=Boolean(thread?.contextAction || waitingForHistory || historyError || relayReadOnly);
   function updateDraft(update) {
-    setDrafts(all=>({...all,[draftKey]:update(all[draftKey] || emptyDraft)}));
+    teamDraftStore.update(draftKey,update);
   }
   function changeText(value,mode=false,preset) {
     updateDraft(old=>{
@@ -1043,12 +1050,7 @@ function App() {
       if(picked && (typeof picked==='string' || picked.path || picked.project) || (next.project && next.project!==before)) {
         if(!thread && !before && next.project) {
           const key=newDraftKey(next.project);
-          setDrafts(all=>{
-            if(!all[draftKey] || all[key]) return all;
-            const moved={...all,[key]:all[draftKey]};
-            delete moved[draftKey];
-            return moved;
-          });
+          teamDraftStore.move(draftKey,key);
         }
         if(startNew) newTask();
         else if(!thread || thread.project!==next.project) selectThread('');
@@ -1104,7 +1106,7 @@ function App() {
       const next=await refresh();
       selectThread('');
       const key=newDraftKey(next.project);
-      setDrafts(all=>({...all,[key]:{...(all[key] || emptyDraft),text:samplePrompt(next.roles,next.tools),pluginCommands:[],focus:'',developThenReview:false,quickDevelopReview:false,dispatchPreset:null,supplementTarget:null}}));
+      teamDraftStore.update(key,old=>({...old,text:samplePrompt(next.roles,next.tools),pluginCommands:[],focus:'',developThenReview:false,quickDevelopReview:false,dispatchPreset:null,supplementTarget:null}));
       requestAnimationFrame(()=>document.getElementById('task-prompt')?.focus());
     });
   }
@@ -1118,17 +1120,16 @@ function App() {
         acceptance:draft.acceptance || null,...(draft.developThenReview?{developThenReview:true}:{}),...(draft.quickDevelopReview && !draft.pluginCommands?.length?{quickDevelopReview:true,...(draft.localSummary?{localSummary:true}:{})}:{}),
         ...(draft.skillIds?.length?{skillIds:draft.skillIds}:{}),
         ...(draft.explicitAccess==='read' || draft.explicitAccess==='write'?{explicitAccess:draft.explicitAccess}:{})});
-      setDrafts(all=>{
-        const current=all[draftKey] || emptyDraft;
+      teamDraftStore.update(draftKey,current=>{
         const unchanged=current.text===text;
-        return {...all,[draftKey]:{...current,text:unchanged?'':current.text,pluginCommands:unchanged?[]:current.pluginCommands,
+        return {...current,text:unchanged?'':current.text,pluginCommands:unchanged?[]:current.pluginCommands,
           skillIds:unchanged?[]:(current.skillIds || []),
           explicitAccess:unchanged?'auto':(current.explicitAccess || 'auto'),
           dispatchPreset:unchanged?null:current.dispatchPreset,
           acceptance:unchanged && current.acceptance===draft.acceptance?null:current.acceptance,
           developThenReview:!unchanged && current.developThenReview,quickDevelopReview:!unchanged && current.quickDevelopReview,
           localSummary:!unchanged && current.localSummary,
-          overrides:current.overrides===overrides?{}:current.overrides,focus:current===draft?'':current.focus}};
+          overrides:current.overrides===overrides?{}:current.overrides,focus:current===draft?'':current.focus};
       });
       if(selectedRef.current===origin) {
         setSelected(result.threadId);
@@ -1247,7 +1248,7 @@ function App() {
     const origin=selected;
     const response=await act('parallel',async()=>{
       const next=await api.startParallel({...input,project,threadId:thread?.id || ''});
-      if(!input.trialRunId) setDrafts(all=>{const old=all[draftKey];return old?{...all,[draftKey]:{...old,parallel:null}}:all;});
+      if(!input.trialRunId) teamDraftStore.update(draftKey,old=>old===emptyDraft?old:{...old,parallel:null});
       if(selectedRef.current===origin) {setSelected(next.threadId);showParallel(next.runId);}
       await refresh();return next;
     },{report:false});
@@ -1262,10 +1263,9 @@ function App() {
       const modelOverrides=Object.fromEntries(enabledRoles.filter(role=>Object.hasOwn(overrides,role.id)).map(role=>[role.id,overrides[role.id]]));
       const result=await api.visualSubmit({...input,threadId:thread?.id || '',project,modelOverrides});
       await refresh();
-      setDrafts(all=>{
-        const current=all[draftKey];
-        return current && current.overrides===overrides ? {...all,[draftKey]:{...current,overrides:{}}} : all;
-      });
+      teamDraftStore.update(draftKey,current=>
+        current && current.overrides===overrides ? {...current,overrides:{}} : current
+      );
       if(selectedRef.current===origin) {
         setSelected(result.threadId);
         setInspected({run:result.runId,step:null});
@@ -1587,7 +1587,7 @@ function App() {
     </div>
     <Sidebar relayStates={snapshot.relayStates} page={settingsOpen?'settings':page} selected={selected} project={projectRemoved?snapshot.project:project} activeProject={snapshot.project}
       selectedProjects={snapshot.selectedProjects} removedProjects={snapshot.removedProjects} pinnedProjects={snapshot.pinnedProjects} groups={registeredProjectGroups} archivedThreads={archivedTeamThreads} focusArchivedRequest={archiveJump.team} onSwitchProject={path=>changeProject(()=>api.switchProject(path))}
-      threads={activeTeamThreads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onNewProject={newProjectChat} onAddProject={pickProject} onThread={selectThread} onArchiveThread={api?.threadArchive?archiveTeamThread:undefined} onDeleteThread={api?.threadDelete?item=>setDeletingDialog({kind:'team',item,error:''}):undefined} onTools={()=>navigate('tools')}
+      threads={activeTeamThreads} online={snapshot.tools.some(t=>t.available)} onPage={navigate} onPreloadPage={preloadPage} onNewProject={newProjectChat} onAddProject={pickProject} onThread={selectThread} onArchiveThread={api?.threadArchive?archiveTeamThread:undefined} onDeleteThread={api?.threadDelete?item=>setDeletingDialog({kind:'team',item,error:''}):undefined} onTools={()=>navigate('tools')}
       onSettings={openSettings} onPinProject={pinProject} onViewProjectTasks={viewProjectTasks} onViewProjectModels={viewProjectModels} onRemoveProject={setRemovingProject} actionButtonsRef={sidebarActionButtons} open={sideOpen} onClose={()=>setSideOpen(false)} freeView={freeSidebarView}>
       {loaded && !free && !projectRemoved && <TeamStrip roles={enabledRoles} overrides={overrides} thread={onChat && !settingsOpen?thread:null}
         project={project} active={onChat && !settingsOpen?active:null} background={background} onThread={selectThread}

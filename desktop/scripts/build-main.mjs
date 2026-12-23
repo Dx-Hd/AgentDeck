@@ -10,21 +10,32 @@ const desktop = path.resolve(import.meta.dirname, '..');
 
 // Include local source edits even when a preview uses the release version.
 // Resolve once at build time; the packaged app never needs Git.
-async function buildIdentity() {
+async function buildIdentity(dev = false) {
   let commit = '';
   try {
     commit = execFileSync('git', ['rev-parse','--short=8','HEAD'], {
       cwd:desktop, windowsHide:true, stdio:['ignore','pipe','ignore'], encoding:'utf8',
     }).trim();
   } catch { /* Source archives still have a reproducible build id. */ }
+  if (dev) return [commit, 'dev'].filter(Boolean).join(' / ');
   const files = ['../package-lock.json','main.cts','preload.cjs'];
-  for (const folder of ['core','ui','extensions']) {
-    for (const file of await readdir(path.join(desktop,folder),{recursive:true,withFileTypes:true})) {
-      if (file.isFile()) files.push(path.relative(desktop,path.join(file.parentPath,file.name)).replaceAll('\\','/'));
+  const folders = await Promise.all(['core','ui','extensions'].map(async (folder) => {
+    const entries = await readdir(path.join(desktop,folder),{recursive:true,withFileTypes:true});
+    return entries.filter(file => file.isFile()).map(file => path.relative(desktop,path.join(file.parentPath,file.name)).replaceAll('\\','/'));
+  }));
+  for (const list of folders) files.push(...list);
+  files.sort();
+  const buffers = new Array(files.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(16, files.length) }, async () => {
+    while (next < files.length) {
+      const idx = next++;
+      buffers[idx] = await readFile(path.join(desktop, files[idx]));
     }
-  }
+  });
+  await Promise.all(workers);
   const hash = createHash('sha256');
-  for (const file of files.sort()) hash.update(file).update('\0').update(await readFile(path.join(desktop,file))).update('\0');
+  for (let i = 0; i < files.length; i++) hash.update(files[i]).update('\0').update(buffers[i]).update('\0');
   return [commit,hash.digest('hex').slice(0,10)].filter(Boolean).join(' / ');
 }
 
@@ -38,7 +49,7 @@ export async function buildMain(output = path.join(desktop, 'main.cjs'), options
     target: 'node24',
     format: 'cjs',
     ...(bundle ? { bundle: true, external: ['electron', 'node-pty'] } : {}),
-    define: { __AGENTDECK_BUILD__: JSON.stringify(await buildIdentity()) },
+    define: { __AGENTDECK_BUILD__: JSON.stringify(await buildIdentity(dev)) },
     sourcemap: dev ? 'inline' : false,
   });
   const target = path.dirname(path.resolve(output));

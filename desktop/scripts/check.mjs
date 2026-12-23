@@ -32,6 +32,7 @@ export async function runChecks({ root = defaultRoot } = {}) {
     bundleMain: false,
     bundleUi: false,
     cssFiles: 0,
+    ipc: 'skipped',
     tsc: 'skipped',
   };
 
@@ -142,7 +143,77 @@ export async function runChecks({ root = defaultRoot } = {}) {
     }
   }
 
-  // 5. Optional TypeScript check when tsc is installed locally
+  // 5. IPC contract alignment check (preload.cjs vs main.cts handlers)
+  try {
+    const preloadSrc = await readFile(path.join(desktop, 'preload.cjs'), 'utf8');
+    const mainSrc = await readFile(path.join(desktop, 'main.cts'), 'utf8');
+    const preloadMethods = new Set();
+    const listMatch = preloadSrc.match(/for\s*\(\s*const\s+method\s+of\s*\[([\s\S]*?)\]\s*\)/);
+    if (listMatch) {
+      for (const m of listMatch[1].matchAll(/'([a-zA-Z0-9_]+)'/g)) preloadMethods.add(m[1]);
+    }
+    for (const m of preloadSrc.matchAll(/ipcRenderer\.invoke\(\s*'deck:([a-zA-Z0-9_]+)'/g)) {
+      preloadMethods.add(m[1]);
+    }
+    const mainMethods = new Set();
+    const handlersStart = mainSrc.indexOf('const handlers={');
+    if (handlersStart === -1) throw new Error('Could not locate const handlers={ in desktop/main.cts');
+    const braceStart = mainSrc.indexOf('{', handlersStart);
+    let depth = 0;
+    let lineStart = true;
+    let i = braceStart;
+    while (i < mainSrc.length) {
+      const ch = mainSrc[i];
+      if (ch === "'" || ch === '"') {
+        const quote = ch;
+        i++;
+        while (i < mainSrc.length) {
+          if (mainSrc[i] === '\\') { i += 2; continue; }
+          if (mainSrc[i] === quote) { i++; break; }
+          i++;
+        }
+        continue;
+      }
+      if (ch === '/' && mainSrc[i + 1] === '/') {
+        while (i < mainSrc.length && mainSrc[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && mainSrc[i + 1] === '*') {
+        i += 2;
+        while (i < mainSrc.length && !(mainSrc[i] === '*' && mainSrc[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+      if (depth === 1 && lineStart) {
+        const rest = mainSrc.slice(i);
+        const keyMatch = rest.match(/^\s*([a-zA-Z0-9_]+)\s*(?:[:,]|$)/);
+        if (keyMatch && !['return', 'const', 'let', 'if', 'else'].includes(keyMatch[1])) {
+          mainMethods.add(keyMatch[1]);
+        }
+        lineStart = false;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) break;
+      } else if (ch === '\n') lineStart = true;
+      i++;
+    }
+    const missingInMain = [...preloadMethods].filter(m => !mainMethods.has(m)).sort();
+    const missingInPreload = [...mainMethods].filter(m => !preloadMethods.has(m)).sort();
+    if (missingInMain.length || missingInPreload.length) {
+      summary.ipc = 'failed';
+      if (missingInMain.length) errors.push(`IPC methods exposed in preload.cjs but missing in main.cts handlers: ${missingInMain.join(', ')}`);
+      if (missingInPreload.length) errors.push(`IPC handlers registered in main.cts but missing in preload.cjs: ${missingInPreload.join(', ')}`);
+    } else {
+      summary.ipc = `${preloadMethods.size} ok`;
+    }
+  } catch (error) {
+    summary.ipc = 'failed';
+    errors.push(`IPC contract check failed: ${error.message}`);
+  }
+
+  // 6. Optional TypeScript check when tsc is installed locally
   const tscBin = path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
   if (await exists(tscBin)) {
     const result = spawnSync(tscBin, ['--noEmit'], {
@@ -170,7 +241,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } else {
     const s = result.summary;
     console.log(
-      `[check] OK · manifest=${s.manifest ? 'ok' : 'fail'} · syntax=${s.syntaxFiles} files · main=${s.bundleMain ? 'ok' : 'fail'} · ui=${s.bundleUi ? 'ok' : 'fail'} · css=${s.cssFiles} files · tsc=${s.tsc}`
+      `[check] OK · manifest=${s.manifest ? 'ok' : 'fail'} · syntax=${s.syntaxFiles} files · main=${s.bundleMain ? 'ok' : 'fail'} · ui=${s.bundleUi ? 'ok' : 'fail'} · css=${s.cssFiles} files · ipc=${s.ipc} · tsc=${s.tsc}`
     );
   }
 }

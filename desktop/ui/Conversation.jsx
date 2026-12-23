@@ -786,19 +786,33 @@ const RunBlock=React.memo(function RunBlock({onRunExperience,run,threadId,projec
       </section>;
 });
 
+const DEFAULT_VISIBLE_RUNS = 15;
+const VISIBLE_RUN_STEP = 15;
+
 export const Transcript=React.memo(function Transcript({onRunExperience,thread,welcomeActions,onboarding=null,relayReadOnly=false,onInspect,onVisual,onSource,onOrigin,onDiscuss,canTrial,onCapture,onArtifact,onRecheck,onRemediate,onVerifyCriteria,onVerification,onFileDiff,onParallel,onRetry,repairDraftFor,conflictFallbackFor,onDraftRepair,onCopyRepair,onReuseSupplement,onReviseSupplement,onSendQueuedSupplement,canTransfer,onGitDelivery,onCopyDelivery,onSaveDelivery,onAcceptNamed,onExperience,experienceRevision,pending,visible=true}) {
   const scroll=useRef(null);
   const hit=useContext(HistoryHitContext);
   const atBottom=useRef(true);
   const lastThread=useRef(null);
   const lastPriority=useRef(null);
+  const [windowState,setWindowState]=useState(()=>({threadId:thread?.id || '',count:DEFAULT_VISIBLE_RUNS}));
+  // Streaming replaces the thread object. Only supplements and diff reviews read other rounds.
+  const runs=thread?.runs || [];
+  const threadId=thread?.id || '';
+  const baseVisibleCount=windowState.threadId===threadId?windowState.count:DEFAULT_VISIBLE_RUNS;
+  const hitIndex=hit?.runId?runs.findIndex(run=>run.id===hit.runId):-1;
+  const requiredForHit=hitIndex>=0?runs.length-hitIndex:0;
+  const visibleCount=Math.min(runs.length,Math.max(baseVisibleCount,requiredForHit));
+  const startIndex=Math.max(0,runs.length-visibleCount);
+  const visibleRuns=startIndex>0?runs.slice(startIndex):runs;
+  const hiddenCount=startIndex;
   useLayoutEffect(()=>{
     const el=scroll.current;
     if (!el || !visible) return;
-    if(!thread?.runs?.length) {el.scrollTop=0;atBottom.current=true;lastThread.current=null;return;}
-    if(hit) {atBottom.current=false;lastThread.current=thread?.id;return;}
-    const changedThread=lastThread.current!==thread?.id;
-    if(changedThread) {atBottom.current=true;lastThread.current=thread?.id;}
+    if(!runs.length) {el.scrollTop=0;atBottom.current=true;lastThread.current=null;return;}
+    if(hit) {atBottom.current=false;lastThread.current=threadId;return;}
+    const changedThread=lastThread.current!==threadId;
+    if(changedThread) {atBottom.current=true;lastThread.current=threadId;}
     const priority=el.querySelector('.transcript-inner > .run-block:last-child > [data-run-priority]');
     const changedPriority=lastPriority.current!==priority;
     lastPriority.current=priority;
@@ -806,15 +820,30 @@ export const Transcript=React.memo(function Transcript({onRunExperience,thread,w
       if(priority && (changedThread || changedPriority)) el.scrollTop+=priority.getBoundingClientRect().top-el.getBoundingClientRect().top;
       else el.scrollTop=el.scrollHeight;
     }
-  },[thread,visible,hit]);
-  // Streaming replaces the thread object. Only supplements and diff reviews read other rounds.
-  const runs=thread?.runs || [];
+  },[thread,threadId,runs.length,visible,hit]);
+  const loadOlder=()=>{
+    const el=scroll.current;
+    const prevHeight=el?.scrollHeight || 0;
+    const prevTop=el?.scrollTop || 0;
+    atBottom.current=false;
+    setWindowState({threadId,count:Math.min(runs.length,visibleCount+VISIBLE_RUN_STEP)});
+    requestAnimationFrame(()=>{
+      if(el) el.scrollTop=prevTop+(el.scrollHeight-prevHeight);
+    });
+  };
   return <div ref={scroll} className={'transcript'+(!runs.length?' empty':'')} data-testid="transcript" onScroll={e=>{const n=e.currentTarget;if(n.clientHeight)atBottom.current=n.scrollHeight-n.scrollTop-n.clientHeight<66;}}>
     {thread?.storageError && <p className="inline-error" role="alert">{thread.storageError}</p>}
     {!runs.length?<div className="welcome"><h2>新对话</h2>{welcomeActions}
       {onboarding || <p className="welcome-lead">描述任务或用 @ 指定职位，可按项目要求安排独立审查与验证。</p>}
-    </div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>{runs.map((run,index)=>
-      <RunBlock onRunExperience={onRunExperience} key={run.id} run={run} threadId={thread.id} project={thread.project} projectBusy={thread.projectBusy}
+    </div>:<div className={'transcript-inner'+(runs.length>12?' is-long-thread':'')}>
+      {hiddenCount>0 && <div className="transcript-load-older" style={{display:'flex',justifyContent:'center',padding:'8px 0 12px'}}>
+        <button type="button" className="subtle small-button" data-testid="transcript-load-older" onClick={loadOlder}>
+          加载更早的 {Math.min(VISIBLE_RUN_STEP,hiddenCount)} 轮（剩余 {hiddenCount} 轮）
+        </button>
+      </div>}
+      {visibleRuns.map((run,offset)=>{
+      const index=startIndex+offset;
+      return <RunBlock onRunExperience={onRunExperience} key={run.id} run={run} threadId={thread.id} project={thread.project} projectBusy={thread.projectBusy}
         visualEdits={run.proposalId?thread.visualEdits:undefined}
         relatedThread={run.supplements?.length || run.source?.kind==='diff-review'?thread:undefined}
         hit={hit?.runId===run.id?hit:null} relayReadOnly={relayReadOnly} isLatest={index===runs.length-1}
@@ -824,8 +853,8 @@ export const Transcript=React.memo(function Transcript({onRunExperience,thread,w
         repairDraftFor={repairDraftFor} conflictFallbackFor={conflictFallbackFor} onDraftRepair={onDraftRepair} onCopyRepair={onCopyRepair}
         onReuseSupplement={onReuseSupplement} onReviseSupplement={onReviseSupplement} onSendQueuedSupplement={onSendQueuedSupplement}
         canTransfer={canTransfer} onGitDelivery={onGitDelivery} onCopyDelivery={onCopyDelivery} onSaveDelivery={onSaveDelivery}
-        onAcceptNamed={onAcceptNamed} onExperience={onExperience} experienceRevision={experienceRevision} pending={pending}/>
-    )}</div>}
+        onAcceptNamed={onAcceptNamed} onExperience={onExperience} experienceRevision={experienceRevision} pending={pending}/>;
+    })}</div>}
   </div>;
 });
 
