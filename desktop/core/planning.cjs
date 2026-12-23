@@ -757,7 +757,10 @@ function workerPrompt(thread,run,step,peers,supplements=[],preReviewReceipt,exec
         '审查阶段保持只读，不要修改文件，也不要自行运行测试。请依据工作台提供的测试回执与项目文件独立核对。');
     }
   }
-  if(step.kind==='review' && !step.goalReview) base.push('返回 JSON 对象 {"verdict":"pass、fail 或 unverified 三者之一","summary":"验收结论","checks":["逐项给出实际观察及证据"]}。无法验证时使用 unverified。');
+  if(step.kind==='review' && !step.goalReview) base.push(
+    '返回 JSON 对象 {"verdict":"pass、fail 或 unverified 三者之一","summary":"验收结论","checks":["逐项给出实际观察及证据"]}。无法验证时使用 unverified。'+
+    (run.smartQA?' 若工作台自动化检查已 passed 且未发现真实代码缺陷，不要仅因超出自动验收范围的人工 UI 或真实/付费外部服务而标为 unverified，应给 pass 并在 checks 中注明需人工确认项。':'')
+  );
   if(step.kind==='summary') base.push(quickSummaryReady
     ? '快速派活汇总条件已满足。最终只读审查通过，本轮绑定的工作台测试通过，已提供完整分项统计。直接依据上游交付和上述回执回复用户，无需调用工具、重新打开文件或查阅长日志。请报告实际使用的工具、改动文件、审查结论，以及工作台测试的回执编号、实际总耗时、退出码和分项统计。注明上游报告的未验证事项，后续审批以工作台记录为准。'
     : '面向用户汇总，指出实际使用的工具、修改的文件和验证结果。明确任何没有验证的部分。无需再次执行任务。');

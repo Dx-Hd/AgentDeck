@@ -2553,7 +2553,9 @@ class Engine {
       if(step.kind==='plan') this.addPlan(run,step,response.text,experience.entries);
       if(step.qaFor && run.smartQA) QA.report(step,P.jsonReply(response.text));
       if(step.kind==='review' && !step.goalReview) {
-        const block=run.smartQA && step.qaStepId && await QA.checkReview(thread,run,step,preReviewReceipt,signal);
+        let reviewVerdict='';
+        try {const parsed=P.jsonReply(response.text);if(isReviewReply(parsed)) reviewVerdict=parsed.verdict;} catch {}
+        const block=run.smartQA && step.qaStepId && await QA.checkReview(thread,run,step,preReviewReceipt,signal,reviewVerdict);
         this.applyReview(run,step,block?JSON.stringify(block):response.text,allowRepair && !pendingNamedReview(run,step));
         if(named && step.verdict==='pass') {
           const {draftVersion}=preReviewReceipt;

@@ -11,13 +11,13 @@ const {ProjectCommands}=require('../core/project-commands.cjs');
 const {ProjectVerification}=require('../core/project-verification.cjs');
 const QA=require('../core/smart-qa.cjs');
 
-async function fixture(t,{outcomes=[],script=false,failFirst=false,mutate=false}={}) {
+async function fixture(t,{outcomes=[],testerOutcomes=[],script=false,failFirst=false,mutate=false,qaResult=null}={}) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'ad-smart-qa-'));
   const dir=path.join(root,'project');
   await fs.mkdir(dir);
   const store=new Store(path.join(root,'store.sqlite'));
   const calls=[];
-  let writes=0,checks=0,reviews=0;
+  let writes=0,checks=0,reviews=0,testerRuns=0;
   const reply=verdict=>({text:JSON.stringify({verdict,summary:'检查结论 '+verdict,checks:['回归']})});
   const engine=new Engine(store,{runStep:async({role,prompt,schema})=>{
     calls.push(role.name);
@@ -29,7 +29,8 @@ async function fixture(t,{outcomes=[],script=false,failFirst=false,mutate=false}
     if(role.id===QA.tester.id) {
       assert.equal(role.access,'read');assert.equal(role.provider,'codex');
       if(mutate) await fs.appendFile(path.join(dir,'data.txt'),'x');
-      return reply(failFirst && writes===1?'fail':'pass');
+      const scripted=testerOutcomes[testerRuns++];
+      return reply(scripted || (failFirst && writes===1?'fail':'pass'));
     }
     if(role.id==='reviewer') {
       if(!schema?.properties.verdict) return {text:'只读核对'};
@@ -45,6 +46,7 @@ async function fixture(t,{outcomes=[],script=false,failFirst=false,mutate=false}
   engine.requiredValidation=(...args)=>verification.runRequired(...args);
   engine.qaChecks=async(project,signal,receipt)=>{
     checks++;
+    if(qaResult) return typeof qaResult==='function'?qaResult(checks):qaResult;
     return script?QA.collectEvidence({project,signal,receipt,commands,dataDir:root}):{state:'passed',summary:'隔离测试记录'};
   };
   await engine.setProject(dir);
@@ -101,4 +103,37 @@ test('read-only requests never activate automated QA and missing reviewer cannot
   assert.equal(r.state,'completed',r.error);
   assert.equal(r.smartQA,undefined);
   assert.equal(r.steps.some(s=>s.qaFor),false);
+});
+test('repeated unverified review after passed automated checks settles via manager summary',async t=>{
+  const f=await fixture(t,{outcomes:['unverified','unverified']});
+  const r=await f.send('请 @开发工程师 修改页面。');
+  assert.equal(r.state,'completed',r.error);
+  assert.equal(r.qaBlocked,undefined);
+  assert.deepEqual(f.counts(),[1,2,2]);
+  const lastReview=r.steps.findLast(s=>s.kind==='review');
+  assert.equal(lastReview.verdict,'unverified');
+  assert.equal(lastReview.detail,'自动验收通过，余项待人工确认');
+  const summary=r.steps.findLast(s=>s.kind==='summary');
+  assert.equal(summary.state,'completed');
+  assert.match(summary.goal,/人工确认/);
+});
+test('reviewer fail is preserved and triggers repair even if tester returned unverified on passed checks',async t=>{
+  const f=await fixture(t,{testerOutcomes:['unverified','pass'],outcomes:['fail','pass']});
+  const r=await f.send('请 @开发工程师 修改页面。');
+  assert.equal(r.state,'completed',r.error);
+  assert.deepEqual(f.counts(),[2,2,2]);
+  assert.equal(r.qaRepairs,1);
+});
+test('unverified workbench evidence still blocks permissive reviewers and stops with diagnosis',async t=>{
+  const f=await fixture(t,{outcomes:['pass','pass'],qaResult:{state:'unverified',summary:'浏览器验收超时。'}});
+  const r=await f.send('请 @开发工程师 修改页面。');
+  assert.equal(r.state,'failed');
+  assert.match(r.error,/补测后仍缺少有效证据/);
+  assert.equal(r.steps.at(-1).qaDiagnosis,true);
+  assert.deepEqual(f.counts(),[1,2,2]);
+});
+test('qaPrompt clarifies passed automated checks vs out-of-scope manual verification',()=>{
+  const prompt=QA.qaPrompt({qaFor:'review-1',qaEvidence:{state:'passed',summary:'ok'}});
+  assert.match(prompt,/超出自动范围/);
+  assert.match(prompt,/人工确认/);
 });
