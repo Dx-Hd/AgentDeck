@@ -820,7 +820,8 @@ function App() {
     updateDraft(old=>{
       const context=draftContext(value,enabledRoles);
       const hasPlugins=Boolean(value.trim() && old.pluginCommands?.length);
-      const quickDevelopReview=(mode==='quick' || (mode===false && old.quickDevelopReview)) &&
+      const canUpgradeOrdered=mode==='ordered' && !old.acceptance && !(old.skillIds?.length);
+      const quickDevelopReview=(mode==='quick' || canUpgradeOrdered || (mode===false && old.quickDevelopReview)) &&
         canKeepQuickDevelopReview(value,context,enabledRoles,snapshot.tools,old.overrides,hasPlugins,continuesNamedDraft);
       const developThenReview=!quickDevelopReview && (mode==='ordered' || mode===true || (mode===false && old.developThenReview)) && hasDevelopThenReviewLine(value) &&
         context.ids.has('developer') && enabledRoles.some(role=>isReviewRole(role) && context.ids.has(role.id));
@@ -831,9 +832,12 @@ function App() {
       // A transient empty IME edit must not reset the selected recipient.
       const supplementTarget=bound && (bound.runId===active?.id || (old.text.trim() && value.trim()))?bound:
         active && value.trim()?{runId:active.id,key:'steps'}:null;
+      const hasPreReviewTest=projectTeam?.autoReviewTiming==='before-review' && Boolean(projectTeam?.autoReviewTest);
+      const enteringQuick=Boolean(quickDevelopReview && !old.quickDevelopReview);
+      const nextLocalSummary=Boolean(quickDevelopReview && (mode===false?old.localSummary:(enteringQuick?hasPreReviewTest:old.localSummary)));
       return {...old,text:value,pluginCommands:value.trim()?old.pluginCommands:[],focus:keepFocus?old.focus:'',
         dispatchPreset,supplementTarget,developThenReview:Boolean(developThenReview),quickDevelopReview:Boolean(quickDevelopReview),
-        localSummary:Boolean(quickDevelopReview && mode===false && old.localSummary)};
+        localSummary:nextLocalSummary};
     });
   }
   function composePlugin(command) {

@@ -322,8 +322,8 @@ export default function Composer({text, setText, roles, project, activeRun, pend
       </div>}
       {!supplementing && quickDevelopReview && <div className="quick-develop-review-bar" data-testid="quick-develop-review-active" role="status">
         <span className="quick-develop-review-label" title={description}><Icon name="route" size={14}/>{preReviewConfigured?'已选快速开发后审查 · 跳过规划（开发 → 工作台测试 → 只读审查 → 汇总）':'已选快速开发后审查 · 跳过规划（开发 → 只读审查 → 汇总 · 未配置审查前测试）'}</span>
-        {preReviewConfigured && projectTeam?.autoReviewTest==='npm:test:review' && onLocalSummary &&
-          <label className="quick-local-summary" title="仅本轮生效。组合测试与独立审查通过后，由工作台整理回执和原文。自定义指令、返工或证据不足时仍由经理汇总。">
+        {preReviewConfigured && onLocalSummary &&
+          <label className="quick-local-summary" title="仅本轮生效。项目测试与独立审查通过后，由工作台整理回执和原文。自定义指令、返工或证据不足时仍由经理汇总。">
             <input type="checkbox" data-testid="quick-local-summary" checked={localSummary}
               onChange={e=>onLocalSummary(e.target.checked)}/>优先本地汇总
           </label>}

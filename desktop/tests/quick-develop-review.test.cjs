@@ -647,3 +647,51 @@ test('local quick summary preserves the delivery owner, independent review and r
   assert.deepEqual(calls,['developer','reviewer','manager']);
   assert.equal(answerStep(customized.run).output,'经理原路径');
 });
+
+test('localReviewSummary supports standard pre-review scripts like npm:test while preserving all safety guards', async t => {
+  const {localReviewSummary}=require('../core/quick-develop-review.cjs');
+  const calls=[];
+  const {engine,store,dir}=await fixture(t,async({role,project})=>{
+    calls.push(role.id);
+    if(role.id==='developer') {
+      await fs.writeFile(path.join(project,'feature.txt'),'ok\n');
+      return {text:'已更新 feature.txt。',sessionId:'dev-std',model:'gpt-5.4',effort:'high'};
+    }
+    if(role.id==='reviewer') {
+      return {text:JSON.stringify({verdict:'pass',summary:'标准测试与代码审查通过',checks:['核对 feature.txt 与 npm:test 回执']}),sessionId:'rev-std',model:'gpt-5.4'};
+    }
+    return {text:'经理原路径',sessionId:'mgr-std',model:'gpt-5.4'};
+  });
+  const project=path.join(dir,'repo');
+  await fs.mkdir(project);
+  await engine.setProject(project);
+  await fs.writeFile(path.join(project,'package.json'),JSON.stringify({scripts:{test:'node -e "console.log(\'ok 1 - passes\')"'}}));
+  const service=new ProjectVerification({engine,commands:new ProjectCommands(),browser:{close(){}},dataDir:dir});
+  t.after(()=>service.close());
+  engine.preReviewValidation=(...args)=>service.runPreReviewTest(...args);
+  store.saveProjectTeam(project,{roleIds:['manager','developer','reviewer'],autoReviewTest:'npm:test',autoReviewTiming:'before-review'});
+
+  const ids=await engine.send({text:'@开发工程师 @审查员 请修复示例入口。',quickDevelopReview:true,localSummary:true});
+  const {run}=engine.resolve(ids);
+  await until(()=>!engine.active.has(run.id) && !['running','queued'].includes(run.state));
+  assert.equal(run.state,'completed',run.error);
+  assert.deepEqual(calls,['developer','reviewer']);
+  const [dev,review,summary]=run.steps;
+  assert.equal(summary.localSummary,true);
+  assert.equal(summary.provider,'workbench');
+  assert.ok(summary.output.includes('项目测试 npm:test 通过 · 退出码 0'));
+  assert.ok(summary.output.includes(review.preReviewVerificationId));
+  assert.ok(summary.output.includes(dev.output));
+  assert.ok(summary.output.includes(review.output));
+
+  for(const invalidate of [
+    r=>r.verifications[0].preReview.writeVersion='stale',
+    r=>r.verifications[0].log='   ',
+    r=>r.verifications[0].exitCode=1,
+    r=>r.steps[1].verdict='fail',
+  ]){
+    const copy=structuredClone(run);
+    invalidate(copy);
+    assert.equal(localReviewSummary(copy,copy.steps[2]),undefined);
+  }
+});
