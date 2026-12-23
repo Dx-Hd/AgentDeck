@@ -1,4 +1,5 @@
 'use strict';
+const {diagnoseSession}=require('./session-diagnostic.cjs');
 
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -348,7 +349,8 @@ async function exerciseBoardInsights({dom,wait,read,click,shop,docs,requests,dis
   async function sync(added) {
     const before=calls.length;
     await press(syncButton);
-    const synced=await response('refreshInbox',{project:docs,version:local.policy.version},before);
+    const synced=await diagnoseSession('看板手动同步，预期新增 '+added,
+      ()=>response('refreshInbox',{project:docs,version:local.policy.version},before));
     assert.equal(synced.added,added);
     const inbox=await response('eventInbox',{project:docs,offset:0},before);
     assert.equal(inbox.total,3);

@@ -1,4 +1,5 @@
 'use strict';
+const {diagnoseSession}=require('./session-diagnostic.cjs');
 
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
@@ -272,6 +273,8 @@ async function exerciseDevice({project,useProvider,wait,read,click,mouse,draft,s
   let accepting=false;
   const status=(folder=project)=>bounded(dom(project=>window.agentDeck.deviceStatus({project}),folder),'读取本机状态');
   const present=control=>wait(control,()=>read(control,'tagName'));
+  const expectCode=stage=>diagnoseSession('设备共享 '+stage+' device-error',
+    ()=>present('device-code'),()=>read('device-error','textContent'));
   const ready=control=>wait(control+' 可用',async()=>await read(control,'disabled')===false);
   async function press(control) {
     await ready(control);
@@ -314,7 +317,7 @@ async function exerciseDevice({project,useProvider,wait,read,click,mouse,draft,s
   assert.equal(await read('device-permission-details','checked'),false);
   await press('device-permission-details');
   await press('device-enable');
-  await present('device-code');
+  await expectCode('移动端试用');
   try {
     const session=await status(previous);
     assert.deepEqual(session.permissions,{...readOnly,details:true});
@@ -419,7 +422,7 @@ async function exerciseDevice({project,useProvider,wait,read,click,mouse,draft,s
       if(grant) await press(control);
     }
     await press('device-enable');
-    await present('device-code');
+    await expectCode(permissions===readOnly?'只读授权':'有限授权');
     assert.equal(await read('relay-open','disabled'),true);
     const session=await status();
     assert.ok(session.enabled && !session.occupied && session.expiresAt>Date.now() && !session.code);

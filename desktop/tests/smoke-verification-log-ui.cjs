@@ -1,4 +1,5 @@
 'use strict';
+const {diagnoseSession}=require('./session-diagnostic.cjs');
 
 const {assertTestDisplay}=require('./fixtures/windows-ui-display.cjs');
 const primaryMode=process.env.AGENTDECK_UI_TEST_PRIMARY==='1';
@@ -290,7 +291,7 @@ clipboard.writeText=text=>{
   if(text===nativeClipboardText) return originalWriteText.call(clipboard,text);
 };
 
-async function withWindowsClipboard(text,run) {
+async function withWindowsClipboard(text,run,{required=false}={}) {
   const helper=spawn('powershell.exe',[
     '-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','RemoteSigned','-File',
     path.join(__dirname,'fixtures','windows-clipboard-backup.ps1'),'-ExpectedTextBase64',Buffer.from(text,'utf8').toString('base64'),
@@ -315,6 +316,7 @@ async function withWindowsClipboard(text,run) {
     const exitCode=await closed;
     lines.close();
     if(response===undefined && exitCode===3) {
+      if(required) throw new Error('剪贴板备份前访问被拒，退出码 '+exitCode+' '+failure.trim());
       console.log('Windows 系统剪贴板在备份前访问被拒。 '+failure.trim());
     } else if(response!=='READY' || exitCode!==0) {
       throw new Error('Windows 剪贴板备份或恢复失败：'+(failure.trim() || '退出码 '+exitCode));
@@ -1103,13 +1105,13 @@ async function verify() {
         win.showInactive();
         await wait('失败摘要专项窗口在'+screenLabel+'显示',()=>win.isVisible());
         displayId=assertInactiveDisplay();
-        const readBack=await withWindowsClipboard(text,async()=>{
+        const readBack=await diagnoseSession('失败摘要剪贴板读回',()=>withWindowsClipboard(text,async()=>{
           assertInactiveDisplay();
           await assertCopied('failure',id,expected,mouse);
           const clipboardText=await clipboard.readText();
           assert.equal(clipboardText.replaceAll('\r\n','\n'),text,'Windows 系统剪贴板应包含完整失败摘要');
           assertInactiveDisplay();
-        });
+        },{required:true}));
         assert.ok(readBack,'失败摘要专项须完成 Windows 系统剪贴板读回');
       } finally {
         win.hide();

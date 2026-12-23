@@ -87,7 +87,8 @@ export function filterHistory(blocks, projectLabel, filter, stateName) {
 export function filterProjectGroups(groups, filter, stateName) {
   const quoted = /^"([^"\r\n]+)"(?:\s+(.+))?$/.exec(filter.trim());
   const quotedPath = quoted?.[1];
-  if (quotedPath && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/])/i.test(quotedPath)) {
+  const exactPath = quotedPath && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/])/i.test(quotedPath);
+  if (exactPath) {
     const key = projectTeamKey(quotedPath);
     groups = groups.filter(group => projectTeamKey(group.path) === key);
     if (!quoted[2]) return groups;
@@ -98,8 +99,9 @@ export function filterProjectGroups(groups, filter, stateName) {
   if (!terms.length) return groups;
   const matches = [];
   for (const group of groups) {
-    const project = (group.name + ' ' + group.path).toLowerCase();
-    const path = group.path.toLowerCase().replaceAll('\\', '/');
+    // Once the quoted path selects a project, remaining terms describe its history.
+    const project = exactPath ? '' : (group.name + ' ' + group.path).toLowerCase();
+    const path = exactPath ? '' : group.path.toLowerCase().replaceAll('\\', '/');
     const historyTerms = terms.filter(term => !project.includes(term) && !path.includes(term.replaceAll('\\', '/')));
     if (!historyTerms.length) {
       matches.push(group);

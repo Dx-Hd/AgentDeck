@@ -546,6 +546,16 @@ async function verify() {
     await expectOpen({threadId,runId});
     await wait('精确路径加标题返回原项目并恢复草稿',async()=>await readyForProject(portal) && await prompt()===portalDraft);
     console.log('PASS 带引号路径追加任务标题后可跨项目返回原对话并恢复草稿。');
+    const namedTask={id:'portal-named-task',title:'Portal 发布核对',project:portal,createdAt:stamp,updatedAt:stamp,
+      runs:[{id:'portal-named-run',state:'completed',prompt:'发布核对',createdAt:stamp,finishedAt:stamp,steps:[]}]};
+    fixtureEngine.persistThread(namedTask);
+    await wait('同名任务出现在侧栏',()=>exists('thread-'+namedTask.id));
+    await search(quotedPathQueries[0]+' Portal',[portal]);
+    assert.equal(await exists('thread-'+namedTask.id),true);
+    assert.equal(await exists(dailyRow),false);
+    assert.equal(await exists('thread-'+threadId),false);
+    await closeSearch();
+    console.log('PASS 精确路径后追加目录同名词只命中对应任务。');
   }
 
   async function verifySidebarSearchComposition() {

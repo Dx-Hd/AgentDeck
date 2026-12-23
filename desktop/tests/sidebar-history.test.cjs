@@ -147,6 +147,18 @@ test('带引号的项目路径可追加标题和状态，排除同名和近似�
   assert.deepEqual(search('不存在'), []);
 });
 
+test('精确路径后的任务词与目录重名时仍筛选历史，普通项目搜索保留全部任务', async () => {
+  const {filterProjectGroups} = await historyApi;
+  const {projectGroups} = await import('../ui/project-groups.mjs');
+  const project = 'D:/Work Space/Portal';
+  const groups = projectGroups(['Portal 上线清单', '数据核对'].map((title,i) => ({id:String(i),title,project})));
+  const search = query => filterProjectGroups(groups, query, String);
+  assert.deepEqual(search('"D:/Work Space/Portal" Portal')[0].history.flatMap(block => ids(block.items)), ['0']);
+  assert.deepEqual(search('"D:/Work Space/Portal" Work'), []);
+  assert.deepEqual(search('Portal'), groups);
+  assert.deepEqual(search('"D:/Work Space/Portal"'), groups);
+});
+
 test('sidebar search distinguishes project matches from history matches in each project', async () => {
   const {filterProjectGroups, historyBlocks} = await historyApi;
   const latest = run('latest', 25);

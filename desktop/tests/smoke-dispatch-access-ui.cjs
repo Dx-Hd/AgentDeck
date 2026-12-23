@@ -1,4 +1,5 @@
 'use strict';
+const {diagnoseSession}=require('./session-diagnostic.cjs');
 
 const {app,BrowserWindow}=require('electron');
 const assert=require('node:assert/strict');
@@ -269,7 +270,8 @@ async function verify() {
   }
   await button('relay-open');
   await button('relay-check-project');
-  await wait('日常入口拒绝无 Git 基线',()=>dom(()=>document.querySelector('[data-testid="relay-error"]')?.textContent.includes('Git')));
+  const relayError=()=>dom(()=>document.querySelector('[data-testid="relay-error"]')?.textContent);
+  await diagnoseSession('relay-error',()=>wait('日常入口拒绝无 Git 基线',async()=>(await relayError())?.includes('Git')),relayError);
   const sourceNames=fs.readdirSync(sampleProject).sort();
   assert.deepEqual(sourceNames,['.agentdeck-sample','index.html','search.js','search.test.cjs']);
   const bodies=sourceNames.map(name=>fs.readFileSync(path.join(sampleProject,name)));
