@@ -132,7 +132,7 @@ function withTimeout(promise,ms,message,signal) {
   });
 }
 
-async function openElectronCdp(BrowserWindow,blocked) {
+async function openElectronCdp(BrowserWindow,blocked,signal) {
   const partition=webQaPartitions.acquire();
   let win,session,released=false;
   const releasePartition=()=>{
@@ -150,40 +150,55 @@ async function openElectronCdp(BrowserWindow,blocked) {
   } catch(error) {releasePartition();throw error;}
   const wc=win.webContents;
   session=wc.session;
-  win.removeMenu?.();
-  win.once('closed',releasePartition);
-  try {if(typeof session?.removeAllListeners==='function') session.removeAllListeners('will-download');} catch {}
-  session.setPermissionRequestHandler?.((_contents,_perm,cb)=>cb(false));
-  session.setPermissionCheckHandler?.(()=>false);
-  session.on?.('will-download',event=>event.preventDefault());
-  wc.setWindowOpenHandler?.(()=>({action:'deny'}));
-  wc.on?.('will-attach-webview',event=>event.preventDefault());
-  wc.on?.('will-navigate',(event,url)=>{
-    if(url==='about:blank') return;
-    try {if(new URL(url).origin===origin) return;} catch {}
-    event.preventDefault();
-  });
-  session.webRequest?.onBeforeRequest?.((details,cb)=>{
-    if(details.url==='about:blank' || /^(?:data:|blob:)/.test(details.url)) {cb({cancel:false});return;}
-    if(details.resourceType==='webSocket' || /^wss?:/i.test(details.url)) {
-      blocked.add('WebSocket 已阻止');
-      cb({cancel:true});
-      return;
-    }
-    try {
-      if(new URL(details.url).origin===origin) {cb({cancel:false});return;}
-    } catch {}
-    blocked.add('外部请求被阻止');
-    cb({cancel:true});
-  });
-  await session.setProxy?.({mode:'direct'});
   const listeners=new Map();
   const onMessage=(_event,method,params)=>{
     const list=listeners.get(method);
     if(list) for(const fn of list) fn(params);
   };
-  wc.debugger.on('message',onMessage);
-  wc.debugger.attach('1.3');
+  async function close() {
+    try {wc.debugger.removeListener?.('message',onMessage);} catch {}
+    try {if(wc.debugger.isAttached?.()) wc.debugger.detach?.();} catch {}
+    if(!win.isDestroyed()) win.destroy();
+    releasePartition();
+  }
+  try {
+    win.removeMenu?.();
+    win.once('closed',releasePartition);
+    try {if(typeof session?.removeAllListeners==='function') session.removeAllListeners('will-download');} catch {}
+    session.setPermissionRequestHandler?.((_contents,_perm,cb)=>cb(false));
+    session.setPermissionCheckHandler?.(()=>false);
+    session.on?.('will-download',event=>event.preventDefault());
+    wc.setWindowOpenHandler?.(()=>({action:'deny'}));
+    wc.on?.('will-attach-webview',event=>event.preventDefault());
+    wc.on?.('will-navigate',(event,url)=>{
+      if(url==='about:blank') return;
+      try {if(new URL(url).origin===origin) return;} catch {}
+      event.preventDefault();
+    });
+    session.webRequest?.onBeforeRequest?.((details,cb)=>{
+      if(details.url==='about:blank' || /^(?:data:|blob:)/.test(details.url)) {cb({cancel:false});return;}
+      if(details.resourceType==='webSocket' || /^wss?:/i.test(details.url)) {
+        blocked.add('WebSocket 已阻止');
+        cb({cancel:true});
+        return;
+      }
+      try {
+        if(new URL(details.url).origin===origin) {cb({cancel:false});return;}
+      } catch {}
+      blocked.add('外部请求被阻止');
+      cb({cancel:true});
+    });
+    await session.setProxy?.({mode:'direct'});
+    if(typeof win.loadURL==='function') {
+      await withTimeout(win.loadURL('about:blank'),5000,'无头窗口初始化超时。',signal);
+    }
+    signal?.throwIfAborted?.();
+    wc.debugger.on('message',onMessage);
+    wc.debugger.attach('1.3');
+  } catch(error) {
+    await close();
+    throw error;
+  }
   return {
     version:'Electron Chromium '+(process.versions?.chrome || '')+' 无头模式',
     send:(method,params)=>wc.debugger.sendCommand(method,params),
@@ -193,12 +208,7 @@ async function openElectronCdp(BrowserWindow,blocked) {
       list.add(fn);
       return ()=>list.delete(fn);
     },
-    async close() {
-      try {wc.debugger.removeListener?.('message',onMessage);} catch {}
-      try {if(wc.debugger.isAttached?.()) wc.debugger.detach?.();} catch {}
-      if(!win.isDestroyed()) win.destroy();
-      releasePartition();
-    },
+    close,
   };
 }
 
@@ -432,7 +442,7 @@ async function runWebQA({project,signal,dataDir,BrowserWindow=null}) {
     const useElectron=Boolean(BrowserWindow || process.versions?.electron);
     if(useElectron) {
       const WindowCtor=BrowserWindow || require('electron').BrowserWindow;
-      raw=await openElectronCdp(WindowCtor,source.blocked);
+      raw=await openElectronCdp(WindowCtor,source.blocked,abort);
     } else {
       raw=await openChromeCdp(abort);
     }

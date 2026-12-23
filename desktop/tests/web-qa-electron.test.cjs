@@ -18,6 +18,7 @@ test('web-qa Electron BrowserWindow CDP adapter enforces isolation, serves asset
 
   const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
   const commands = [];
+  const events = [];
   const clearedPartitions = [];
   let destroyed = false;
   const beforeRequestHandlers = [];
@@ -29,7 +30,7 @@ test('web-qa Electron BrowserWindow CDP adapter enforces isolation, serves asset
       super();
       this.opts = opts;
       this.debugger = new EventEmitter();
-      this.debugger.attach = version => { attachedVersion = version; };
+      this.debugger.attach = version => { events.push('attach:' + version); attachedVersion = version; };
       this.debugger.isAttached = () => Boolean(attachedVersion);
       this.debugger.detach = () => { attachedVersion = ''; };
       this.debugger.sendCommand = async (method, params = {}) => {
@@ -80,6 +81,7 @@ test('web-qa Electron BrowserWindow CDP adapter enforces isolation, serves asset
       });
     }
     removeMenu() {}
+    async loadURL(url) { events.push('loadURL:' + url); }
     isDestroyed() { return destroyed; }
     destroy() {
       if (destroyed) return;
@@ -89,6 +91,7 @@ test('web-qa Electron BrowserWindow CDP adapter enforces isolation, serves asset
   }
 
   const result = await runWebQA({ project, dataDir, BrowserWindow: FakeBrowserWindow });
+  assert.deepEqual(events, ['loadURL:about:blank', 'attach:1.3']);
   assert.equal(attachedVersion, '');
   assert.equal(destroyed, true);
   assert.equal(typeof beforeRequestHandlers[0], 'function');
@@ -106,4 +109,59 @@ test('web-qa Electron BrowserWindow CDP adapter enforces isolation, serves asset
   assert.match(result.summary, /文本输入及回读/);
   assert.match(result.summary, /外部请求被阻止/);
   assert.ok(result.evidence && (await fs.readFile(result.evidence)).equals(pngBytes));
+});
+
+test('web-qa Electron adapter cleans up window and partition when loadURL fails', async t => {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'web-qa-electron-fail-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const project = path.join(root, 'site');
+  const dataDir = path.join(root, 'evidence');
+  await fs.mkdir(project);
+  await fs.writeFile(path.join(project, 'index.html'), '<main>hi</main>');
+
+  const clearedPartitions = [];
+  let destroyed = false;
+  let attached = false;
+
+  class FailingBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.debugger = Object.assign(new EventEmitter(), {
+        attach() { attached = true; },
+        isAttached: () => attached,
+        detach() { attached = false; },
+        sendCommand: async () => ({}),
+      });
+      this.session = {
+        removeAllListeners() {},
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+        on() {},
+        setProxy: async () => {},
+        clearStorageData: async () => { clearedPartitions.push(opts.webPreferences.partition); },
+        clearCache: async () => {},
+        webRequest: { onBeforeRequest() {} },
+      };
+      this.webContents = Object.assign(new EventEmitter(), {
+        session: this.session,
+        debugger: this.debugger,
+        setWindowOpenHandler() {},
+      });
+    }
+    removeMenu() {}
+    async loadURL() { throw new Error('模拟初始化失败'); }
+    isDestroyed() { return destroyed; }
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      this.emit('closed');
+    }
+  }
+
+  const result = await runWebQA({ project, dataDir, BrowserWindow: FailingBrowserWindow });
+  assert.equal(result.state, 'unverified', result.summary);
+  assert.match(result.summary, /模拟初始化失败/);
+  assert.equal(attached, false);
+  assert.equal(destroyed, true);
+  assert.equal(clearedPartitions.length, 1);
 });
