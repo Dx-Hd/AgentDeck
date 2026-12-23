@@ -94,15 +94,30 @@ async function deviceNetwork(network,{windowsOnly=false,iosOnly=false}={}) {
   return {peerId,localAddress:local.address,remoteAddress:peer.address,verify};
 }
 
+let builtClient=null;
+const dynamicImport=new Function('u','return import(u)');
+
 async function networkClient() {
-  const clientFile=await filesystem.readFile(path.join(__dirname,'device-network-client.js'),'utf8').catch(async error=>{
-    if(error.code!=='ENOENT') throw error;
-    return filesystem.readFile(path.join(__dirname,'..','device-network-client.js'),'utf8');
-  }).catch(error=>{
-    if(error.code==='ENOENT') throw new Error('缺少设备网络客户端脚本，请先运行 npm run build:main。');
-    throw error;
-  });
-  return clientFile;
+  const candidates=[
+    path.join(__dirname,'device-network-client.js'),
+    path.join(__dirname,'core','device-network-client.js'),
+    path.join(__dirname,'..','device-network-client.js'),
+  ];
+  for(const candidate of candidates) {
+    try { return await filesystem.readFile(candidate,'utf8'); }
+    catch(error) { if(error.code!=='ENOENT') throw error; }
+  }
+  const builder=path.join(__dirname,'..','scripts','build-device-network.mjs');
+  const hasBuilder=await filesystem.access(builder).then(()=>true,()=>false);
+  if(hasBuilder) {
+    if(!builtClient) {
+      builtClient=dynamicImport(require('node:url').pathToFileURL(builder).href)
+        .then(mod=>mod.buildDeviceClient())
+        .catch(error=>{builtClient=null;throw error;});
+    }
+    return builtClient;
+  }
+  throw new Error('缺少设备网络客户端脚本，请先运行 npm run build:main。');
 }
 
 module.exports={listDevicePeers,deviceNetwork,networkClient};
